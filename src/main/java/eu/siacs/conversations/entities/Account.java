@@ -99,7 +99,7 @@ public class Account extends AbstractEntity implements AvatarService.Avatarable 
     protected boolean online = false;
     private String rosterVersion;
     private String displayName = null;
-    private AxolotlService axolotlService = null;
+    private volatile AxolotlService axolotlService = null;
     private XmppConnection xmppConnection = null;
     private long mEndGracePeriod = 0L;
     private String otrFingerprint;
@@ -590,7 +590,11 @@ public class Account extends AbstractEntity implements AvatarService.Avatarable 
 
     public void initAccountServices(final XmppConnectionService context) {
         this.mOtrService = new OtrService(context, this);
-        this.axolotlService = new AxolotlService(this, context);
+        final AxolotlService previous = this.axolotlService;
+        final AxolotlService next = new AxolotlService(this, context);
+        if (previous != null) previous.closeUiTrustResolver();
+        this.axolotlService = next;
+        next.onAccountServiceInstalled();
         if (xmppConnection != null) {
             xmppConnection.addOnAdvancedStreamFeaturesAvailableListener(axolotlService);
         }

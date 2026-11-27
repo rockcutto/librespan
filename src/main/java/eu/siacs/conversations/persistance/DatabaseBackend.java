@@ -484,11 +484,15 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     void storePreVerification(
             Account account, String name, String fingerprint, FingerprintStatus status);
     FingerprintStatus getFingerprintStatus(Account account, String fingerprint);
+    /** Commit a trust write and its strict-contact normalization atomically. */
     boolean setIdentityKeyTrust(
             Account account, String fingerprint, FingerprintStatus fingerprintStatus);
+    /** Atomically demote only currently TRUSTED remote identities with a persisted verified peer. */
+    int normalizeVerifiedContactTrust(Account account, String name);
     boolean setIdentityKeyCertificate(
             Account account, String fingerprint, X509Certificate x509Certificate);
     X509Certificate getIdentityKeyCertifcate(Account account, String fingerprint);
+    /** Commit the identity and its strict-contact normalization atomically. */
     void storeIdentityKey(
             Account account, String name, IdentityKey identityKey, FingerprintStatus status);
     void storeOwnIdentityKeyPair(Account account, IdentityKeyPair identityKeyPair);

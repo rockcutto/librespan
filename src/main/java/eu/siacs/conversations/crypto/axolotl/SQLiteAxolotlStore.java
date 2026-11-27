@@ -1,6 +1,7 @@
 package eu.siacs.conversations.crypto.axolotl;
 
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+import eu.siacs.conversations.ui.OmemoTrustUiResolver;
 
 import android.util.Log;
 import android.util.LruCache;
@@ -52,21 +53,54 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	private static final int NUM_TRUSTS_TO_CACHE = 100;
 
 	private final Account account;
+    private final OmemoTrustUiResolver uiTrust;
 	private final XmppConnectionService mXmppConnectionService;
 
 	private IdentityKeyPair identityKeyPair;
 	private int localRegistrationId;
 	private int currentPreKeyId = 0;
+    private final boolean normalizedAtStartup;
 
 	private final HashSet<Integer> preKeysMarkedForRemoval = new HashSet<>();
 
-	private final LruCache<String, FingerprintStatus> trustCache =
-			new LruCache<String, FingerprintStatus>(NUM_TRUSTS_TO_CACHE) {
-				@Override
-				protected FingerprintStatus create(String fingerprint) {
-					return mXmppConnectionService.databaseBackend.getFingerprintStatus(account, fingerprint);
-				}
-			};
+    // Numeric invalidation only, including late writes by a retired Store for the same account.
+    // Each Store still owns its bounded crypto cache. The UI cache is never consulted here.
+    private static final java.util.concurrent.atomic.AtomicLong TRUST_CACHE_REVISION =
+            new java.util.concurrent.atomic.AtomicLong();
+    private final class TrustCache extends LruCache<String, FingerprintStatus> {
+        final long revision;
+        TrustCache(long revision) { super(NUM_TRUSTS_TO_CACHE); this.revision = revision; }
+        @Override protected FingerprintStatus create(String fingerprint) {
+            return mXmppConnectionService.databaseBackend.getFingerprintStatus(account, fingerprint);
+        }
+    }
+    private volatile TrustCache trustCache = new TrustCache(TRUST_CACHE_REVISION.get());
+
+    // A late create() can populate only an older generation. No SQL runs under a new cache lock.
+    private void invalidateTrustCache() { trustCache = new TrustCache(TRUST_CACHE_REVISION.incrementAndGet()); }
+
+    /** Publish only after the trust write and cache invalidation, using the existing REBIND gate. */
+    private void notifyTrustPresentationChanged() {
+        mXmppConnectionService.markConversationPresentationChanged();
+        mXmppConnectionService.updateConversationUi();
+    }
+
+    /** Authoritative repair for existing rows, startup and the legacy policy call sites. */
+    boolean normalizeVerifiedContactTrust(String name) {
+        if (name != null && name.equals(account.getJid().asBareJid().toString())) return false;
+        if (uiTrust != null) uiTrust.beginMutation();
+        int changed = 0;
+        try {
+            changed = mXmppConnectionService.databaseBackend.normalizeVerifiedContactTrust(account, name);
+        } finally {
+            if (changed > 0) invalidateTrustCache();
+            if (uiTrust != null) uiTrust.endMutation();
+            if (changed > 0) notifyTrustPresentationChanged();
+        }
+        return changed > 0;
+    }
+
+    boolean normalizedAtStartup() { return normalizedAtStartup; }
 
 	private static IdentityKeyPair generateIdentityKeyPair() {
 		Log.i(Config.LOGTAG, AxolotlService.LOGPREFIX + " : " + "Generating axolotl IdentityKeyPair...");
@@ -80,11 +114,17 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 		return KeyHelper.generateRegistrationId(true);
 	}
 
-	public SQLiteAxolotlStore(Account account, XmppConnectionService service) {
+    public SQLiteAxolotlStore(Account account, XmppConnectionService service) {
+        this(account, service, null);
+    }
+
+    SQLiteAxolotlStore(Account account, XmppConnectionService service, OmemoTrustUiResolver uiTrust) {
+        this.uiTrust = uiTrust;
 		this.account = account;
 		this.mXmppConnectionService = service;
 		this.localRegistrationId = loadRegistrationId();
 		this.currentPreKeyId = loadCurrentPreKeyId();
+        this.normalizedAtStartup = normalizeVerifiedContactTrust(null);
 	}
 
 	public int getCurrentPreKeyId() {
@@ -92,10 +132,15 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	}
 
 	public synchronized void clearRuntimeSecrets() {
+        if (uiTrust != null) uiTrust.beginMutation();
+        try {
+
 		this.identityKeyPair = null;
 		this.preKeysMarkedForRemoval.clear();
-		this.trustCache.evictAll();
-	}
+		invalidateTrustCache();
+
+        } finally { if (uiTrust != null) uiTrust.endMutation(); }
+    }
 
 
 	// --------------------------------------
@@ -152,14 +197,19 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	}
 
 	public void regenerate() {
+        if (uiTrust != null) uiTrust.beginMutation();
+        try {
+
 		mXmppConnectionService.databaseBackend.wipeAxolotlDb(account);
-		trustCache.evictAll();
+		invalidateTrustCache();
 		account.setKey(JSONKEY_CURRENT_PREKEY_ID, Integer.toString(0));
 		identityKeyPair = loadIdentityKeyPair();
 		localRegistrationId = loadRegistrationId(true);
 		currentPreKeyId = 0;
 		mXmppConnectionService.updateAccountUi();
-	}
+
+        } finally { if (uiTrust != null) uiTrust.endMutation(); }
+    }
 
 	/**
 	 * Restores only the long-lived OMEMO identity. Device-local state is intentionally reset so
@@ -167,19 +217,28 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	 * pre-keys and sessions. This avoids cloning a Signal device/ratchet onto two phones.
 	 */
 	public synchronized void restoreIdentityKeyPair(final IdentityKeyPair restoredIdentity) {
+        if (uiTrust != null) uiTrust.beginMutation();
+        try {
+
 		if (restoredIdentity == null) {
 			throw new IllegalArgumentException("restoredIdentity must not be null");
 		}
 		mXmppConnectionService.databaseBackend.resetOwnAxolotlStateForRestore(account);
-		trustCache.evictAll();
+		invalidateTrustCache();
 		preKeysMarkedForRemoval.clear();
 		account.setKey(JSONKEY_CURRENT_PREKEY_ID, Integer.toString(0));
 		mXmppConnectionService.databaseBackend.storeOwnIdentityKeyPair(account, restoredIdentity);
+        final int trustChanges = mXmppConnectionService.databaseBackend.normalizeVerifiedContactTrust(account, null);
+        invalidateTrustCache();
+        if (trustChanges > 0) mXmppConnectionService.markConversationPresentationChanged();
+        mXmppConnectionService.updateConversationUi();
 		identityKeyPair = restoredIdentity;
 		localRegistrationId = loadRegistrationId(true);
 		currentPreKeyId = 0;
 		mXmppConnectionService.updateAccountUi();
-	}
+
+        } finally { if (uiTrust != null) uiTrust.endMutation(); }
+    }
 
 	/**
 	 * Get the local client's identity key pair.
@@ -231,8 +290,16 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 			} else {
 				status = status.toActive();
 			}
+            if (uiTrust != null) uiTrust.beginMutation();
+            boolean stored = false;
+            try {
 			mXmppConnectionService.databaseBackend.storeIdentityKey(account, address.getName(), identityKey, status);
-			trustCache.remove(fingerprint);
+                stored = true;
+            } finally {
+                invalidateTrustCache();
+                if (uiTrust != null) uiTrust.endMutation();
+                if (stored) notifyTrustPresentationChanged();
+            }
 		}
 		return true;
 	}
@@ -255,24 +322,63 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 		return true;
 	}
 
-	public FingerprintStatus getFingerprintStatus(String fingerprint) {
-		return (fingerprint == null)? null : trustCache.get(fingerprint);
-	}
+    public FingerprintStatus getFingerprintStatus(String fingerprint) {
+        if (fingerprint == null) return null;
+        for (;;) {
+            final long revision = TRUST_CACHE_REVISION.get();
+            TrustCache cache = trustCache;
+            if (cache.revision != revision) trustCache = cache = new TrustCache(revision);
+            final FingerprintStatus status = cache.get(fingerprint);
+            if (cache.revision == TRUST_CACHE_REVISION.get()) return status;
+        }
+    }
 
-	public void setFingerprintStatus(String fingerprint, FingerprintStatus status) {
-		mXmppConnectionService.databaseBackend.setIdentityKeyTrust(account, fingerprint, status);
-		trustCache.remove(fingerprint);
-	}
+    public void setFingerprintStatus(String fingerprint, FingerprintStatus status) {
+        if (uiTrust != null) uiTrust.beginMutation();
+        boolean committed = false;
+        try {
+            FingerprintStatus before = null;
+            boolean comparable = true;
+            try { before = mXmppConnectionService.databaseBackend.getFingerprintStatus(account, fingerprint); }
+            catch (RuntimeException ignored) { comparable = false; }
+            mXmppConnectionService.databaseBackend.setIdentityKeyTrust(account, fingerprint, status);
+            committed = true;
+            if (comparable) {
+                try {
+                    final FingerprintStatus after = mXmppConnectionService.databaseBackend.getFingerprintStatus(account, fingerprint);
+                    committed = !java.util.Objects.equals(before, after);
+                } catch (RuntimeException ignored) { /* Unknown presentation: repaint the committed write. */ }
+            }
+        } finally {
+            invalidateTrustCache();
+            if (uiTrust != null) uiTrust.endMutation();
+            if (committed) notifyTrustPresentationChanged();
+        }
+    }
 
-	/** Persist the identity displayed for this contact's exact OMEMO session. */
-	public boolean verifyContactIdentity(SignalProtocolAddress address, IdentityKey identityKey) {
-		final String fingerprint = CryptoHelper.bytesToHex(identityKey.getPublicKey().serialize());
-		mXmppConnectionService.databaseBackend.storeIdentityKey(
-				account, address.getName(), identityKey, FingerprintStatus.createActiveVerified(false));
-		trustCache.remove(fingerprint);
-		final FingerprintStatus persisted = getFingerprintStatus(fingerprint);
-		return persisted != null && persisted.isVerified();
-	}
+    /** Persist verification and normalize other blind-trusted identities before UI notification. */
+    public boolean verifyContactIdentity(SignalProtocolAddress address, IdentityKey identityKey) {
+        if (uiTrust != null) uiTrust.beginMutation();
+        boolean written = false;
+        try {
+            final String fingerprint = CryptoHelper.bytesToHex(identityKey.getPublicKey().serialize());
+            FingerprintStatus before = null;
+            boolean comparable = true;
+            try { before = mXmppConnectionService.databaseBackend.getFingerprintStatus(account, fingerprint); }
+            catch (RuntimeException ignored) { comparable = false; }
+            mXmppConnectionService.databaseBackend.storeIdentityKey(
+                    account, address.getName(), identityKey, FingerprintStatus.createActiveVerified(false));
+            written = true;
+            invalidateTrustCache();
+            final FingerprintStatus persisted = getFingerprintStatus(fingerprint);
+            written = !comparable || !java.util.Objects.equals(before, persisted);
+            return persisted != null && persisted.isVerified();
+        } finally {
+            invalidateTrustCache();
+            if (uiTrust != null) uiTrust.endMutation();
+            if (written) notifyTrustPresentationChanged();
+        }
+    }
 
 	public void setFingerprintCertificate(String fingerprint, X509Certificate x509Certificate) {
 		mXmppConnectionService.databaseBackend.setIdentityKeyCertificate(account, fingerprint, x509Certificate);
@@ -308,6 +414,22 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 		return false;
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }
+    }
+
+    /** UI-only uncached reads. Never changes the cryptographic LruCache or trust policy. */
+    FingerprintStatus getFingerprintStatusForUi(String fingerprint) {
+        return fingerprint == null ? null : mXmppConnectionService.databaseBackend.getFingerprintStatus(account, fingerprint);
+    }
+
+    boolean hasVerifiedFingerprintForUi(String name) {
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.HAS_VERIFIED);
+        try {
+            for (IdentityKey key : mXmppConnectionService.databaseBackend.loadIdentityKeys(account, name)) {
+                FingerprintStatus trust = getFingerprintStatusForUi(CryptoHelper.bytesToHex(key.getPublicKey().serialize()));
+                if (trust != null && trust.isVerified()) return true;
+            }
+            return false;
+        } finally { UiPerformanceDiagnostics.end(timing); }
     }
 
 	// --------------------------------------
@@ -378,8 +500,13 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	 */
 	@Override
 	public void deleteSession(SignalProtocolAddress address) {
+        if (uiTrust != null) uiTrust.beginMutation();
+        try {
+
 		mXmppConnectionService.databaseBackend.deleteSession(account, address);
-	}
+
+        } finally { if (uiTrust != null) uiTrust.endMutation(); }
+    }
 
 	/**
 	 * Remove the {@link SessionRecord}s corresponding to all devices of a recipientId.
@@ -388,10 +515,15 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	 */
 	@Override
 	public void deleteAllSessions(String name) {
+        if (uiTrust != null) uiTrust.beginMutation();
+        try {
+
 		SignalProtocolAddress address = new SignalProtocolAddress(name, 0);
 		mXmppConnectionService.databaseBackend.deleteAllSessions(account,
 				address);
-	}
+
+        } finally { if (uiTrust != null) uiTrust.endMutation(); }
+    }
 
 	// --------------------------------------
 	// PreKeyStore
@@ -531,6 +663,11 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	}
 
 	public void preVerifyFingerprint(Account account, String name, String fingerprint) {
+        if (uiTrust != null) uiTrust.beginMutation();
+        try {
+
 		mXmppConnectionService.databaseBackend.storePreVerification(account,name,fingerprint,FingerprintStatus.createInactiveVerified());
-	}
+
+        } finally { if (uiTrust != null) uiTrust.endMutation(); }
+    }
 }

@@ -4891,6 +4891,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             String base64Serialized,
             FingerprintStatus status) {
         SQLiteDatabase db = this.getWritableDatabase();
+        if (!own) db.beginTransaction();
+        try {
         ContentValues values = new ContentValues();
         values.put(SQLiteAxolotlStore.ACCOUNT, account.getUuid());
         values.put(SQLiteAxolotlStore.NAME, name);
@@ -4910,6 +4912,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         if (rows == 0) {
             db.insert(SQLiteAxolotlStore.IDENTITIES_TABLENAME, null, values);
         }
+        if (!own) {
+            normalizeVerifiedContactTrust(db, account, name);
+            db.setTransactionSuccessful();
+        }
+        } finally { if (!own) db.endTransaction(); }
     }
 
     @Override
@@ -4947,7 +4954,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public boolean setIdentityKeyTrust(
             Account account, String fingerprint, FingerprintStatus fingerprintStatus) {
         SQLiteDatabase db = this.getWritableDatabase();
-        return setIdentityKeyTrust(db, account, fingerprint, fingerprintStatus);
+        db.beginTransaction();
+        try {
+            final boolean updated = setIdentityKeyTrust(db, account, fingerprint, fingerprintStatus);
+            normalizeVerifiedContactTrust(db, account, null);
+            db.setTransactionSuccessful();
+            return updated;
+        } finally { db.endTransaction(); }
     }
 
     private boolean setIdentityKeyTrust(
@@ -4963,6 +4976,47 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                 + " = ? ",
                         selectionArgs);
         return rows == 1;
+    }
+
+    /** One conditional UPDATE, not a read/modify/write of an old session's trust.
+     * Only TRUST changes: activation, timestamps, verified and compromised identities survive.
+     * A preverified fingerprint without identity key material is not a verified-contact anchor.
+     */
+    static String verifiedContactNormalizationSelection(boolean oneContact) {
+        return "account=? AND ownkey=0 AND name<>? AND trust=? AND fingerprint IN "
+                + "(SELECT p.fingerprint FROM identities AS p WHERE p.account=? AND p.ownkey=0 AND p.name<>? AND p.trust=? "
+                + "AND p.name IN (SELECT v.name FROM identities AS v WHERE v.account=? AND v.ownkey=0 "
+                + "AND v.key IS NOT NULL AND (v.trust=? OR v.trust=?))"
+                + (oneContact ? " AND p.name=?" : "") + ")";
+    }
+
+    static String[] verifiedContactNormalizationArgs(Account account, String name) {
+        final String[] common = {account.getUuid(), account.getJid().asBareJid().toString(),
+                FingerprintStatus.Trust.TRUSTED.name(), account.getUuid(), account.getJid().asBareJid().toString(), FingerprintStatus.Trust.TRUSTED.name(), account.getUuid(),
+                FingerprintStatus.Trust.VERIFIED.name(), FingerprintStatus.Trust.VERIFIED_X509.name()};
+        if (name == null) return common;
+        final String[] args = java.util.Arrays.copyOf(common, common.length + 1);
+        args[common.length] = name;
+        return args;
+    }
+
+    static ContentValues verifiedContactNormalizationValues() {
+        final ContentValues values = new ContentValues();
+        values.put(SQLiteAxolotlStore.TRUST, FingerprintStatus.Trust.UNDECIDED.name());
+        return values;
+    }
+
+    @Override
+    public int normalizeVerifiedContactTrust(Account account, String name) {
+        return normalizeVerifiedContactTrust(getWritableDatabase(), account, name);
+    }
+
+    private int normalizeVerifiedContactTrust(SQLiteDatabase db, Account account, String name) {
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_SQL);
+        try {
+            return db.update(SQLiteAxolotlStore.IDENTITIES_TABLENAME, verifiedContactNormalizationValues(),
+                    verifiedContactNormalizationSelection(name != null), verifiedContactNormalizationArgs(account, name));
+        } finally { UiPerformanceDiagnostics.end(timing); }
     }
 
     @Override

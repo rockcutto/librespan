@@ -536,6 +536,11 @@ public class DatabaseBackendStub implements DatabaseBackend {
     }
 
     @Override
+    public int normalizeVerifiedContactTrust(Account account, String name) {
+        return 0;
+    }
+
+    @Override
     public boolean setIdentityKeyCertificate(Account account, String fingerprint, X509Certificate x509Certificate) {
         return false;
     }

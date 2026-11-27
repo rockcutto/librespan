@@ -20,7 +20,9 @@ public interface UiPerformanceSchema {
             CONVERSATIONS_HOLD=55, MAM_READY=56, MAM_CALLBACK_QUEUE=57, MAM_PUBLICATION=58,
             MAM_TERMINAL_RELEASE=59, MAM_CALLBACK_ENQUEUE=60, MAM_STALE=61, LIFECYCLE_EVENT=62,
             OTHER_OPERATION=63, REFRESH_POST_IMMEDIATE=64, REFRESH_POST_DELAYED=65,
-            REFRESH_INLINE=66, QUEUE_STAMP_REPLACED=67, MAM_UI_DEFER=68, MESSAGE_SQL_UPDATE=69, FRAGMENT_REFRESH_BODY=70, MESSAGE_LINK_WAIT=71, MESSAGE_LINK_HOLD=72;
+            REFRESH_INLINE=66, QUEUE_STAMP_REPLACED=67, MAM_UI_DEFER=68, MESSAGE_SQL_UPDATE=69, FRAGMENT_REFRESH_BODY=70, MESSAGE_LINK_WAIT=71, MESSAGE_LINK_HOLD=72,
+            OMEMO_UI_REQUEST=73, OMEMO_UI_CACHE_HIT=74, OMEMO_UI_COALESCED=75, OMEMO_UI_WORK=76,
+            OMEMO_UI_QUEUE=77, OMEMO_UI_PUBLISH=78, OMEMO_UI_STALE=79, OMEMO_UI_ERROR=80;
 
     static String sourceName(int kind) {
         switch (kind) {
@@ -32,6 +34,11 @@ public interface UiPerformanceSchema {
     }
     static String name(int kind) {
         switch (kind) {
+            case OMEMO_UI_REQUEST:return "OMEMO_UI_REQUEST"; case OMEMO_UI_CACHE_HIT:return "OMEMO_UI_CACHE_HIT";
+            case OMEMO_UI_COALESCED:return "OMEMO_UI_COALESCED"; case OMEMO_UI_WORK:return "OMEMO_UI_WORK";
+            case OMEMO_UI_QUEUE:return "OMEMO_UI_QUEUE"; case OMEMO_UI_PUBLISH:return "OMEMO_UI_PUBLISH";
+            case OMEMO_UI_STALE:return "OMEMO_UI_STALE"; case OMEMO_UI_ERROR:return "OMEMO_UI_ERROR";
+
             case MESSAGE_LINK_WAIT:return "MESSAGE_LINK_WAIT_SAMPLED";
             case MESSAGE_LINK_HOLD:return "MESSAGE_LINK_HOLD_SAMPLED";
             case FRAGMENT_REFRESH_BODY:return "FRAGMENT_REFRESH_BODY";
@@ -77,6 +84,7 @@ public interface UiPerformanceSchema {
         }
     }
     static int group(int kind) {
+        if (kind >= OMEMO_UI_REQUEST && kind <= OMEMO_UI_ERROR) return 5;
         if (kind <= FRAME_OVERRUN) return 0;
         if (kind <= ADAPTER_NOTIFY || kind == LIFECYCLE_EVENT || kind == FRAGMENT_REFRESH_BODY || (kind >= REFRESH_POST_IMMEDIATE && kind <= QUEUE_STAMP_REPLACED)) return 1;
         if (kind <= BIND_OTHER) return 3;

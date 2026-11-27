@@ -337,6 +337,8 @@ public class XmppConnectionService extends Service {
             new SerialSingleThreadExecutor("DatabaseWriter");
     private final SerialSingleThreadExecutor mDatabaseReaderExecutor =
             new SerialSingleThreadExecutor("DatabaseReader");
+    private final eu.siacs.conversations.utils.OmemoUiTrustExecutor mOmemoUiTrustExecutor =
+            new eu.siacs.conversations.utils.OmemoUiTrustExecutor();
     private final SerialSingleThreadExecutor mNotificationExecutor =
             new SerialSingleThreadExecutor("NotificationExecutor");
     private final ReplacingTaskManager mRosterSyncTaskManager = new ReplacingTaskManager();
@@ -3065,6 +3067,11 @@ public class XmppConnectionService extends Service {
     @Override
     public void onDestroy() {
         destroyed = true;
+        final List<Account> uiOwners = accounts == null ? Collections.emptyList() : new ArrayList<>(accounts);
+        for (Account account : uiOwners) {
+            if (account != null && account.getAxolotlService() != null) account.getAxolotlService().closeUiTrustResolver();
+        }
+        mOmemoUiTrustExecutor.close();
         mNotificationService.dispose();
         synchronized (interruptedMucJoins) {
             interruptedMucJoins.clear();
@@ -6482,11 +6489,27 @@ public class XmppConnectionService extends Service {
             completeAccountRemoval(callback, AccountRemovalResult.FAILED);
             return;
         }
+        final AxolotlService uiOwner = account.getAxolotlService();
+        final var uiTrust = uiOwner == null ? null : uiOwner.getUiTrustResolver();
+        if (uiTrust != null) uiTrust.beginMutation();
+        final AtomicBoolean uiFinished = new AtomicBoolean();
+        final OnAccountRemoved observed = result -> {
+            if (uiFinished.compareAndSet(false, true) && uiTrust != null) {
+                if (result == AccountRemovalResult.SUCCESS) uiOwner.closeUiTrustResolver();
+                uiTrust.endMutation();
+            }
+            completeAccountRemoval(callback, result);
+        };
+        try {
         mPushManagementService.disconnect(account);
         if (requiresSecureContentRetirementForAccountRemoval(account)) {
-            deleteAccountWithSecureRetirement(account, callback);
+            deleteAccountWithSecureRetirement(account, observed);
         } else {
-            deleteAccountAfterProtectedContentRetired(account, callback);
+            deleteAccountAfterProtectedContentRetired(account, observed);
+        }
+        } catch (RuntimeException error) {
+            if (uiFinished.compareAndSet(false, true) && uiTrust != null) uiTrust.endMutation();
+            throw error;
         }
     }
 
@@ -6599,6 +6622,7 @@ public class XmppConnectionService extends Service {
     }
 
     private void releaseDeletedAccountRuntime(final Account account) {
+        if (account.getAxolotlService() != null) account.getAxolotlService().closeUiTrustResolver();
         final boolean connected = account.getStatus() == Account.State.ONLINE;
         synchronized (this.conversations) {
             for (final Conversation conversation : new ArrayList<>(conversations)) {
@@ -10906,6 +10930,15 @@ public class XmppConnectionService extends Service {
         for (OnMucRosterUpdate listener : threadSafeList(this.mOnMucRosterUpdate)) {
             listener.onMucRosterUpdate();
         }
+    }
+
+    /** Bounded by each UI resolver before admission. Never runs UI or mutating crypto getters. */
+    public void executeOmemoUiTrustRead(final Object owner, final Runnable task) {
+        mOmemoUiTrustExecutor.execute(owner, task);
+    }
+
+    public void cancelOmemoUiTrustReads(final Object owner) {
+        mOmemoUiTrustExecutor.cancel(owner);
     }
 
     public void keyStatusUpdated(AxolotlService.FetchStatus report) {

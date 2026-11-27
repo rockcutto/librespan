@@ -109,6 +109,7 @@ import eu.siacs.conversations.Conversations;
 import eu.siacs.conversations.R;
 import eu.siacs.conversations.crypto.axolotl.AxolotlService;
 import eu.siacs.conversations.crypto.axolotl.FingerprintStatus;
+import eu.siacs.conversations.security.applock.AppLockController;
 import eu.siacs.conversations.databinding.FragmentConversationBinding;
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.entities.Blockable;
@@ -262,6 +263,15 @@ public class ConversationFragment extends XmppFragment
 
     private final OnKeyStatusUpdated omemoChatKeyListener = this::onOmemoChatKeysUpdated;
     private XmppConnectionService omemoChatListenerService;
+    private final OmemoTrustUiResolver.Listener omemoUiTrustListener = this::onOmemoUiTrustChanged;
+    private OmemoTrustUiResolver omemoUiTrustResolver;
+    private OmemoTrustUiResolver.Target omemoUiTrustTarget;
+    private OmemoTrustUiResolver.Snapshot omemoUiTrustSnapshot;
+    private Object omemoUiViewOwner;
+    private boolean omemoUiForeground, omemoUiRetryError;
+    private volatile boolean omemoUiPrivacyBlocked;
+    private OmemoTrustChatState omemoUiRenderedState;
+
 
     public static final String RECENTLY_USED_QUICK_ACTION = "recently_used_quick_action";
     public static final String STATE_CONVERSATION_UUID =
@@ -3427,6 +3437,7 @@ public class ConversationFragment extends XmppFragment
                 sendMessage();
                 break;
             case REQUEST_TRUST_KEYS_CHAT_UI:
+                omemoUiRetryError = true;
                 updateOmemoTrustBanner(conversation);
                 break;
             case REQUEST_TRUST_KEYS_ATTACHMENTS:
@@ -3922,6 +3933,9 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onDetach() {
+        omemoUiForeground = false;
+        omemoUiViewOwner = null;
+        releaseOmemoUiTrustTarget();
         super.onDetach();
         this.activity = null; // TODO maybe not a good idea since some callbacks really need it
     }
@@ -4087,6 +4101,8 @@ public class ConversationFragment extends XmppFragment
     public View onCreateView(
             final LayoutInflater inflater, ViewGroup container, Bundle savedInstanceState) {
         historyPageUiSession = new Object();
+        omemoUiViewOwner = new Object();
+        omemoUiRenderedState = null;
         this.binding =
                 DataBindingUtil.inflate(inflater, R.layout.fragment_conversation, container, false);
         binding.getRoot().setOnClickListener(null); // TODO why the fuck did we do this?
@@ -4540,6 +4556,9 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onDestroyView() {
+        omemoUiViewOwner = null;
+        omemoUiForeground = false;
+        releaseOmemoUiTrustTarget();
         historyPageUiSession = null;
         discardPendingHistoryPageUiPublish();
         stickyDateScrolling = false;
@@ -6273,6 +6292,8 @@ public class ConversationFragment extends XmppFragment
                 break;
         }
         if (updated) {
+            releaseOmemoUiTrustTarget();
+            renderOmemoTrustBanner(OmemoTrustChatState.HIDDEN);
             activity.xmppConnectionService.updateConversation(conversation);
         }
         updateChatMsgHint();
@@ -6941,6 +6962,8 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onPause() {
+        omemoUiForeground = false;
+        releaseOmemoUiTrustTarget();
         if (voiceRecordingActive) {
             cancelInlineVoiceRecording();
         }
@@ -6950,6 +6973,9 @@ public class ConversationFragment extends XmppFragment
     @Override
     public void onResume() {
         super.onResume();
+        omemoUiForeground = true;
+        omemoUiPrivacyBlocked = false;
+        omemoUiRetryError = true;
         if (conversation != null) {
             updateOmemoTrustBanner(conversation);
         }
@@ -6959,6 +6985,7 @@ public class ConversationFragment extends XmppFragment
     }
 
     public void retireSecurePresentationState() {
+        omemoUiPrivacyBlocked = true;
         final ConversationsActivity targetActivity = activity;
         if (targetActivity == null || binding == null) {
             return;
@@ -6971,6 +6998,8 @@ public class ConversationFragment extends XmppFragment
                     if (binding == null) {
                         return;
                     }
+                    releaseOmemoUiTrustTarget();
+                    renderOmemoTrustBanner(OmemoTrustChatState.HIDDEN);
 
                     if (conversation != null) {
                         conversation.setReplyTo(null);
@@ -7605,6 +7634,8 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onStop() {
+        omemoUiForeground = false;
+        releaseOmemoUiTrustTarget();
         unregisterOmemoChatKeyListener();
         hideStickyDateOverlayImmediately();
         super.onStop();
@@ -7698,6 +7729,8 @@ public class ConversationFragment extends XmppFragment
         final boolean conversationChanged = originalConversation != conversation;
         this.conversation = conversation;
         if (conversationChanged) {
+            releaseOmemoUiTrustTarget();
+            if (binding != null && omemoUiViewOwner != null) renderOmemoTrustBanner(OmemoTrustChatState.HIDDEN);
             if (historyPageUiSession != null) historyPageUiSession = new Object();
             discardPendingHistoryPageUiPublish();
             forceTimelineRebuild = true;
@@ -8412,82 +8445,110 @@ public class ConversationFragment extends XmppFragment
         startActivityForResult(intent, REQUEST_TRUST_KEYS_CHAT_UI);
     }
 
-    private void updateOmemoTrustBanner(final Conversation target) {
-        if (binding == null || target == null) {
-            return;
+    private void releaseOmemoUiTrustTarget() {
+        if (omemoUiTrustResolver != null) {
+            omemoUiTrustResolver.removeListener(omemoUiTrustListener);
+            if (omemoUiTrustTarget != null)
+                omemoUiTrustResolver.release(omemoUiTrustTarget.contact, omemoUiTrustTarget.lease);
         }
-
-        OmemoTrustChatState state = resolveOmemoTrustChatState(target);
-        if (voiceRecordingActive
-                || binding.composerBlockingState.getVisibility() == View.VISIBLE
-                || (state == OmemoTrustChatState.FETCHING
-                        && !target.getAccount().isOnlineAndConnected())) {
-            state = OmemoTrustChatState.HIDDEN;
-        }
-
-        if (state == OmemoTrustChatState.HIDDEN) {
-            binding.omemoTrustBanner.setVisibility(View.GONE);
-            binding.omemoTrustAction.setOnClickListener(null);
-            return;
-        }
-
-        final boolean trustRequired = state == OmemoTrustChatState.TRUST_REQUIRED;
-        final int bannerText =
-                trustRequired
-                        ? R.string.omemo_chat_trust_required
-                        : state == OmemoTrustChatState.NO_ACTIVE_KEYS
-                                ? R.string.omemo_chat_no_active_keys
-                                : R.string.omemo_chat_fetching_keys;
-        binding.omemoTrustMessage.setText(bannerText);
-        binding.omemoTrustAction.setVisibility(trustRequired ? View.VISIBLE : View.GONE);
-        if (trustRequired) {
-            binding.omemoTrustAction.setOnClickListener(v -> openOmemoTrustKeysFromChat());
-        } else {
-            binding.omemoTrustAction.setOnClickListener(null);
-        }
-        binding.omemoTrustBanner.setVisibility(View.VISIBLE);
+        omemoUiTrustTarget = null;
+        omemoUiTrustSnapshot = null;
+        omemoUiTrustResolver = null;
     }
 
-    private OmemoTrustChatState resolveOmemoTrustChatState(final Conversation conversation) {
-        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.OMEMO_BANNER);
+    private void onOmemoUiTrustChanged() {
+        // Resolver posts one weak notification on main. Never call refresh()/refreshUi()/MAM here.
+        if (omemoUiForeground && isResumed() && omemoUiViewOwner != null && binding != null && conversation != null)
+            updateOmemoTrustBanner(conversation);
+    }
+
+    private boolean omemoUiMayDisplay(final Conversation target) {
+        return target != null && target == conversation && binding != null && omemoUiViewOwner != null
+                && omemoUiForeground && isResumed() && !omemoUiPrivacyBlocked
+                && activity != null && !activity.isFinishing() && !activity.isDestroyed()
+                && !AppLockController.snapshot(activity).getLocked();
+    }
+
+    private boolean omemoUiTargetMayPublish(final Conversation target) {
+        if (!omemoUiMayDisplay(target) || omemoUiTrustTarget == null || omemoUiTrustResolver == null
+                || omemoUiTrustResolver.isClosed()) return false;
+        final Account account = target.getAccount();
+        return omemoUiTrustTarget.canPublish(target, account, account.getAxolotlService(), activity.xmppConnectionService,
+                omemoUiViewOwner, omemoUiForeground && isResumed(), !AppLockController.snapshot(activity).getLocked(),
+                !omemoUiPrivacyBlocked, target.getNextEncryption() == Message.ENCRYPTION_AXOLOTL);
+    }
+
+    private void updateOmemoTrustBanner(final Conversation target) {
+        if (binding == null || omemoUiViewOwner == null) return;
+        OmemoTrustChatState state = resolveOmemoTrustChatState(target);
+        final boolean owned = omemoUiTargetMayPublish(target);
+        // Recheck even a ready HIDDEN result: obsolete success must not conceal a new warning.
+        if (owned && omemoUiTrustSnapshot != null
+                && !omemoUiTrustResolver.isCurrent(omemoUiTrustSnapshot, omemoUiTrustTarget.contact, omemoUiTrustTarget.lease))
+            state = OmemoTrustChatState.CHECKING;
+        if (!owned || state == OmemoTrustChatState.PROTECTED || voiceRecordingActive || binding.composerBlockingState.getVisibility() == View.VISIBLE
+                || ((state == OmemoTrustChatState.FETCHING || state == OmemoTrustChatState.CHECKING)
+                    && !target.getAccount().isOnlineAndConnected())) state = OmemoTrustChatState.HIDDEN;
+        renderOmemoTrustBanner(state);
+    }
+
+    private void renderOmemoTrustBanner(final OmemoTrustChatState state) {
+        if (binding == null || omemoUiViewOwner == null || omemoUiRenderedState == state) return;
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.OMEMO_UI_PUBLISH);
         try {
-        if (conversation == null
-                || conversation.getMode() != Conversation.MODE_SINGLE
-                || conversation.withSelf()
-                || conversation.getNextEncryption() != Message.ENCRYPTION_AXOLOTL) {
-            return OmemoTrustChatState.HIDDEN;
-        }
-
-        final AxolotlService axolotl = conversation.getAccount().getAxolotlService();
-        if (axolotl == null) {
-            return OmemoTrustChatState.HIDDEN;
-        }
-
-        final Contact contact = conversation.getContact();
-        final boolean verifiedOnly =
-                axolotl.hasVerifiedKeys(contact.getJid().asBareJid().toString());
-
-        boolean hasUsableSession = false;
-        boolean hasKnownActiveSession = false;
-
-        for (final var session : axolotl.findSessionsForContact(contact)) {
-            final FingerprintStatus trust = session.getTrust();
-            if (!trust.isActive()) {
-                continue;
+            omemoUiRenderedState = state;
+            if (state == OmemoTrustChatState.HIDDEN) {
+                binding.omemoTrustBanner.setVisibility(View.GONE);
+                binding.omemoTrustAction.setOnClickListener(null);
+                return;
             }
+            final boolean trustRequired = state == OmemoTrustChatState.TRUST_REQUIRED;
+            final int text = trustRequired ? R.string.omemo_chat_trust_required
+                    : state == OmemoTrustChatState.NO_ACTIVE_KEYS ? R.string.omemo_chat_no_active_keys
+                    : state == OmemoTrustChatState.CHECKING ? R.string.omemo_chat_checking_trust
+                    : state == OmemoTrustChatState.UNAVAILABLE ? R.string.omemo_chat_trust_unavailable
+                    : R.string.omemo_chat_fetching_keys;
+            binding.omemoTrustMessage.setText(text);
+            binding.omemoTrustAction.setVisibility(trustRequired ? View.VISIBLE : View.GONE);
+            binding.omemoTrustAction.setOnClickListener(trustRequired ? v -> openOmemoTrustKeysFromChat() : null);
+            binding.omemoTrustBanner.setVisibility(View.VISIBLE);
+        } finally { UiPerformanceDiagnostics.end(timing); }
+    }
 
-            hasKnownActiveSession = true;
-            if (trust.isTrustedAndActive() && (!verifiedOnly || trust.isVerified())) {
-                hasUsableSession = true;
+    private OmemoTrustChatState resolveOmemoTrustChatState(final Conversation target) {
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.OMEMO_BANNER);
+        try {
+            if (!omemoUiMayDisplay(target) || target.getMode() != Conversation.MODE_SINGLE
+                    || target.withSelf() || target.getNextEncryption() != Message.ENCRYPTION_AXOLOTL
+                    || voiceRecordingActive || binding.composerBlockingState.getVisibility() == View.VISIBLE) {
+                releaseOmemoUiTrustTarget();
+                return OmemoTrustChatState.HIDDEN;
             }
-        }
-
-        final boolean fetching =
-                axolotl.hasPendingKeyFetches(axolotl.getCryptoTargets(conversation));
-
-        return OmemoTrustChatState.resolve(true, hasUsableSession, hasKnownActiveSession, fetching);
-
-        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
+            final var backend = activity.xmppConnectionService;
+            final var account = target.getAccount();
+            final AxolotlService crypto = account.getAxolotlService();
+            if (backend == null || crypto == null || crypto.getUiTrustResolver().isClosed()) {
+                releaseOmemoUiTrustTarget();
+                return OmemoTrustChatState.HIDDEN;
+            }
+            if (omemoUiTrustTarget == null || !omemoUiTrustTarget.matches(target, account, crypto, backend, omemoUiViewOwner)) {
+                releaseOmemoUiTrustTarget();
+                omemoUiTrustTarget = new OmemoTrustUiResolver.Target(target, account, crypto, backend,
+                        omemoUiViewOwner, target.getJid().asBareJid().toString());
+                omemoUiTrustResolver = crypto.getUiTrustResolver();
+                omemoUiTrustResolver.addListener(omemoUiTrustListener);
+            }
+            final boolean retry = omemoUiRetryError;
+            omemoUiRetryError = false;
+            omemoUiTrustSnapshot = omemoUiTrustResolver.request(omemoUiTrustTarget.contact, omemoUiTrustTarget.lease, retry);
+            if (!omemoUiTrustTarget.canPublish(target, account, account.getAxolotlService(), activity.xmppConnectionService,
+                    omemoUiViewOwner, omemoUiForeground && isResumed(), !AppLockController.snapshot(activity).getLocked(),
+                    !omemoUiPrivacyBlocked, target.getNextEncryption() == Message.ENCRYPTION_AXOLOTL))
+                return OmemoTrustChatState.HIDDEN;
+            if (!omemoUiTrustResolver.isCurrent(omemoUiTrustSnapshot, omemoUiTrustTarget.contact, omemoUiTrustTarget.lease))
+                return OmemoTrustChatState.CHECKING;
+            return omemoUiTrustSnapshot.state;
+        } finally { UiPerformanceDiagnostics.end(timing); }
     }
 
     private void updateComposerBlockingState(final Conversation conversation) {

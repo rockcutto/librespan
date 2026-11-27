@@ -8,7 +8,24 @@ public enum OmemoTrustChatState {
     HIDDEN,
     FETCHING,
     TRUST_REQUIRED,
-    NO_ACTIVE_KEYS;
+    NO_ACTIVE_KEYS,
+    CHECKING,
+    UNAVAILABLE,
+    PROTECTED;
+
+    public static final class Summary {
+        private final boolean verifiedOnly;
+        private boolean usable, active;
+        public Summary(boolean verifiedOnly) { this.verifiedOnly = verifiedOnly; }
+        public void include(boolean active, boolean trustedAndActive, boolean verified) {
+            if (!active) return;
+            this.active = true;
+            if (trustedAndActive && (!verifiedOnly || verified)) usable = true;
+        }
+        public OmemoTrustChatState resolve(boolean fetching) {
+            return OmemoTrustChatState.resolve(true, usable, active, fetching);
+        }
+    }
 
     public static OmemoTrustChatState resolve(
             final boolean omemoDirectChat,

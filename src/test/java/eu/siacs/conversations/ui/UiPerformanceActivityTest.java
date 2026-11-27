@@ -63,7 +63,7 @@ public class UiPerformanceActivityTest {
             }
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
-            assertTrue(output.toString(StandardCharsets.UTF_8.name()).contains("schema=2"));
+            assertTrue(output.toString(StandardCharsets.UTF_8.name()).contains("schema=" + eu.siacs.conversations.ui.diagnostics.UiPerformanceData.SCHEMA));
             assertEquals(0, ((Integer) field(page, "reportJobs")).intValue());
             assertFalse((Boolean) field(page, "exportPending"));
         } finally {

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="omemo_chat_checking_trust">Schlüssel werden geprüft…</string>
+    <string name="omemo_chat_trust_unavailable">Schlüsselstatus vorübergehend nicht verfügbar</string>
+</resources>

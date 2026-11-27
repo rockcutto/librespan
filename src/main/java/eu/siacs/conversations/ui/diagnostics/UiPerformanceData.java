@@ -5,9 +5,9 @@ import java.util.concurrent.atomic.AtomicLongArray;
 
 /** Numeric-only, bounded, Android-independent capture. No monitor, strings or caller objects in writes. */
 public final class UiPerformanceData {
-    public static final int SCHEMA = 2;
+    public static final int SCHEMA = 3;
     public static final int EVENTS = 256, SLOW_EVENTS = 32, HITCH_EVENTS = 16, ACTIVE = 128;
-    public static final int OPS = 73, BINS = 25;
+    public static final int OPS = 81, BINS = 25;
     // Histogram upper bounds: 1 us, powers of two through ~8.4 s, then overflow.
     private static final long NS_PER_US = 1000L;
     private final AtomicLong ids;

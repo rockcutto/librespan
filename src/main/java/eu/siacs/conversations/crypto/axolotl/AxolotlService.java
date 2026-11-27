@@ -49,6 +49,12 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
+import android.os.Handler;
+import android.os.Looper;
+import eu.siacs.conversations.ui.OmemoTrustChatState;
+import eu.siacs.conversations.ui.OmemoTrustUiResolver;
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.entities.Account;
@@ -98,6 +104,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     private final Map<Jid, Boolean> fetchDeviceListStatus = new HashMap<>();
     private final HashMap<Jid, List<OnDeviceIdsFetched>> fetchDeviceIdsMap = new HashMap<>();
     private final SerialSingleThreadExecutor executor;
+    private final OmemoTrustUiResolver uiTrust;
+    private static final Runnable UI_TRUST_PRIVACY_INVALIDATION = OmemoTrustUiResolver.processRevision()::invalidatePresentation;
     private final Set<SignalProtocolAddress> healingAttempts = new HashSet<>();
     private final HashSet<Integer> cleanedOwnDeviceIds = new HashSet<>();
     private final Set<Integer> PREVIOUSLY_REMOVED_FROM_ANNOUNCEMENT = new HashSet<>();
@@ -117,12 +125,52 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         }
         this.mXmppConnectionService = connectionService;
         this.account = account;
-        this.axolotlStore = new SQLiteAxolotlStore(this.account, this.mXmppConnectionService);
+        final Handler uiHandler = new Handler(Looper.getMainLooper());
+        this.uiTrust = new OmemoTrustUiResolver(command -> connectionService.executeOmemoUiTrustRead(this, command), command -> uiHandler.post(command),
+                this::computeUiTrustState, new OmemoTrustUiResolver.Trace() {
+                    public long begin(int kind) { return UiPerformanceDiagnostics.begin(kind); }
+                    public void end(long token) { UiPerformanceDiagnostics.end(token); }
+                    public void point(int kind) { UiPerformanceDiagnostics.point(kind); }
+                }, OmemoTrustUiResolver.processRevision());
+        this.axolotlStore = new SQLiteAxolotlStore(this.account, this.mXmppConnectionService, uiTrust);
         this.deviceIds = new HashMap<>();
         this.messageCache = new HashMap<>();
-        this.sessions = new SessionMap(mXmppConnectionService, axolotlStore, account);
-        this.fetchStatusMap = new FetchStatusMap();
+        this.sessions = new SessionMap(mXmppConnectionService, axolotlStore, account, uiTrust);
+        this.fetchStatusMap = new FetchStatusMap(uiTrust);
         this.executor = new SerialSingleThreadExecutor("Axolotl");
+        SecureContentCryptoSessionRuntimeV1.addPresentationInvalidationListener(UI_TRUST_PRIVACY_INVALIDATION);
+    }
+
+    /** Presentation cache only: encryption and trust decisions must never consult this object. */
+    public OmemoTrustUiResolver getUiTrustResolver() { return uiTrust; }
+
+    public void closeUiTrustResolver() {
+        uiTrust.close();
+        mXmppConnectionService.cancelOmemoUiTrustReads(this);
+    }
+
+    /** Read-only public metadata on the existing DatabaseReader; no crypto normalizer or ratchet work. */
+    private OmemoTrustChatState computeUiTrustState(final String name) {
+        // Existing read-only protection predicate, on the worker. Never request vault write authority.
+        if (SecureContentCryptoSessionRuntimeV1.requiresAuthentication(mXmppConnectionService))
+            return OmemoTrustChatState.PROTECTED;
+        final boolean verifiedOnly = axolotlStore.hasVerifiedFingerprintForUi(name);
+        final OmemoTrustChatState.Summary summary = new OmemoTrustChatState.Summary(verifiedOnly);
+        for (XmppAxolotlSession session : sessions.snapshotValues(name)) {
+            FingerprintStatus trust = axolotlStore.getFingerprintStatusForUi(session.getFingerprint());
+            if (trust == null) trust = FingerprintStatus.createActiveUndecided();
+            summary.include(trust.isActive(), trust.isTrustedAndActive(), trust.isVerified());
+        }
+        final String own = account.getJid().asBareJid().toString();
+        boolean fetching = fetchStatusMap.snapshotValues(own).contains(FetchStatus.PENDING)
+                || fetchStatusMap.snapshotValues(name).contains(FetchStatus.PENDING);
+        synchronized (fetchDeviceIdsMap) { fetching |= fetchDeviceIdsMap.containsKey(Jid.of(name)); }
+        return summary.resolve(fetching);
+    }
+
+    /** Startup repair may precede Account installing this exact service; repaint after installation. */
+    public void onAccountServiceInstalled() {
+        if (axolotlStore.normalizedAtStartup()) mXmppConnectionService.updateConversationUi();
     }
 
     public static String getLogprefix(Account account) {
@@ -214,23 +262,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
      * back to UNDECIDED. This is local policy only; no XMPP/OMEMO wire format is changed.
      */
     private void enforceVerifiedContactPolicy(final String name) {
-        if (name == null || name.equals(account.getJid().asBareJid().toString())) {
-            return;
-        }
-        if (!axolotlStore.hasVerifiedFingerprint(name)) {
-            return;
-        }
-        for (final XmppAxolotlSession session : this.sessions.getAll(name).values()) {
-            final FingerprintStatus trust = session.getTrust();
-            if (trust.getTrust() == FingerprintStatus.Trust.TRUSTED) {
-                Log.w(
-                        Config.LOGTAG,
-                        getLogprefix(account)
-                                + "strict trust policy: requiring verification for "
-                                + session.getRemoteAddress());
-                session.setTrust(trust.toUndecided());
-            }
-        }
+        if (name == null || name.equals(account.getJid().asBareJid().toString())) return;
+        axolotlStore.normalizeVerifiedContactTrust(name);
     }
 
     private boolean mayEncryptToRemoteSession(final XmppAxolotlSession session) {
@@ -269,13 +302,16 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
      * @return the restored public fingerprint
      */
     public synchronized String restoreIdentityKeyPair(final IdentityKeyPair restoredIdentity) {
+        uiTrust.beginMutation();
+        try {
+
         final int previousDeviceId = getOwnDeviceId();
         axolotlStore.restoreIdentityKeyPair(restoredIdentity);
         final int restoredDeviceId = getOwnDeviceId();
 
         sessions.clear();
         fetchStatusMap.clear();
-        fetchDeviceIdsMap.clear();
+        synchronized (fetchDeviceIdsMap) { fetchDeviceIdsMap.clear(); }
         fetchDeviceListStatus.clear();
         messageCache.clear();
         resetBrokenness();
@@ -305,6 +341,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
             publishBundlesIfNeeded(true, false);
         }
         return getOwnFingerprint();
+
+        } finally { uiTrust.endMutation(); }
     }
 
     public Set<IdentityKey> getKeysWithTrust(FingerprintStatus status) {
@@ -442,32 +480,51 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     public void clearRuntimeSecrets() {
+        uiTrust.beginMutation();
+        try {
+
         axolotlStore.clearRuntimeSecrets();
         sessions.clear();
         postponedSessions.clear();
         postponedHealing.clear();
         messageCache.clear();
         healingAttempts.clear();
+
+        } finally { uiTrust.endMutation(); }
     }
 
 
     public void clearErrorsInFetchStatusMap(Jid jid) {
+        uiTrust.beginMutation();
+        try {
+
         fetchStatusMap.clearErrorFor(jid);
         fetchDeviceListStatus.remove(jid);
+
+        } finally { uiTrust.endMutation(); }
     }
 
     public void regenerateKeys(boolean wipeOther) {
+        uiTrust.beginMutation();
+        try {
+
         axolotlStore.regenerate();
         sessions.clear();
         fetchStatusMap.clear();
-        fetchDeviceIdsMap.clear();
+        synchronized (fetchDeviceIdsMap) { fetchDeviceIdsMap.clear(); }
         fetchDeviceListStatus.clear();
         publishBundlesIfNeeded(true, wipeOther);
+
+        } finally { uiTrust.endMutation(); }
     }
 
     public void destroy() {
-        Log.d(Config.LOGTAG, account.getJid().asBareJid() + ": destroying old axolotl service. no longer in use");
-        mXmppConnectionService.databaseBackend.wipeAxolotlDb(account);
+        uiTrust.beginMutation();
+        try {
+            Log.d(Config.LOGTAG, account.getJid().asBareJid() + ": destroying old axolotl service. no longer in use");
+            mXmppConnectionService.databaseBackend.wipeAxolotlDb(account);
+            closeUiTrustResolver();
+        } finally { uiTrust.endMutation(); }
     }
 
     public AxolotlService makeNew() {
@@ -675,6 +732,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
             }
             this.lastDeviceListNotificationHash = hash;
         }
+        uiTrust.beginMutation();
+        try {
         boolean needsPublishing = me && !deviceIds.contains(getOwnDeviceId());
         if (me) {
             deviceIds.remove(getOwnDeviceId());
@@ -737,6 +796,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         } else {
             Log.d(Config.LOGTAG, "skipped device list update because it hasn't changed");
         }
+
+        } finally { uiTrust.endMutation(); }
     }
 
     public void wipeOtherPepDevices() {
@@ -1373,6 +1434,9 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void fetchDeviceIds(final Jid jid, OnDeviceIdsFetched callback) {
+        uiTrust.beginMutation();
+        try {
+
         final Iq packet;
         final List<OnDeviceIdsFetched> requestCallbacks;
         synchronized (this.fetchDeviceIdsMap) {
@@ -1397,6 +1461,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         }
         if (packet != null) {
             mXmppConnectionService.sendIqPacket(account, packet, response -> executor.execute(() -> {
+                uiTrust.beginMutation();
+                try {
                 // Claim this IQ before registration or listeners can reenter fetchDeviceIds.
                 final List<OnDeviceIdsFetched> callbacks =
                         claimDeviceIdsCallbacks(fetchDeviceIdsMap, jid, requestCallbacks);
@@ -1436,8 +1502,11 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
                     }
                 }
                 mXmppConnectionService.keyStatusUpdated(report);
+                } finally { uiTrust.endMutation(); }
             }), OMEMO_IQ_TIMEOUT_SECONDS);
         }
+
+        } finally { uiTrust.endMutation(); }
     }
 
     private void fetchDeviceIds(List<Jid> jids, final OnMultipleDeviceIdFetched callback) {
@@ -2185,12 +2254,24 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     private static class AxolotlAddressMap<T> {
         protected final Object MAP_LOCK = new Object();
         protected Map<String, Map<Integer, T>> map;
+        private final OmemoTrustUiResolver uiTrust;
 
-        public AxolotlAddressMap() {
+        public AxolotlAddressMap(OmemoTrustUiResolver uiTrust) {
+            this.uiTrust = uiTrust;
             this.map = new HashMap<>();
         }
 
+        public List<T> snapshotValues(String name) {
+            synchronized (MAP_LOCK) {
+                Map<Integer, T> devices = map.get(name);
+                return devices == null ? new ArrayList<>() : new ArrayList<>(devices.values());
+            }
+        }
+
         public void put(SignalProtocolAddress address, T value) {
+        uiTrust.beginMutation();
+        try {
+
             synchronized (MAP_LOCK) {
                 Map<Integer, T> devices = map.get(address.getName());
                 if (devices == null) {
@@ -2199,7 +2280,9 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
                 }
                 devices.put(address.getDeviceId(), value);
             }
-        }
+
+        } finally { uiTrust.endMutation(); }
+    }
 
         public T get(SignalProtocolAddress address) {
             synchronized (MAP_LOCK) {
@@ -2222,6 +2305,9 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         }
 
         public T remove(final SignalProtocolAddress address) {
+        uiTrust.beginMutation();
+        try {
+
             synchronized (MAP_LOCK) {
                 final Map<Integer, T> devices = map.get(address.getName());
                 if (devices == null) {
@@ -2233,7 +2319,9 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
                 }
                 return removed;
             }
-        }
+
+        } finally { uiTrust.endMutation(); }
+    }
 
         public boolean hasAny(SignalProtocolAddress address) {
             synchronized (MAP_LOCK) {
@@ -2243,8 +2331,13 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         }
 
         public void clear() {
-            map.clear();
-        }
+        uiTrust.beginMutation();
+        try {
+
+            synchronized (MAP_LOCK) { map.clear(); }
+
+        } finally { uiTrust.endMutation(); }
+    }
 
     }
 
@@ -2252,8 +2345,8 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         private final XmppConnectionService xmppConnectionService;
         private final Account account;
 
-        public SessionMap(XmppConnectionService service, SQLiteAxolotlStore store, Account account) {
-            super();
+        public SessionMap(XmppConnectionService service, SQLiteAxolotlStore store, Account account, OmemoTrustUiResolver uiTrust) {
+            super(uiTrust);
             this.xmppConnectionService = service;
             this.account = account;
             this.fillMap(store);
@@ -2315,8 +2408,13 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private static class FetchStatusMap extends AxolotlAddressMap<FetchStatus> {
+        private final OmemoTrustUiResolver uiTrust;
+        FetchStatusMap(OmemoTrustUiResolver uiTrust) { super(uiTrust); this.uiTrust = uiTrust; }
 
         public void clearErrorFor(Jid jid) {
+        uiTrust.beginMutation();
+        try {
+
             synchronized (MAP_LOCK) {
                 Map<Integer, FetchStatus> devices = this.map.get(jid.asBareJid().toString());
                 if (devices == null) {
@@ -2329,7 +2427,9 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
                     }
                 }
             }
-        }
+
+        } finally { uiTrust.endMutation(); }
+    }
     }
 
     public static class OmemoVerifiedPayload<T> {
