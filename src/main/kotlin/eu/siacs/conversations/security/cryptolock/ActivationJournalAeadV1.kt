@@ -4,6 +4,9 @@
 
 package eu.siacs.conversations.security.cryptolock
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceSchema
+
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import java.security.GeneralSecurityException
@@ -39,6 +42,8 @@ internal class ActivationJournalAeadV1 {
         envelope: ByteArray,
         associatedData: ByteArray,
     ): ByteArray {
+        val __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceSchema.JOURNAL_DECRYPT)
+        try {
         if (envelope.size < MIN_ENVELOPE_SIZE || envelope[0] != FORMAT_VERSION) {
             throw GeneralSecurityException("unsupported activation journal envelope")
         }
@@ -63,6 +68,8 @@ internal class ActivationJournalAeadV1 {
             iv.fill(0)
             protectedBytes.fill(0)
         }
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf) }
     }
 
     private fun existingKey(): SecretKey? {

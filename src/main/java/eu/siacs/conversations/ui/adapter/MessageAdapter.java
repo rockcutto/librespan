@@ -1,5 +1,7 @@
 package eu.siacs.conversations.ui.adapter;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.Manifest;
 import android.app.Activity;
 import android.app.Dialog;
@@ -319,8 +321,12 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
 
     @Override
     public void notifyDataSetChanged() {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ADAPTER_NOTIFY);
+        try {
         updateMessageEnterAnimationCandidates();
         super.notifyDataSetChanged();
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     private void updateMessageEnterAnimationCandidates() {
@@ -3443,6 +3449,8 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
 
     @Override
     public View getView(int position, View view, ViewGroup parent) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.BIND_OTHER);
+        try {
         if (getItemViewType(position) == ALBUM_CONTINUATION
                 || getItemViewType(position) == CAPTION_CONTINUATION
                 || getItemViewType(position) == CALL_GROUP_CONTINUATION) {
@@ -3485,12 +3493,21 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
         if (message.isFileOrImage()
                 && !message.isSecureMediaPresentationMetadataResolved()) {
             SecureMessageMediaUiBridge.hydratePresentationMetadata(
-                    activity, message, () -> notifyDataSetChanged());
+                    activity, message, () -> {
+                        UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.MEDIA_NOTIFY);
+                        notifyDataSetChanged();
+                    });
         }
         if (message.isFileOrImage() && !message.isDeleted() && message.getTransferable() == null) {
-            SecureAudioPresentation.hydrate(activity, message, () -> notifyDataSetChanged());
+            SecureAudioPresentation.hydrate(activity, message, () -> {
+                UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.AUDIO_NOTIFY);
+                notifyDataSetChanged();
+            });
         }
         final int type = getItemViewType(position);
+        UiPerformanceDiagnostics.reclassify(__uiPerf,
+                type == DATE_SEPARATOR || type == STATUS || type == RTP_SESSION
+                        ? UiPerformanceDiagnostics.BIND_STATUS : UiPerformanceDiagnostics.BIND_OTHER);
 
         int oldPosition = -1;
         ViewHolder viewHolder;
@@ -3746,6 +3763,7 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
                     bubbleColor,
                     message.getConversation().getMode() == Conversational.MODE_SINGLE);
         } else if (mediaAlbum.size() > 1) {
+            UiPerformanceDiagnostics.reclassify(__uiPerf, UiPerformanceDiagnostics.BIND_ALBUM);
             displayMediaAlbum(viewHolder, mediaAlbum, bubbleColor);
         } else if (unInitiatedButKnownSize || message.isDeleted() || (transferable != null && transferable.getStatus() != Transferable.STATUS_UPLOADING)) {
             final String transferMime = message.getMimeType();
@@ -3777,8 +3795,10 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
             }
         } else if (message.isFileOrImage() && message.getEncryption() != Message.ENCRYPTION_PGP && message.getEncryption() != Message.ENCRYPTION_DECRYPTION_FAILED) {
             if (shouldRenderMediaPreview(message)) {
+                UiPerformanceDiagnostics.reclassify(__uiPerf, UiPerformanceDiagnostics.BIND_MEDIA);
                 displayMediaPreviewMessage(viewHolder, message, bubbleColor);
             } else if (SecureAudioPresentation.isAudio(activity, message)) {
+                UiPerformanceDiagnostics.reclassify(__uiPerf, UiPerformanceDiagnostics.BIND_AUDIO);
                 displayAudioMessage(viewHolder, message, bubbleColor);
             } else {
                 displayOpenableMessage(viewHolder, message, bubbleColor);
@@ -3838,6 +3858,7 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
                     }
                 }
             } else {
+                UiPerformanceDiagnostics.reclassify(__uiPerf, UiPerformanceDiagnostics.BIND_TEXT);
                 displayTextMessage(
                         viewHolder,
                         message,
@@ -4048,6 +4069,8 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
         }
 
         return view;
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     @Nullable

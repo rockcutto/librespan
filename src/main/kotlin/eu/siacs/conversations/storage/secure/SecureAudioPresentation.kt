@@ -1,5 +1,8 @@
 package eu.siacs.conversations.storage.secure
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceSchema
+
 import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -67,13 +70,19 @@ object SecureAudioPresentation {
     /** Reserve before queueing, so repeated row binds never queue duplicate metadata reads. */
     @JvmStatic
     fun hydrate(activity: XmppActivity, message: Message, onLoaded: Runnable) {
+        UiPerformanceDiagnostics.point(UiPerformanceSchema.AUDIO_REQUEST, UiPerformanceSchema.AUDIO_METADATA)
         if (!AudioAttachmentPresentation.needsInspection(message.mimeType)) return
         val context = activity.applicationContext
         val account = message.conversation.account.uuid
         val messageUuid = message.uuid
         val mime = message.mimeType
         val ticket = cache.begin(key(account, messageUuid), epoch(context), available(context)) ?: return
+        val __uiQueue = UiPerformanceDiagnostics.begin(UiPerformanceSchema.AUDIO_QUEUE, UiPerformanceSchema.AUDIO_METADATA)
         executor.execute {
+            UiPerformanceDiagnostics.end(__uiQueue)
+            val __uiWork = UiPerformanceDiagnostics.begin(UiPerformanceSchema.AUDIO_WORK, UiPerformanceSchema.AUDIO_METADATA)
+            val __uiSource = UiPerformanceDiagnostics.pushSource(UiPerformanceSchema.AUDIO_METADATA)
+            try {
             val result = try {
                 val store = (activity.application as Conversations).secureContentStoreProvider.get()
                 read(context, store, account, messageUuid, mime, ticket)
@@ -89,9 +98,16 @@ object SecureAudioPresentation {
                         message.isFileOrImage && !message.isDeleted && !message.isRetracted && !message.isModerated
                     ) {
                         // Adapter rebinds its current data; no captured row is mutated here.
-                        onLoaded.run()
+                        UiPerformanceDiagnostics.point(UiPerformanceSchema.AUDIO_COMPLETION, UiPerformanceSchema.AUDIO_METADATA)
+                val __uiCallbackSource = UiPerformanceDiagnostics.pushSource(UiPerformanceSchema.AUDIO_METADATA)
+                try { onLoaded.run() } finally { UiPerformanceDiagnostics.popSource(__uiCallbackSource) }
                     }
                 }
+            }
+
+            } finally {
+                UiPerformanceDiagnostics.popSource(__uiSource)
+                UiPerformanceDiagnostics.end(__uiWork)
             }
         }
     }

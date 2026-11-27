@@ -602,6 +602,11 @@
         </intent>
 
         <Preference
+            android:key="ui_performance"
+            android:layout="@layout/preference_subnavigation_row"
+            android:title="@string/ui_perf_title"
+            android:summary="@string/ui_perf_pref_summary" />
+        <Preference
             android:key="secure_media_perf"
                 android:layout="@layout/preference_subnavigation_row"
                 android:title="@string/secure_media_perf_title"

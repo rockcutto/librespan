@@ -1,5 +1,7 @@
 package eu.siacs.conversations.entities;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import static eu.siacs.conversations.entities.Bookmark.printableValue;
 
 import android.content.ContentValues;
@@ -347,7 +349,12 @@ public class Conversation extends AbstractEntity
 
     public Message getFirstUnreadMessage() {
         Message first = null;
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             for (int i = messages.size() - 1; i >= 0; --i) {
                 if (messages.get(i).isRead()) {
                     return first;
@@ -355,6 +362,9 @@ public class Conversation extends AbstractEntity
                     first = messages.get(i);
                 }
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
         return first;
     }
@@ -913,15 +923,29 @@ public class Conversation extends AbstractEntity
 
 
     public void populateWithMessages(final List<Message> messages) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.POPULATE);
+        try {
         if (historyPartMessages.size() > 0) {
             messages.clear();
             messages.addAll(this.historyPartMessages);
+            if (UiPerformanceDiagnostics.isEnabled()) UiPerformanceDiagnostics.messageSelectionSize(this.historyPartMessages.size());
         } else {
-            synchronized (this.messages) {
+            {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
+        synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
                 messages.clear();
                 messages.addAll(this.messages);
-            }
+                if (UiPerformanceDiagnostics.isEnabled()) UiPerformanceDiagnostics.messageSelectionSize(this.messages.size());
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
         }
+        }
+        }
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     /**
@@ -932,8 +956,16 @@ public class Conversation extends AbstractEntity
      * currently showing.</p>
      */
     public List<Message> snapshotMessages() {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             return new ArrayList<>(this.messages);
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
@@ -961,8 +993,16 @@ public class Conversation extends AbstractEntity
     }
 
     public int countMessages() {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             return this.messages.size();
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
@@ -1050,7 +1090,12 @@ public class Conversation extends AbstractEntity
     }
 
     public boolean isRead() {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             for (final Message message : Lists.reverse(this.messages)) {
                 if (message.isRead() && message.getType() == Message.TYPE_RTP_SESSION) {
                     continue;
@@ -1058,12 +1103,20 @@ public class Conversation extends AbstractEntity
                 return message.isRead();
             }
             return true;
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
     public List<Message> markRead(final String upToUuid) {
         final ImmutableList.Builder<Message> unread = new ImmutableList.Builder<>();
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             for (final Message message : this.messages) {
                 if (!message.isRead()) {
                     message.markRead();
@@ -1073,6 +1126,9 @@ public class Conversation extends AbstractEntity
                     return unread.build();
                 }
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
         return unread.build();
     }
@@ -1117,7 +1173,12 @@ public class Conversation extends AbstractEntity
     }
 
     public Message getLatestMessage() {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             if (this.messages.size() == 0) {
                 Message message = new Message(this, "", Message.ENCRYPTION_NONE);
                 message.setType(Message.TYPE_STATUS);
@@ -1126,6 +1187,9 @@ public class Conversation extends AbstractEntity
             } else {
                 return this.messages.get(this.messages.size() - 1);
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
@@ -1522,12 +1586,20 @@ public class Conversation extends AbstractEntity
     }
 
     public Message findDuplicateMessage(Message message) {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             for (int i = this.messages.size() - 1; i >= 0; --i) {
                 if (this.messages.get(i).similar(message)) {
                     return this.messages.get(i);
                 }
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
         return null;
     }
@@ -1789,19 +1861,35 @@ public class Conversation extends AbstractEntity
         boolean added = false;
         if (nextCounterpart == null) {
             if (!message.isPrivateMessage() && message.encryption != Message.ENCRYPTION_OTR) {
-                synchronized (this.messages) {
+                {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
+        synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
                     this.messages.add(message);
                     actualizeReplyMessages(this.messages, List.of(message));
                     added = true;
-                }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
+        }
             }
         } else {
             if ((message.isPrivateMessage() || message.encryption == Message.ENCRYPTION_OTR) && Objects.equals(res1, res2)) {
-                synchronized (this.messages) {
+                {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
+        synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
                     this.messages.add(message);
                     actualizeReplyMessages(this.messages, List.of(message));
                     added = true;
-                }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
+        }
             }
         }
         if (added) {
@@ -1819,7 +1907,12 @@ public class Conversation extends AbstractEntity
                 || message.isPrivateMessage() || message.encryption == Message.ENCRYPTION_OTR) {
             return;
         }
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             // Pages are ordered after fin. Walk backwards only across newer live messages;
             // the common in-order path is an O(1) append. Equal timestamps remain stable.
             int index = this.messages.size();
@@ -1828,6 +1921,9 @@ public class Conversation extends AbstractEntity
             }
             this.messages.add(index, message);
             actualizeReplyMessages(this.messages, List.of(message));
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
         markTimelineChanged();
     }
@@ -1900,7 +1996,12 @@ public class Conversation extends AbstractEntity
 
         }
 
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             List<Message> properListToAdd;
 
             if (fromPagination && !historyPartMessages.isEmpty() && checkIsMergeable(newM)) {
@@ -1928,6 +2029,9 @@ public class Conversation extends AbstractEntity
             if (added) {
                 markTimelineChanged();
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
@@ -1980,7 +2084,12 @@ public class Conversation extends AbstractEntity
     }
 
     public void sort() {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
             Collections.sort(
                     this.messages,
                     (left, right) -> {
@@ -1993,6 +2102,9 @@ public class Conversation extends AbstractEntity
                         }
                     });
             untieMessages();
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
         markTimelineChanged();
     }

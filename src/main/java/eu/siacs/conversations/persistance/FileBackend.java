@@ -1,5 +1,7 @@
 package eu.siacs.conversations.persistance;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.res.Resources;
@@ -2010,6 +2012,8 @@ public class FileBackend {
     }
 
     public Bitmap cropCenter(Uri image, int newHeight, int newWidth) {
+        final long __uiPerf = UiPerformanceDiagnostics.inToolbar() ? UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.AVATAR_DECODE) : 0;
+        try {
         if (image == null) {
             return null;
         }
@@ -2050,6 +2054,8 @@ public class FileBackend {
         } finally {
             close(is);
         }
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     public Bitmap cropCenterSquare(Bitmap input, int size) {

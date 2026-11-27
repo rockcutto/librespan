@@ -1,5 +1,7 @@
 package eu.siacs.conversations.parser;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.os.Build;
 import android.text.Html;
 import android.util.Log;
@@ -712,6 +714,8 @@ public class MessageParser extends AbstractParser
 
     @Override
     public void accept(final im.conversations.android.xmpp.model.stanza.Message original) {
+        final long __uiSource = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MESSAGE);
+        try {
         if (handleErrorMessage(account, original)) {
             return;
         }
@@ -1328,7 +1332,8 @@ public class MessageParser extends AbstractParser
                 }
                 if (message == null) {
                     if (query == null && extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet)) {
-                        mXmppConnectionService.updateConversationUi();
+                        final long __uiTyping = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.TYPING);
+                    try { mXmppConnectionService.updateConversationUi(); } finally { UiPerformanceDiagnostics.popSource(__uiTyping); }
                     }
                     if (query != null && status == Message.STATUS_SEND && remoteMsgId != null) {
                         Message previouslySent = conversation.findSentMessageWithUuid(remoteMsgId);
@@ -1885,7 +1890,8 @@ public class MessageParser extends AbstractParser
 
             if (query == null) {
                 extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet);
-                mXmppConnectionService.updateConversationUi();
+                final long __uiTyping = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.TYPING);
+                    try { mXmppConnectionService.updateConversationUi(); } finally { UiPerformanceDiagnostics.popSource(__uiTyping); }
             }
 
             if (mXmppConnectionService.confirmMessages()
@@ -1985,7 +1991,8 @@ public class MessageParser extends AbstractParser
             }
 
             if (query == null && extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet)) {
-                mXmppConnectionService.updateConversationUi();
+                final long __uiTyping = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.TYPING);
+                    try { mXmppConnectionService.updateConversationUi(); } finally { UiPerformanceDiagnostics.popSource(__uiTyping); }
             }
 
             if (isTypeGroupChat) {
@@ -2273,6 +2280,8 @@ public class MessageParser extends AbstractParser
             if (mamResult != null) mamResult.close();
             if (query != null) query.diagnostics.parsed(mamParseStarted);
         }
+
+        } finally { UiPerformanceDiagnostics.popSource(__uiSource); }
     }
 
     private static void mamOutcome(

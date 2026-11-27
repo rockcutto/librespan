@@ -29,6 +29,8 @@
 
 package eu.siacs.conversations.ui;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
@@ -220,12 +222,16 @@ public class ConversationsActivity extends XmppActivity
 
     @Override
     protected void refreshUiReal() {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ACTIVITY_REFRESH);
+        try {
         invalidateOptionsMenu();
         for (@IdRes int id : FRAGMENT_ID_NOTIFICATION_ORDER) {
             refreshFragment(id);
         }
         invalidateActionBarTitle();
         refreshForNewCaps = false;
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     @Override
@@ -1185,6 +1191,9 @@ public class ConversationsActivity extends XmppActivity
 
     private void updateConversationToolbarAvatar(
             @NonNull final MaterialToolbar toolbar, @Nullable final Conversation conversation) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TOOLBAR_BITMAP);
+        final long __uiToolbar = UiPerformanceDiagnostics.enterToolbar();
+        try {
         if (conversation == null || xmppConnectionService == null) {
             toolbar.setLogo(null);
             return;
@@ -1214,12 +1223,16 @@ public class ConversationsActivity extends XmppActivity
             logoView.setLayoutParams(params);
             logoView.setOnClickListener(v -> openConversationDetails(conversation));
         }
+
+        } finally { UiPerformanceDiagnostics.exitToolbar(__uiToolbar); UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     private Bitmap createToolbarAvatarBitmap(
             @NonNull final Bitmap source,
             @NonNull final Conversation conversation,
             final int avatarSize) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TOOLBAR_COMPOSITE);
+        try {
         final Bitmap result =
                 Bitmap.createBitmap(avatarSize, avatarSize, Bitmap.Config.ARGB_8888);
         final Canvas canvas = new Canvas(result);
@@ -1252,6 +1265,8 @@ public class ConversationsActivity extends XmppActivity
             }
         }
         return result;
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     public void applyConversationChrome(

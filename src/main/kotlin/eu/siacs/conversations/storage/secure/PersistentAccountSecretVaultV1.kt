@@ -4,6 +4,9 @@
 
 package eu.siacs.conversations.storage.secure
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceSchema
+
 import android.content.Context
 import android.util.Base64
 
@@ -75,15 +78,24 @@ internal class PersistentAccountSecretVaultV1(
     fun put(
         key: AccountSecretKeyV1,
         plaintext: ByteArray,
-    ): AccountSecretVaultResultV1<Unit> = core.put(key, plaintext)
+    ): AccountSecretVaultResultV1<Unit> {
+        val __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceSchema.VAULT_WRITE)
+        try { return core.put(key, plaintext) } finally { UiPerformanceDiagnostics.end(__uiPerf) }
+    }
 
     fun open(
         key: AccountSecretKeyV1,
-    ): AccountSecretVaultResultV1<AccountSecretValueV1?> = core.open(key)
+    ): AccountSecretVaultResultV1<AccountSecretValueV1?> {
+        val __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceSchema.VAULT_READ)
+        try { return core.open(key) } finally { UiPerformanceDiagnostics.end(__uiPerf) }
+    }
 
     fun delete(
         key: AccountSecretKeyV1,
-    ): AccountSecretVaultResultV1<Unit> = core.delete(key)
+    ): AccountSecretVaultResultV1<Unit> {
+        val __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceSchema.VAULT_WRITE)
+        try { return core.delete(key) } finally { UiPerformanceDiagnostics.end(__uiPerf) }
+    }
 
     fun deleteAccountAuthenticationSecrets(accountUuid: String): Boolean {
         val keys =

@@ -134,6 +134,13 @@ ext {
 }
 
 android {
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"
+        }
+    }
+
     namespace 'eu.siacs.conversations'
     compileSdk 34
 

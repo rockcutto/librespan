@@ -1,5 +1,7 @@
 package eu.siacs.conversations.crypto.axolotl;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.util.Log;
 import android.util.LruCache;
 
@@ -294,6 +296,8 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 	 * device being removed from the current PEP device list.
 	 */
 	public boolean hasVerifiedFingerprint(String bareJid) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.HAS_VERIFIED);
+        try {
 		for (IdentityKey identityKey : mXmppConnectionService.databaseBackend.loadIdentityKeys(account, bareJid)) {
 			final String fingerprint = CryptoHelper.bytesToHex(identityKey.getPublicKey().serialize());
 			final FingerprintStatus status = getFingerprintStatus(fingerprint);
@@ -302,7 +306,9 @@ public class SQLiteAxolotlStore implements SignalProtocolStore {
 			}
 		}
 		return false;
-	}
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
+    }
 
 	// --------------------------------------
 	// SessionStore

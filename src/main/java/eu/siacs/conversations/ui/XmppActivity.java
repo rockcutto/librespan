@@ -1,5 +1,7 @@
 package eu.siacs.conversations.ui;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
@@ -153,8 +155,15 @@ public abstract class XmppActivity extends ActionBarActivity {
     private final Handler mRefreshUiHandler = new Handler();
     private final Runnable mRefreshUiRunnable =
             () -> {
+                final long __uiSource = UiPerformanceDiagnostics.refreshStarted(this);
+                final long __uiRun = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.REFRESH_RUN);
+                try {
                 mLastUiRefresh = SystemClock.elapsedRealtime();
                 refreshUiReal();
+                } finally {
+                    UiPerformanceDiagnostics.end(__uiRun);
+                    UiPerformanceDiagnostics.popSource(__uiSource);
+                }
             };
     private final UiCallback<Conversation> adhocCallback =
             new UiCallback<Conversation>() {
@@ -220,11 +229,14 @@ public abstract class XmppActivity extends ActionBarActivity {
     }
 
     protected final void refreshUi() {
+        UiPerformanceDiagnostics.refreshRequested(this);
         final long diff = SystemClock.elapsedRealtime() - mLastUiRefresh;
         if (diff > Config.REFRESH_UI_INTERVAL) {
+            UiPerformanceDiagnostics.scheduled(true);
             mRefreshUiHandler.removeCallbacks(mRefreshUiRunnable);
             runOnUiThread(mRefreshUiRunnable);
         } else {
+            UiPerformanceDiagnostics.scheduled(false);
             final long next = Config.REFRESH_UI_INTERVAL - diff;
             mRefreshUiHandler.removeCallbacks(mRefreshUiRunnable);
             mRefreshUiHandler.postDelayed(mRefreshUiRunnable, next);

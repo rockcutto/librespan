@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_perf_title">Быстродействие интерфейса</string>
+    <string name="ui_perf_summary">Собирает локальные числовые метрики при обычном использовании. Сбор приостановлен на этой странице и при подготовке или экспорте отчёта. Продолжается при возвращении в мессенджер. Тексты и идентификаторы не собираются. По умолчанию выключено.</string>
+    <string name="ui_perf_enable">Сбор диагностики</string>
+    <string name="ui_perf_refresh">Обновить результаты</string>
+    <string name="ui_perf_reset">Сбросить результаты</string>
+    <string name="ui_perf_copy">Копировать отчёт</string>
+    <string name="ui_perf_export">Экспортировать отчёт</string>
+    <string name="ui_perf_pref_summary">Время операций, кадры и задержки интерфейса</string>
+    <string name="ui_perf_capture">Продолжительность записи</string>
+    <string name="ui_perf_main">Задержки главного потока</string>
+    <string name="ui_perf_frames">Отрисовка кадров</string>
+    <string name="ui_perf_refresh_stats">Обновления интерфейса</string>
+    <string name="ui_perf_slow">Самые медленные операции</string>
+    <string name="ui_perf_hitches">Последние задержки главного потока</string>
+    <string name="ui_perf_locks">Ожидание блокировок</string>
+    <string name="ui_perf_coverage">Покрытие и ограничения</string>
+    <string name="ui_perf_copied">Отчёт скопирован</string>
+    <string name="ui_perf_exported">Отчёт экспортирован</string>
+    <string name="ui_perf_error">Не удалось экспортировать отчёт</string>
+    <string name="ui_perf_busy">Отчёт готовится; повторите действие</string>
+</resources>

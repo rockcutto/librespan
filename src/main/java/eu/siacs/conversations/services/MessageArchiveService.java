@@ -1,5 +1,7 @@
 package eu.siacs.conversations.services;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import static eu.siacs.conversations.utils.Random.SECURE_RANDOM;
 
 import android.util.Log;
@@ -408,6 +410,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
     private void finishTerminalQuery(final Query query, final boolean done, final boolean complete) {
         final boolean locallyDurable = query.persistence.finishPage();
+        if (locallyDurable) UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.MAM_READY, UiPerformanceDiagnostics.MAM_PAGE);
         if (!locallyDurable) query.actionResult = XmppConnectionService.HistoryActionResult.PERSISTENCE_FAILURE;
         else if (query.actionResult == null && !complete
                 && query.diagnosticReason != MamDiagnostics.Reason.CAP)
@@ -485,6 +488,8 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void publishQuery(final Query query, final boolean done, final boolean terminal) {
+        final long __uiSource = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MAM_PAGE);
+        try {
         final long publicationStarted = query.diagnostics.begin();
         try {
         final Conversation conversation = query.getConversation();
@@ -519,6 +524,8 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         } finally {
             query.diagnostics.dispatched(publicationStarted);
         }
+
+        } finally { UiPerformanceDiagnostics.popSource(__uiSource); }
     }
 
     public boolean inCatchup(Account account) {
@@ -665,6 +672,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             // Ownership transfers before callbacks/transport; no external call holds the registry
             // lock, and a reentrant response can never find an unregistered next page.
             try {
+                UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.MAM_READY, UiPerformanceDiagnostics.MAM_PAGE);
                 this.publishQuery(query, false, false);
                 query.diagnostics.end(MamDiagnostics.Reason.NEXT);
             } finally {

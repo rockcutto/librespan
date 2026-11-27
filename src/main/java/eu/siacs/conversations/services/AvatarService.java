@@ -1,5 +1,7 @@
 package eu.siacs.conversations.services;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.content.Context;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
@@ -118,6 +120,7 @@ public class AvatarService implements OnAdvancedStreamFeaturesLoaded {
         }
         final String KEY = key(contact, size);
         Bitmap avatar = this.mXmppConnectionService.getBitmapCache().get(KEY);
+        if (UiPerformanceDiagnostics.inToolbar()) UiPerformanceDiagnostics.point(avatar == null ? UiPerformanceDiagnostics.AVATAR_CACHE_MISS : UiPerformanceDiagnostics.AVATAR_CACHE_HIT);
         if (avatar != null || cachedOnly) {
             return avatar;
         }
@@ -363,6 +366,7 @@ public class AvatarService implements OnAdvancedStreamFeaturesLoaded {
     private Bitmap get(final MucOptions mucOptions, final int size, final boolean cachedOnly, Jid nextCounterpart) {
         final String KEY = key(mucOptions, size, nextCounterpart);
         Bitmap bitmap = this.mXmppConnectionService.getBitmapCache().get(KEY);
+        if (UiPerformanceDiagnostics.inToolbar()) UiPerformanceDiagnostics.point(bitmap == null ? UiPerformanceDiagnostics.AVATAR_CACHE_MISS : UiPerformanceDiagnostics.AVATAR_CACHE_HIT);
         if (bitmap != null || cachedOnly) {
             return bitmap;
         }

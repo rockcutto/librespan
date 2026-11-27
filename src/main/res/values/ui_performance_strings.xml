@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_perf_title">UI performance</string>
+    <string name="ui_perf_summary">Collects local numeric metrics during normal use. Collection pauses on this page and while preparing or exporting a report. It resumes when you return to the messenger. Text and identifiers are never collected. Off by default.</string>
+    <string name="ui_perf_enable">Collect diagnostics</string>
+    <string name="ui_perf_refresh">Refresh results</string>
+    <string name="ui_perf_reset">Reset results</string>
+    <string name="ui_perf_copy">Copy report</string>
+    <string name="ui_perf_export">Export report</string>
+    <string name="ui_perf_pref_summary">Local timings, frames and UI delays</string>
+    <string name="ui_perf_capture">Capture duration</string>
+    <string name="ui_perf_main">Main thread delays</string>
+    <string name="ui_perf_frames">Frame performance</string>
+    <string name="ui_perf_refresh_stats">UI refresh statistics</string>
+    <string name="ui_perf_slow">Slowest operations</string>
+    <string name="ui_perf_hitches">Recent main thread delays</string>
+    <string name="ui_perf_locks">Lock contention</string>
+    <string name="ui_perf_coverage">Coverage and limits</string>
+    <string name="ui_perf_copied">Report copied</string>
+    <string name="ui_perf_exported">Report exported</string>
+    <string name="ui_perf_error">Could not export report</string>
+    <string name="ui_perf_busy">Report is being prepared; try again</string>
+</resources>

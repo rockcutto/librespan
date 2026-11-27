@@ -1,5 +1,8 @@
 package eu.siacs.conversations.storage.secure
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceSchema
+
 import android.content.ActivityNotFoundException
 import android.util.Log
 import android.widget.Toast
@@ -34,12 +37,18 @@ object SecureMessageMediaUiBridge {
         message: Message,
         onLoaded: Runnable,
     ) {
+        UiPerformanceDiagnostics.point(UiPerformanceSchema.MEDIA_REQUEST, UiPerformanceSchema.MEDIA_METADATA)
         if (!Config.SECURE_CONTENT_MEDIA_ROLLOUT || message.isSecureMediaPresentationMetadataResolved()) {
             return
         }
         val accountUuid = message.conversation.account.uuid
         val messageUuid = message.uuid
+        val __uiQueue = UiPerformanceDiagnostics.begin(UiPerformanceSchema.MEDIA_QUEUE, UiPerformanceSchema.MEDIA_METADATA)
         ioExecutor.execute {
+            UiPerformanceDiagnostics.end(__uiQueue)
+            val __uiWork = UiPerformanceDiagnostics.begin(UiPerformanceSchema.MEDIA_WORK, UiPerformanceSchema.MEDIA_METADATA)
+            val __uiSource = UiPerformanceDiagnostics.pushSource(UiPerformanceSchema.MEDIA_METADATA)
+            try {
             val metadata =
                 try {
                     val application = activity.application as Conversations
@@ -65,7 +74,14 @@ object SecureMessageMediaUiBridge {
                     metadata.fileName,
                     metadata.sizeBytes,
                 )
-                onLoaded.run()
+                UiPerformanceDiagnostics.point(UiPerformanceSchema.MEDIA_COMPLETION, UiPerformanceSchema.MEDIA_METADATA)
+                val __uiCallbackSource = UiPerformanceDiagnostics.pushSource(UiPerformanceSchema.MEDIA_METADATA)
+                try { onLoaded.run() } finally { UiPerformanceDiagnostics.popSource(__uiCallbackSource) }
+            }
+
+            } finally {
+                UiPerformanceDiagnostics.popSource(__uiSource)
+                UiPerformanceDiagnostics.end(__uiWork)
             }
         }
     }

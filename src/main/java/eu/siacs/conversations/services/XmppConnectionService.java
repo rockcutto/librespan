@@ -1,5 +1,7 @@
 package eu.siacs.conversations.services;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import static eu.siacs.conversations.utils.Compatibility.s;
 import static eu.siacs.conversations.utils.Random.SECURE_RANDOM;
 
@@ -4521,7 +4523,12 @@ public class XmppConnectionService extends Service {
 
     private void restoreFromDatabase() {
         SecureColdStartPerfTrace.milestone("service_restore_started");
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONVERSATIONS_WAIT);
         synchronized (this.conversations) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONVERSATIONS_HOLD);
+        try {
             final Map<String, Account> accountLookupTable =
                     ImmutableMap.copyOf(Maps.uniqueIndex(this.accounts, Account::getUuid));
             Log.d(Config.LOGTAG, "restoring conversations...");
@@ -4746,6 +4753,9 @@ public class XmppConnectionService extends Service {
                     };
             mDatabaseReaderExecutor.execute(
                     runnable); // will contain one write command (expiry) but that's fine
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
@@ -5596,6 +5606,7 @@ public class XmppConnectionService extends Service {
                 return;
             }
             if (!messages.isEmpty()) {
+                UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.MAM_READY, UiPerformanceDiagnostics.MAM_PAGE);
                 callback.onMoreMessagesLoaded(messages.size(), conversation);
                 return;
             }
@@ -5794,12 +5805,20 @@ public class XmppConnectionService extends Service {
     }
 
     public boolean isConversationStillOpen(final Conversation conversation) {
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONVERSATIONS_WAIT);
         synchronized (this.conversations) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONVERSATIONS_HOLD);
+        try {
             for (Conversation current : this.conversations) {
                 if (current == conversation) {
                     return true;
                 }
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
         return false;
     }
@@ -5897,7 +5916,12 @@ public class XmppConnectionService extends Service {
             // Only that intent may clear a durable explicit-leave marker.
             clearMucExplicitLeave(account, jid);
         }
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONVERSATIONS_WAIT);
         synchronized (this.conversations) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONVERSATIONS_HOLD);
+        try {
             final var cached = find(account, jid, counterpart);
             if (cached != null) {
                 if (muc
@@ -5969,6 +5993,9 @@ public class XmppConnectionService extends Service {
 
             updateConversationUi();
             return conversation;
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
         }
     }
 
@@ -8176,6 +8203,8 @@ public class XmppConnectionService extends Service {
     }
 
     public void hydrateConversationSecrets(final Conversation conversation) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DRAFT_LOAD);
+        try {
         if (conversation == null || conversation.getAccount() == null) {
             return;
         }
@@ -8253,9 +8282,13 @@ public class XmppConnectionService extends Service {
                             conversation.getUuid());
             conversation.hydrateProtectedDraft(protectedDraft, timestamp);
         }
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     public boolean persistSecureDraft(final Conversation conversation, final String value) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DRAFT_SAVE);
+        try {
         if (conversation == null || conversation.getAccount() == null) {
             return false;
         }
@@ -8272,6 +8305,8 @@ public class XmppConnectionService extends Service {
         conversation.clearLegacyNextMessage();
         updateConversation(conversation);
         return true;
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     public void providePasswordForMuc(final Conversation conversation, final String password) {
@@ -9817,7 +9852,9 @@ public class XmppConnectionService extends Service {
     }
 
     public void updateMessage(Message message, boolean includeBody) {
-        databaseBackend.updateMessage(message, includeBody);
+        final long __uiSql = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_SQL_UPDATE);
+        try { databaseBackend.updateMessage(message, includeBody); }
+        finally { UiPerformanceDiagnostics.end(__uiSql); }
         markTimelineChanged(message);
         updateConversationUi();
     }
@@ -10700,7 +10737,9 @@ public class XmppConnectionService extends Service {
         if (status != Message.STATUS_WAITING) {
             releasedDeferredMediaCaptions.remove(message.getUuid());
         }
-        databaseBackend.updateMessage(message, includeBody);
+        final long __uiSql = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_SQL_UPDATE);
+        try { databaseBackend.updateMessage(message, includeBody); }
+        finally { UiPerformanceDiagnostics.end(__uiSql); }
         markTimelineChanged(message);
         updateConversationUi();
         if (oldStatus != status && status == Message.STATUS_SEND_FAILED) {
@@ -10785,9 +10824,13 @@ public class XmppConnectionService extends Service {
     }
 
     public void updateConversationPresentationUi() {
+        final long __uiSource = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.SCS_TEXT);
+        try {
         final long revision = conversationPresentationRevision.incrementAndGet();
         ScsTextDiagnosticsRuntime.record(this, "SCS_DIAG publish presentationRev=" + revision);
         updateConversationUi(false);
+
+        } finally { UiPerformanceDiagnostics.popSource(__uiSource); }
     }
 
     public void markConversationPresentationChanged() {
@@ -11119,7 +11162,9 @@ public class XmppConnectionService extends Service {
                     mMessageGenerator.reaction(reactTo, typeGroupChat, reactToId, reactions);
             sendMessagePacket(conversation.getAccount(), reactionMessage);
             message.setReactions(combinedReactions);
-            updateMessage(message, false);
+            final long __uiReaction = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.REACTION_PERSIST);
+            try { updateMessage(message, false); }
+            finally { UiPerformanceDiagnostics.end(__uiReaction); }
             return true;
         } else {
             return false;

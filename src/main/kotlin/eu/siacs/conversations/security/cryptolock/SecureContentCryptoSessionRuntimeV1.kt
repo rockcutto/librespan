@@ -4,6 +4,9 @@
 
 package eu.siacs.conversations.security.cryptolock
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceSchema
+
 import android.content.Context
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
@@ -190,24 +193,40 @@ object SecureContentCryptoSessionRuntimeV1 {
     @JvmStatic
     fun initialize(context: Context) {
         if (initialized) return
+        run {
+        val __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_WAIT)
         synchronized(monitor) {
+        UiPerformanceDiagnostics.end(__uiWait)
+        val __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_HOLD)
+        try {
             if (initialized) return
             activationStore =
                 InactiveDeviceProtectionActivationStoreV1(context.applicationContext)
             reconcileDurableStateLocked()
             initialized = true
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold) }
+        }
         }
     }
 
     @JvmStatic
     fun snapshot(context: Context): SecureContentCryptoSessionSnapshotV1 {
         initialize(context)
+        run {
+        val __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_WAIT)
         synchronized(monitor) {
+        UiPerformanceDiagnostics.end(__uiWait)
+        val __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_HOLD)
+        try {
             return SecureContentCryptoSessionSnapshotV1(
                 state = state,
                 epoch = epoch,
                 activationTransactionId = activationTransactionId,
             )
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold) }
+        }
         }
     }
 
@@ -217,14 +236,26 @@ object SecureContentCryptoSessionRuntimeV1 {
 
     @JvmStatic
     fun isBackgroundCryptoAvailable(context: Context): Boolean {
+        val __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_AVAILABLE)
+        try {
         initialize(context)
+        run {
+        val __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_WAIT)
         synchronized(monitor) {
+        UiPerformanceDiagnostics.end(__uiWait)
+        val __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_HOLD)
+        try {
             return SecureContentCryptoSessionPolicyV1.allowsBackgroundCrypto(
                 state = state,
                 activationRead = activationStore?.read(),
                 hasActiveMasterKey = activeMasterKey != null,
             )
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold) }
         }
+        }
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf) }
     }
 
     /**
@@ -512,14 +543,20 @@ object SecureContentCryptoSessionRuntimeV1 {
                 epoch == candidate
         }
 
-    internal fun <T> withActiveMasterKey(block: (AppMasterKey) -> T): T? =
-        synchronized(monitor) {
+    internal fun <T> withActiveMasterKey(block: (AppMasterKey) -> T): T? {
+        val __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_WAIT)
+        return synchronized(monitor) {
+            UiPerformanceDiagnostics.end(__uiWait)
+            val __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceSchema.CRYPTO_MONITOR_HOLD)
+            try {
             if (state != SecureContentCryptoSessionStateV1.ACTIVE) {
                 null
             } else {
                 activeMasterKey?.let(block)
             }
+            } finally { UiPerformanceDiagnostics.end(__uiHold) }
         }
+    }
 
     private fun activeRecordLocked(): InactiveDeviceActivationRecordV1? =
         when (val read = activationStore?.read()) {

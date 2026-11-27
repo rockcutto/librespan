@@ -2739,6 +2739,14 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
                     });
         }
 
+        final Preference uiPerformancePreference = mSettingsFragment.findPreference("ui_performance");
+        if (uiPerformancePreference != null) {
+            uiPerformancePreference.setOnPreferenceClickListener(preference -> {
+                startActivity(new Intent(this, UiPerformanceActivity.class));
+                return true;
+            });
+        }
+
         final Preference secureMediaPerfPreference =
                 mSettingsFragment.findPreference("secure_media_perf");
         if (secureMediaPerfPreference != null) {

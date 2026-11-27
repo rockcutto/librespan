@@ -1,5 +1,7 @@
 package eu.siacs.conversations.persistance;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.content.ContentValues;
 import android.content.Context;
 import android.database.Cursor;
@@ -4811,6 +4813,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public Set<IdentityKey> loadIdentityKeys(
             Account account, String name, FingerprintStatus status) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_SQL);
+        try {
         Set<IdentityKey> identityKeys = new HashSet<>();
         Cursor cursor = getIdentityKeyCursor(account, name, false);
 
@@ -4844,6 +4848,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         cursor.close();
 
         return identityKeys;
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     @Override
@@ -4921,6 +4927,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public FingerprintStatus getFingerprintStatus(Account account, String fingerprint) {
+        final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_SQL);
+        try {
         Cursor cursor = getIdentityKeyCursor(account, fingerprint);
         final FingerprintStatus status;
         if (cursor.getCount() > 0) {
@@ -4931,6 +4939,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
         cursor.close();
         return status;
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     @Override

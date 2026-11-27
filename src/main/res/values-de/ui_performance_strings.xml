@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_perf_title">UI-Leistung</string>
+    <string name="ui_perf_summary">Erfasst lokale Zahlenwerte bei normaler Nutzung. Die Erfassung pausiert auf dieser Seite sowie beim Erstellen oder Exportieren eines Berichts. Sie wird bei der Rückkehr zum Messenger fortgesetzt. Texte und Kennungen werden nicht erfasst. Standardmäßig ausgeschaltet.</string>
+    <string name="ui_perf_enable">Diagnose erfassen</string>
+    <string name="ui_perf_refresh">Ergebnisse aktualisieren</string>
+    <string name="ui_perf_reset">Ergebnisse zurücksetzen</string>
+    <string name="ui_perf_copy">Bericht kopieren</string>
+    <string name="ui_perf_export">Bericht exportieren</string>
+    <string name="ui_perf_pref_summary">Lokale Zeitmessungen, Frames und UI-Verzögerungen</string>
+    <string name="ui_perf_capture">Aufnahmedauer</string>
+    <string name="ui_perf_main">Verzögerungen im Hauptthread</string>
+    <string name="ui_perf_frames">Frame-Leistung</string>
+    <string name="ui_perf_refresh_stats">UI-Aktualisierungen</string>
+    <string name="ui_perf_slow">Langsamste Vorgänge</string>
+    <string name="ui_perf_hitches">Letzte Hauptthread-Verzögerungen</string>
+    <string name="ui_perf_locks">Sperrwartezeiten</string>
+    <string name="ui_perf_coverage">Abdeckung und Grenzen</string>
+    <string name="ui_perf_copied">Bericht kopiert</string>
+    <string name="ui_perf_exported">Bericht exportiert</string>
+    <string name="ui_perf_error">Bericht konnte nicht exportiert werden</string>
+    <string name="ui_perf_busy">Bericht wird erstellt; bitte erneut versuchen</string>
+</resources>

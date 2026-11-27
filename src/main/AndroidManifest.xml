@@ -407,6 +407,10 @@
         <activity android:name=".ui.SendLogActivity"
             android:theme="@style/TransparentTheme"/>
         <activity
+            android:name=".ui.UiPerformanceActivity"
+            android:exported="false"
+            android:parentActivityName=".ui.SettingsActivity" />
+        <activity
             android:name=".ui.SecureMediaPerformanceActivity"
             android:exported="false"
             android:parentActivityName=".ui.SettingsActivity" />

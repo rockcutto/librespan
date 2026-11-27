@@ -1,5 +1,7 @@
 package eu.siacs.conversations.entities;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import android.content.ContentValues;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -971,7 +973,13 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
 
     public Message next() {
         if (this.conversation instanceof Conversation c) {
-            synchronized (c.messages) {
+            {
+        final boolean __uiSample = UiPerformanceDiagnostics.sampleMessageLink();
+        final long __uiWait = __uiSample ? UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_LINK_WAIT) : 0;
+        synchronized (c.messages) {
+        if (__uiSample) UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = __uiSample ? UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_LINK_HOLD) : 0;
+        try {
                 if (this.mNextMessage == null) {
                     int index = c.messages.indexOf(this);
                     if (index < 0 || index >= c.messages.size() - 1) {
@@ -981,7 +989,10 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
                     }
                 }
                 return this.mNextMessage;
-            }
+
+        } finally { if (__uiSample) UiPerformanceDiagnostics.end(__uiHold); }
+        }
+        }
         } else {
             throw new AssertionError("Calling next should be disabled for stubs");
         }
@@ -989,7 +1000,13 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
 
     public Message prev() {
         if (this.conversation instanceof Conversation c) {
-            synchronized (c.messages) {
+            {
+        final boolean __uiSample = UiPerformanceDiagnostics.sampleMessageLink();
+        final long __uiWait = __uiSample ? UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_LINK_WAIT) : 0;
+        synchronized (c.messages) {
+        if (__uiSample) UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = __uiSample ? UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_LINK_HOLD) : 0;
+        try {
                 if (this.mPreviousMessage == null) {
                     int index = c.messages.indexOf(this);
                     if (index <= 0 || index > c.messages.size()) {
@@ -998,7 +1015,10 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
                         this.mPreviousMessage = c.messages.get(index - 1);
                     }
                 }
-            }
+
+        } finally { if (__uiSample) UiPerformanceDiagnostics.end(__uiHold); }
+        }
+        }
             return this.mPreviousMessage;
         } else {
             throw new AssertionError("Calling prev should be disabled for stubs");

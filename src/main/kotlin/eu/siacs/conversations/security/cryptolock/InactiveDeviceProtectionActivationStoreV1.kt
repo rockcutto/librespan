@@ -4,6 +4,9 @@
 
 package eu.siacs.conversations.security.cryptolock
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceSchema
+
 import android.content.Context
 import android.util.Base64
 import java.nio.charset.StandardCharsets
@@ -33,6 +36,8 @@ internal class InactiveDeviceProtectionActivationStoreV1(
 
     @Synchronized
     fun read(): ActivationStoreReadResult {
+        val __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceSchema.ACTIVATION_READ)
+        try {
         val encoded = preferences.getString(RECORD_KEY, null)
             ?: return ActivationStoreReadResult.Absent
         return try {
@@ -49,6 +54,8 @@ internal class InactiveDeviceProtectionActivationStoreV1(
         } catch (_: Exception) {
             ActivationStoreReadResult.Corrupt
         }
+
+        } finally { UiPerformanceDiagnostics.end(__uiPerf) }
     }
 
     @Synchronized

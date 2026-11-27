@@ -1,5 +1,7 @@
 package eu.siacs.conversations.ui.util;
 
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+
 import java.lang.ref.WeakReference;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -85,6 +87,7 @@ public final class HistoryPageRequest<T> {
             if (OWNERS.get(gate) == token) {
                 OWNERS.remove(gate);
                 gate.set(true);
+                UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.MAM_TERMINAL_RELEASE, UiPerformanceDiagnostics.MAM_PAGE);
             }
         }
     }
