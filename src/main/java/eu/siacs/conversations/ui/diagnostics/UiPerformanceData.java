@@ -5,12 +5,20 @@ import java.util.concurrent.atomic.AtomicLongArray;
 
 /** Numeric-only, bounded, Android-independent capture. No monitor, strings or caller objects in writes. */
 public final class UiPerformanceData {
-    public static final int SCHEMA = 3;
+    public static final int SCHEMA = 4;
     public static final int EVENTS = 256, SLOW_EVENTS = 32, HITCH_EVENTS = 16, ACTIVE = 128;
-    public static final int OPS = 81, BINS = 25;
+    public static final int OPS = 112, BINS = 25;
     // Histogram upper bounds: 1 us, powers of two through ~8.4 s, then overflow.
     private static final long NS_PER_US = 1000L;
     private final AtomicLong ids;
+    final UiDeepStalls deep = new UiDeepStalls(this);
+    private final AtomicLong threadSequence = new AtomicLong(1);
+    private final ThreadLocal<Long> threadIds = new ThreadLocal<Long>() {
+        @Override protected Long initialValue() { return threadSequence.incrementAndGet(); }
+    };
+    private final long captureId;
+    long captureId() { return captureId; }
+    private long threadId(boolean main) { return main ? 1 : threadIds.get(); }
     private final AtomicLong epoch = new AtomicLong(1);
     private volatile boolean foreground;
     private volatile long activeStart;
@@ -26,9 +34,11 @@ public final class UiPerformanceData {
     private final AtomicLongArray linkSamples = new AtomicLongArray(4);
     private final AtomicLongArray spanOwner = new AtomicLongArray(ACTIVE);
     // start, kind, source, thread, epoch
-    private final AtomicLongArray spans = new AtomicLongArray(ACTIVE * 5);
+    private final AtomicLongArray spans = new AtomicLongArray(ACTIVE * 7);
     private final Ring events = new Ring(EVENTS), slow = new Ring(SLOW_EVENTS), hitchEvents = new Ring(HITCH_EVENTS);
     private final AtomicLong dropped = new AtomicLong(), rejected = new AtomicLong();
+    private final AtomicLong diagnosticFailures = new AtomicLong();
+    void observationFailed() { diagnosticFailures.incrementAndGet(); }
     // Dedicated heartbeat state. It never claims an active-span slot.
     private final AtomicLong heartbeat = new AtomicLong();
     private final AtomicLong heartbeatStart = new AtomicLong(), heartbeatEpoch = new AtomicLong();
@@ -42,11 +52,14 @@ public final class UiPerformanceData {
     public UiPerformanceData(long started, AtomicLong ids) {
         this.started = started;
         this.ids = ids;
+        this.captureId = ids.incrementAndGet();
     }
 
     /** Lifecycle owner calls this serially. Spans crossing a visibility boundary are rejected. */
-    public void foreground(boolean value, long now) {
+    public void foreground(boolean value, long now) { foreground(value, now, UiDeepStalls.PAUSE); }
+    public void foreground(boolean value, long now, int reason) {
         if (foreground == value) return;
+        if (!value) deep.stop(now, reason);
         if (foreground) activeNs.addAndGet(Math.max(0, now - activeStart));
         foreground = false;
         epoch.incrementAndGet();
@@ -66,15 +79,17 @@ public final class UiPerformanceData {
         return activeNs.get() + (foreground ? Math.max(0, now - activeStart) : 0);
     }
 
-    public long begin(int kind, int source, boolean main, long now) {
+    public long begin(int kind, int source, boolean main, long now) { return begin(kind,source,main,now,-1); }
+    public long begin(int kind, int source, boolean main, long now, long cpu) {
         if (!foreground || kind < 0 || kind >= OPS) return 0;
         long e = epoch.get();
         long id = ids.incrementAndGet();
         int slot = (int) (id & (ACTIVE - 1));
         if (!spanOwner.compareAndSet(slot, 0, -id)) { dropped.incrementAndGet(); return 0; }
-        int p = slot * 5;
+        int p = slot * 7;
         spans.set(p, now); spans.set(p + 1, kind); spans.set(p + 2, safeSource(source));
         spans.set(p + 3, main ? 1 : 0); spans.set(p + 4, e);
+        spans.set(p + 5, threadId(main)); spans.set(p + 6, main ? cpu : -1);
         spanOwner.set(slot, id);
         if (!foreground || epoch.get() != e) { cancel(id); return 0; }
         return id;
@@ -84,32 +99,38 @@ public final class UiPerformanceData {
         if (id == 0) return UiPerformanceSchema.OTHER;
         int slot = (int) (id & (ACTIVE - 1));
         if (spanOwner.get(slot) != id) return UiPerformanceSchema.OTHER;
-        int value = (int) spans.get(slot * 5 + 2);
+        int value = (int) spans.get(slot * 7 + 2);
         return spanOwner.get(slot) == id ? value : UiPerformanceSchema.OTHER;
     }
     public void cancel(long id) {
         if (id != 0) spanOwner.compareAndSet((int) (id & (ACTIVE - 1)), id, 0);
     }
 
-    public void end(long id, boolean main, long now) {
+    public void end(long id, boolean main, long now) { end(id,main,now,-1); }
+    public void end(long id, boolean main, long now, long cpu) {
         if (id == 0) return;
         int slot = (int) (id & (ACTIVE - 1));
         if (!spanOwner.compareAndSet(slot, id, -id)) { rejected.incrementAndGet(); return; }
-        int p = slot * 5;
+        int p = slot * 7;
         long start = spans.get(p), kind = spans.get(p + 1), source = spans.get(p + 2);
-        long thread = spans.get(p + 3), e = spans.get(p + 4);
+        long thread = spans.get(p + 3), e = spans.get(p + 4), tid = spans.get(p + 5), cpuStart = spans.get(p + 6);
         spanOwner.set(slot, 0);
         if (!foreground || epoch.get() != e || now < start) { rejected.incrementAndGet(); return; }
-        record((int) kind, (int) source, thread != 0, start, now, id, main);
+        record((int) kind, (int) source, thread != 0, start, now, id, main, e, tid,
+                thread != 0 && main && tid == threadId(main) && cpuStart >= 0 && cpu >= cpuStart ? cpu - cpuStart : -1);
     }
 
     public void point(int kind, int source, boolean main, long now) {
         if (!foreground || kind < 0 || kind >= OPS) return;
-        record(kind, safeSource(source), main, now, now, ids.incrementAndGet(), main);
+        record(kind, safeSource(source), main, now, now, ids.incrementAndGet(), main, epoch.get(), threadId(main), -1);
     }
 
-    private void record(int kind, int source, boolean main, long start, long end, long id, boolean endMain) {
+    private void record(int kind, int source, boolean main, long start, long end, long id, boolean endMain, long e, long tid, long cpu) {
         long duration = end - start;
+        if (duration >= 8_000_000L) {
+            try { deep.completed(new UiDeepStalls.Op(id,e,kind,source,main,tid,start,end,cpu,false)); }
+            catch (RuntimeException | LinkageError ignored) { diagnosticFailures.incrementAndGet(); }
+        }
         if (duration < 0 || kind < 0 || kind >= OPS) { rejected.incrementAndGet(); return; }
         int metric = kind * 2 + (main ? 1 : 0);
         counts.incrementAndGet(metric); totals.addAndGet(metric, duration); maximum(maxima, metric, duration);
@@ -150,23 +171,27 @@ public final class UiPerformanceData {
         selections.incrementAndGet(offset + 2);
     }
 
-    public long offerHeartbeat(long now) {
+    public long offerHeartbeat(long now) { return offerHeartbeat(now,-1,-1); }
+    public long offerHeartbeat(long now, long elapsed, long uptime) {
         if (!foreground || heartbeat.get() != 0) return 0;
         long e = epoch.get(), id = ids.incrementAndGet();
         if (!heartbeat.compareAndSet(0, -id)) return 0;
         heartbeatStart.set(now); heartbeatEpoch.set(e);
+        deep.offer(id,e,activeMainSource(),now,elapsed,uptime);
         if (!heartbeat.compareAndSet(-id, id)) return 0;
         if (!foreground || epoch.get() != e) { cancelHeartbeat(id); return 0; }
         return id;
     }
 
-    public void heartbeat(long id, long now) {
+    public void heartbeat(long id, long now) { heartbeat(id,now,-1,-1); }
+    public void heartbeat(long id, long now, long elapsed, long uptime) {
         if (id == 0 || !heartbeat.compareAndSet(id, -id)) { rejected.incrementAndGet(); return; }
         try {
             long start = heartbeatStart.get(), e = heartbeatEpoch.get();
             if (!foreground || epoch.get() != e || now < start) { rejected.incrementAndGet(); return; }
             for (int i = 0; i < 5; i++) if (now - start > thresholdNs(i)) hitches.incrementAndGet(i);
-            record(UiPerformanceSchema.HEARTBEAT, UiPerformanceSchema.OTHER, true, start, now, id, true);
+            record(UiPerformanceSchema.HEARTBEAT, UiPerformanceSchema.OTHER, true, start, now, id, true, e, 1, -1);
+            deep.complete(id,now,elapsed,uptime);
         } finally { heartbeat.compareAndSet(-id, 0); }
     }
 
@@ -178,7 +203,7 @@ public final class UiPerformanceData {
         if (id == 0 || kind < 0 || kind >= OPS) return;
         int slot = (int) (id & (ACTIVE - 1));
         if (!spanOwner.compareAndSet(slot, id, -id)) return;
-        spans.set(slot * 5 + 1, kind);
+        spans.set(slot * 7 + 1, kind);
         spanOwner.set(slot, id);
     }
 
@@ -202,12 +227,35 @@ public final class UiPerformanceData {
         if (budget <= 0) unknownBudget.incrementAndGet();
         if (first) { firstDraw.incrementAndGet(); return; }
         record(UiPerformanceSchema.FRAME, UiPerformanceSchema.OTHER, false,
-                now - duration, now, ids.incrementAndGet(), false);
+                now - duration, now, ids.incrementAndGet(), false, expectedEpoch, threadId(false), -1);
         if (budget > 0 && duration > budget) {
             overBudget.incrementAndGet();
             record(UiPerformanceSchema.FRAME_OVERRUN, UiPerformanceSchema.OTHER, false,
-                    now - (duration - budget), now, ids.incrementAndGet(), false);
+                    now - (duration - budget), now, ids.incrementAndGet(), false, expectedEpoch, threadId(false), -1);
         }
+    }
+
+    private int activeMainSource() {
+        long newest=0; int result=UiPerformanceSchema.OTHER;
+        for(int i=0;i<ACTIVE;i++) {
+            long id=spanOwner.get(i); int p=i*7;
+            if(id>newest && spans.get(p+3)==1 && spans.get(p+4)==epoch.get()) {
+                int source=(int)spans.get(p+2);
+                if(spanOwner.get(i)==id) {newest=id;result=source;}
+            }
+        }
+        return result;
+    }
+
+    UiDeepStalls.Op[] activeOperations(long now) {
+        UiDeepStalls.Op[] result = new UiDeepStalls.Op[ACTIVE]; int n=0;
+        for (int i=0;i<ACTIVE;i++) {
+            long id=spanOwner.get(i); if(id<=0) continue;
+            int p=i*7; long start=spans.get(p), e=spans.get(p+4), tid=spans.get(p+5);
+            int kind=(int)spans.get(p+1), source=(int)spans.get(p+2); boolean main=spans.get(p+3)!=0;
+            if(spanOwner.get(i)==id && e==epoch.get()) result[n++]=new UiDeepStalls.Op(id,e,kind,source,main,tid,start,now,-1,true);
+        }
+        return java.util.Arrays.copyOf(result,n);
     }
 
     static int bin(long ns) {
@@ -232,23 +280,32 @@ public final class UiPerformanceData {
     }
 
     /** Only explicit UI report actions call this, on a worker. Atomic fields are not a transaction. */
-    public String report(long now) {
+    public String report(long now) { return report(now,false); }
+    public String report(long now, boolean extended) {
         StringBuilder out = new StringBuilder(20000);
         out.append("LibreSpan UI Performance\nschema=").append(SCHEMA)
                 .append(" data=measured percentiles=histogram-upper-bounds snapshot=non-transactional\n")
+                .append("capture_id=").append(captureId).append(" epoch=").append(epoch.get()).append("\n")
                 .append("capture_active_ms=").append(activeDuration(now) / 1_000_000L)
                 .append(" foreground=").append(foreground).append("\n")
                 .append("time_base=System.nanoTime;frame_budget=deadline_if_available_else_display;frame_time=vsync_api26_else_callback_approx\n")
                 .append("thread=caller_except_HEARTBEAT_target_MAIN_and_FRAME_listener_BG\n")
                 .append("display_millihz=").append(rateMilliHz.get()).append("\n")
-                .append("coverage=messenger-only;diagnostic-page-and-report-work=excluded;bind=all;lock=selected;message-links=1-in-32-per-thread;sql=trust;events=slow+last-context;no-stack-sampling\n")
+                .append("coverage=messenger-only;diagnostic-page-and-report-work=excluded;bind=all;lock=selected;message-links=1-in-32-per-thread;sql=selected-trust-mam-scs;events=slow+last-context;stack-sampling=500/1000/3000ms\n")
                 .append("frame_listener_attach_attempts=").append(listenerAttempts.get()).append(" failures=").append(listenerFailures.get()).append("\n")
-                .append("storage=256-context+32-slow+16-hitches+128-active;dropped_spans=").append(dropped.get())
-                .append(" rejected_stale_or_invalid=").append(rejected.get()).append(" heartbeat_probe_ms=250 heartbeat_state=dedicated\n")
+                .append("storage=256-context+32-slow+16-hitches+128-active+10-worst+10-operations+10-frames+256-deep-context;dropped_spans=").append(dropped.get())
+                .append(" diagnostic_failures=").append(diagnosticFailures.get()).append(" rejected_stale_or_invalid=").append(rejected.get()).append(" heartbeat_probe_ms=250 heartbeat_state=dedicated\n")
                 .append("context_contention_drops=").append(events.lost.get()).append(" slow_contention_drops=").append(slow.lost.get()).append("\n")
                 .append("Main Thread Responsiveness\nthreshold_gt_ms=50,100,250,500,1000 counts=");
         for (int i = 0; i < 5; i++) out.append(hitches.get(i)).append(i == 4 ? '\n' : ',');
+        String details = deep.report(now,extended);
+        if (extended) {
+            out.append("report=extended-worst-stalls limit_chars=400000\n").append(details);
+            fullAggregates(out);
+            return bounded(out.toString(),400000);
+        }
         out.append("heartbeat_pending=").append(pendingHeartbeat() != 0).append(" categories_are_not_ANR=true\n")
+                .append(bounded(details,6500))
                 .append("Frame Performance\nframes=").append(frameCount.get()).append(" first_draw=").append(firstDraw.get())
                 .append(" over_budget_non_first=").append(overBudget.get()).append(" listener_reports_lost=").append(frameDrops.get())
                 .append(" unavailable_budget=").append(unknownBudget.get()).append(" unavailable_duration=").append(missingFrames.get()).append(" max_all_ns=").append(maxFrame.get())
@@ -259,6 +316,7 @@ public final class UiPerformanceData {
         for (int i = 0; i < 9; i++) out.append(UiPerformanceSchema.sourceName(i)).append(':').append(sources.get(i)).append(' ');
         out.append("\nmetric_fields=kind lane(M=main,B=background) n=count ns=total/max q~=p50/p95/p99 upper_ns;inf=overflow;na=concurrent\n");
         for (int group = 0; group < 9; group++) {
+            int groupStart=out.length();
             out.append(UiPerformanceSchema.groupName(group)).append('\n');
             if (group == 2) out.append("message_selection_main_last/max/n=").append(selections.get(0)).append('/').append(selections.get(1)).append('/').append(selections.get(2))
                     .append(" background_last/max/n=").append(selections.get(3)).append('/').append(selections.get(4)).append('/').append(selections.get(5)).append('\n');
@@ -282,6 +340,10 @@ public final class UiPerformanceData {
                     out.append('\n');
                 }
             }
+            if(out.length()-groupStart>850) {
+                String compact=bounded(out.substring(groupStart),850);
+                out.setLength(groupStart); out.append(compact);
+            }
         }
         out.append("Slow Operations\n");
         int[] ranked = new int[10]; long[] top = new long[10];
@@ -302,7 +364,7 @@ public final class UiPerformanceData {
         out.append("Recent Context\n"); events.append(out, Math.min(19500, out.length() + 1600), 24);
         out.append("Active Operations\n");
         for (int i = 0; i < ACTIVE && out.length() < 19500; i++) {
-            long id = spanOwner.get(i); int p = i * 5;
+            long id = spanOwner.get(i); int p = i * 7;
             if (id > 0) {
                 long start = spans.get(p), kind = spans.get(p + 1), thread = spans.get(p + 3);
                 if (spanOwner.get(i) == id)
@@ -311,8 +373,35 @@ public final class UiPerformanceData {
             }
         }
         out.append("report_limit_chars=20000;event_export=up-to-8-hitches-16-slow-24-context;notify_duration_is_not_frame_duration=true\n");
-        if (out.length() > 20000) out.setLength(20000);
-        return out.toString();
+        return bounded(out.toString(),20000);
+    }
+
+    private void fullAggregates(StringBuilder out) {
+        out.append("Existing Aggregates\n");
+        for(int group=0;group<9;group++) {
+            if(group==5) out.append("SQLite/SQLCipher Breakdown\n");
+            if(group==1) out.append("Refresh Breakdown\n");
+            out.append(UiPerformanceSchema.groupName(group)).append('\n');
+            for(int kind=0;kind<OPS;kind++) if(UiPerformanceSchema.group(kind)==group) {
+                for(int lane=0;lane<2;lane++) {
+                    int m=kind*2+lane;long n=counts.get(m);if(n==0) continue;
+                    out.append(UiPerformanceSchema.name(kind)).append(lane==1?" M":" B").append(" n=").append(n)
+                            .append(" ns=").append(totals.get(m)).append('/').append(maxima.get(m)).append(" q~=");
+                    appendBound(out,percentile(m,n,50));out.append('/');
+                    appendBound(out,percentile(m,n,95));out.append('/');
+                    appendBound(out,percentile(m,n,99));out.append('\n');
+                }
+            }
+        }
+        out.append("Lifecycle Breakdown\nforeground=").append(foreground).append(" epoch=").append(epoch.get())
+                .append(" cross_epoch_spans=rejected;fragment_start_stop=foreground_only\n");
+    }
+
+    static String bounded(String text,int limit) {
+        if(text.length()<=limit) return text;
+        int cut=text.lastIndexOf('\n',Math.max(0,limit-100));
+        if(cut<0) cut=0;
+        return text.substring(0,cut+1)+"truncated=true omitted_chars="+(text.length()-cut-1)+"; extended_worst_stalls_available=true\n";
     }
 
     private long percentile(int metric, long count, int percentage) {

@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.os.Debug;
+import android.os.SystemClock;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
@@ -20,6 +22,7 @@ import android.view.View;
 import java.util.IdentityHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import eu.siacs.conversations.BuildConfig;
+import eu.siacs.conversations.ui.AppUnlockActivity;
 
 /** Observer only. No application work, keys, payloads or persistent IDs may enter this API. */
 public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
@@ -32,18 +35,25 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
     private static volatile int reportWork;
     public interface ManagementActivity {}
     private UiPerformanceDiagnostics() {}
+    private static boolean excluded(Activity activity) {
+        return activity instanceof ManagementActivity || activity instanceof AppUnlockActivity;
+    }
 
     public static boolean isEnabled() { return enabled; }
     private static boolean main() { return Looper.myLooper() == Looper.getMainLooper(); }
+    private static long cpu() {
+        if (!main()) return -1;
+        try { return Debug.threadCpuTimeNanos(); } catch (RuntimeException | LinkageError unavailable) { return -1; }
+    }
     public static long begin(int kind) {
         if (!enabled) return 0;
         Session s = session;
-        return s == null || !s.collecting || !s.visible ? 0 : s.data.begin(kind, s.source(), main(), System.nanoTime());
+        return s == null || !s.collecting || !s.visible ? 0 : s.data.begin(kind, s.source(), main(), System.nanoTime(), cpu());
     }
     public static long begin(int kind, int source) {
         if (!enabled) return 0;
         Session s = session;
-        return s == null || !s.collecting || !s.visible ? 0 : s.data.begin(kind, source, main(), System.nanoTime());
+        return s == null || !s.collecting || !s.visible ? 0 : s.data.begin(kind, source, main(), System.nanoTime(), cpu());
     }
     public static void point(int kind, int source) {
         if (!enabled) return;
@@ -57,7 +67,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
     public static void end(long token) {
         if (!enabled) return;
         Session s = session;
-        if (s != null && s.collecting && s.visible) s.data.end(token, main(), System.nanoTime());
+        if (s != null && s.collecting && s.visible) s.data.end(token, main(), System.nanoTime(), cpu());
     }
     public static void cancel(long token) {
         if (!enabled) return;
@@ -88,7 +98,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
     public static void managementEntered(Activity activity) {
         if (!enabled) return;
         Session s = session;
-        if (s != null && activity instanceof ManagementActivity) s.onActivityResumed(activity);
+        if (s != null && excluded(activity)) s.onActivityResumed(activity);
     }
     public static void reportWorkStarted() {
         if (!main()) throw new IllegalStateException("diagnostic lifecycle must run on main");
@@ -122,7 +132,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
         Session.Binding binding = s.binding(activity);
         long token = binding == null ? 0 : binding.refreshQueued.getAndSet(0);
         int source = s.data.sourceOf(token);
-        s.data.end(token, main(), System.nanoTime());
+        s.data.end(token, main(), System.nanoTime(), cpu());
         return pushSource(source);
     }
     public static boolean inToolbar() {
@@ -181,11 +191,12 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
     }
 
     /** Caller must use a worker. No application/user strings are accepted. */
-    public static String report() {
+    public static String report() { return report(false); }
+    public static String report(boolean extended) {
         UiPerformanceData data = last;
         return "app_version=" + BuildConfig.VERSION_NAME + " version_code=" + BuildConfig.VERSION_CODE
                 + " android_api=" + Build.VERSION.SDK_INT + "\n"
-                + (data == null ? "LibreSpan UI Performance\nschema=" + UiPerformanceData.SCHEMA + "\ncapture=not-started\n" : data.report(System.nanoTime()));
+                + (data == null ? "LibreSpan UI Performance\nschema=" + UiPerformanceData.SCHEMA + "\ncapture=not-started\n" : data.report(System.nanoTime(),extended));
     }
 
     private static final class Session implements Application.ActivityLifecycleCallbacks {
@@ -206,6 +217,18 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
         volatile boolean visible, collecting, closed;
         volatile Runnable heartbeatDelivery;
         boolean receiverRegistered, displayRegistered, refreshBindings;
+        final UiDeepStalls.Clock clock = new UiDeepStalls.Clock() {
+            public long nano() { return System.nanoTime(); }
+            public long elapsed() { return SystemClock.elapsedRealtimeNanos(); }
+            public long uptime() { return SystemClock.uptimeMillis(); }
+        };
+        final Thread mainThread = Looper.getMainLooper().getThread();
+        final UiDeepStalls.StackSource stackSource = new UiDeepStalls.StackSource() {
+            public boolean allowed() { return current() && visible && collecting && reportWork==0 && interactive(); }
+            public boolean onMain() { return main(); }
+            public Thread.State state() { return mainThread.getState(); }
+            public StackTraceElement[] stack() { return mainThread.getStackTrace(); }
+        };
         final Runnable tick = this::tick;
         final BroadcastReceiver screen = new BroadcastReceiver() {
             @Override public void onReceive(Context context, Intent intent) {
@@ -269,7 +292,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
         void updateActive(long transitionTime) { updateActive(transitionTime, visible); }
         void updateActive(long transitionTime, boolean requestedVisible) {
             boolean active = current() && requestedVisible && reportWork == 0 && interactive();
-            data.foreground(active, transitionTime); collecting = active;
+            data.foreground(active, transitionTime, interactive()?UiDeepStalls.PAUSE:UiDeepStalls.SCREEN); collecting = active;
             if (!active) {
                 worker.removeCallbacks(tick);
                 Runnable pending = heartbeatDelivery;
@@ -281,16 +304,19 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
         void tick() {
             if (!current() || !visible || !interactive()) { updateActive(System.nanoTime()); return; }
             if (!collecting) updateActive(System.nanoTime());
-            long token = data.offerHeartbeat(System.nanoTime());
+            // Sampling uses the SAME observer HandlerThread as frames. Lateness/misses are exported.
+            try { data.deep.tick(clock,stackSource); }
+            catch (RuntimeException | LinkageError ignored) { data.observationFailed(); }
+            long token = data.offerHeartbeat(clock.nano(),clock.elapsed(),clock.uptime());
             if (token != 0) {
                 long epoch = data.epoch();
                 Runnable delivery = () -> {
                     if (current() && visible && collecting && interactive() && data.epoch() == epoch)
-                        data.heartbeat(token, System.nanoTime());
+                        data.heartbeat(token,clock.nano(),clock.elapsed(),clock.uptime());
                     else data.cancelHeartbeat(token);
                 };
                 heartbeatDelivery = delivery;
-                if (!mainHandler.post(delivery)) data.cancelHeartbeat(token);
+                if (!mainHandler.post(delivery)) { data.deep.stop(System.nanoTime(),UiDeepStalls.POST_FAILED); data.cancelHeartbeat(token); }
             }
             // A blocked main has exactly one pending delivery; ticks do not post more.
             worker.removeCallbacks(tick); worker.postDelayed(tick, 250L);
@@ -311,13 +337,13 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
             // Retire the old listener objects: callbacks queued before a screen transition cannot enter a new epoch.
             Activity[] activities = resumed.keySet().toArray(new Activity[0]);
             for (Activity a : activities) { Binding old = resumed.remove(a); if (old != null) old.detach(); }
-            for (Activity a : activities) resumed.put(a, a instanceof ManagementActivity ? null : new Binding(a));
+            for (Activity a : activities) resumed.put(a, excluded(a) ? null : new Binding(a));
             publishVisibility();
             for (Binding b : bindings) worker.post(() -> { if (b.attached) b.expectedEpoch = data.epoch(); });
         }
         @Override public void onActivityResumed(Activity activity) {
             if (!current() || resumed.containsKey(activity) || resumed.size() >= 8) return;
-            Binding binding = activity instanceof ManagementActivity ? null : new Binding(activity);
+            Binding binding = excluded(activity) ? null : new Binding(activity);
             resumed.put(activity, binding); publishVisibility();
             if (binding != null) worker.post(() -> { if (binding.attached) binding.expectedEpoch = data.epoch(); });
         }
@@ -332,7 +358,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
             if (old != null) old.detach();
             if (known) publishVisibility();
         }
-        @Override public void onActivityCreated(Activity a, Bundle b) {}
+        @Override public void onActivityCreated(Activity a, Bundle b) { if(excluded(a)) onActivityResumed(a); }
         @Override public void onActivityStarted(Activity a) {}
         @Override public void onActivityStopped(Activity a) {}
         @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
@@ -345,7 +371,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
             Runnable pending = heartbeatDelivery; if (pending != null) mainHandler.removeCallbacks(pending);
             worker.removeCallbacksAndMessages(null);
             long now = System.nanoTime();
-            worker.post(() -> { data.foreground(false, now); thread.quitSafely(); });
+            worker.post(() -> { data.foreground(false, now,UiDeepStalls.STOP); thread.quitSafely(); });
         }
         final class Binding implements Window.OnFrameMetricsAvailableListener, View.OnAttachStateChangeListener {
             final Activity owner;

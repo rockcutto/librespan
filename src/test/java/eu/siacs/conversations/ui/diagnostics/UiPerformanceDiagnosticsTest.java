@@ -175,4 +175,44 @@ public class UiPerformanceDiagnosticsTest {
         assertTrue(((UiPerformanceData) field("last")).active());
     }
 
+    @Test public void samplingSharesExistingObserverAndTargetsOnlyMainLooperThread() throws Exception {
+        Activity a=create(); UiPerformanceDiagnostics.setEnabled(a,true); drainObserver();
+        Object current=field("session");
+        assertSame(android.os.Looper.getMainLooper().getThread(),member(current,"mainThread"));
+        UiDeepStalls.StackSource source=(UiDeepStalls.StackSource)member(current,"stackSource");
+        Handler observer=(Handler)member(current,"worker");
+        CountDownLatch done=new CountDownLatch(1); java.util.concurrent.atomic.AtomicBoolean onMain=new java.util.concurrent.atomic.AtomicBoolean(true);
+        observer.post(()->{onMain.set(source.onMain());done.countDown();});
+        assertTrue(done.await(3,TimeUnit.SECONDS)); assertFalse(onMain.get());
+    }
+    @Test public void screenOffDisablesSamplingAndCancelsPendingHeartbeat() throws Exception {
+        Activity a=create(); UiPerformanceDiagnostics.setEnabled(a,true); drainObserver();
+        UiDeepStalls.StackSource source=(UiDeepStalls.StackSource)member(field("session"),"stackSource");
+        android.os.PowerManager power=(android.os.PowerManager)a.getSystemService(android.content.Context.POWER_SERVICE);
+        org.robolectric.Shadows.shadowOf(power).setIsInteractive(false);
+        a.sendBroadcast(new android.content.Intent(android.content.Intent.ACTION_SCREEN_OFF)); drainObserver();
+        assertFalse(source.allowed());
+        UiPerformanceData data=(UiPerformanceData)field("last"); assertFalse(data.active()); assertEquals(0,data.pendingHeartbeat());
+        org.robolectric.Shadows.shadowOf(power).setIsInteractive(true);
+    }
+    @Test public void stoppedSessionNeverAllowsLateStackReadAfterReenable() throws Exception {
+        Activity a=create(); UiPerformanceDiagnostics.setEnabled(a,true); drainObserver();
+        UiDeepStalls.StackSource old=(UiDeepStalls.StackSource)member(field("session"),"stackSource");
+        UiPerformanceDiagnostics.setEnabled(a,false); UiPerformanceDiagnostics.setEnabled(a,true); drainObserver();
+        assertFalse(old.allowed());
+        assertNotSame(old,member(field("session"),"stackSource"));
+    }
+
+    @Test public void unlockSurfaceStopsSamplingWithoutReadingSecurityState() throws Exception {
+        Activity a=create(); UiPerformanceDiagnostics.setEnabled(a,true); drainObserver();
+        Object current=field("session");
+        Activity unlock=Robolectric.buildActivity(eu.siacs.conversations.ui.AppUnlockActivity.class).get();
+        android.app.Application.ActivityLifecycleCallbacks callbacks=(android.app.Application.ActivityLifecycleCallbacks)current;
+        callbacks.onActivityCreated(unlock,null); drainObserver();
+        assertFalse(((UiPerformanceData)field("last")).active());
+        assertFalse(((UiDeepStalls.StackSource)member(current,"stackSource")).allowed());
+        callbacks.onActivityDestroyed(unlock); drainObserver();
+        assertTrue(((UiPerformanceData)field("last")).active());
+    }
+
 }

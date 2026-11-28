@@ -224,11 +224,16 @@ public class ConversationsActivity extends XmppActivity
     protected void refreshUiReal() {
         final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ACTIVITY_REFRESH);
         try {
-        invalidateOptionsMenu();
+        final long menuSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ACTIVITY_MENU);
+        try { invalidateOptionsMenu(); } finally { UiPerformanceDiagnostics.end(menuSpan); }
+        final long fragmentsSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ACTIVITY_FRAGMENTS);
+        try {
         for (@IdRes int id : FRAGMENT_ID_NOTIFICATION_ORDER) {
             refreshFragment(id);
         }
-        invalidateActionBarTitle();
+        } finally { UiPerformanceDiagnostics.end(fragmentsSpan); }
+        final long titleSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ACTIVITY_TITLE);
+        try { invalidateActionBarTitle(); } finally { UiPerformanceDiagnostics.end(titleSpan); }
         refreshForNewCaps = false;
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }

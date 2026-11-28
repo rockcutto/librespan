@@ -1654,8 +1654,12 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     // Narrow driver seams: tests can inject SQLite return values without pretending to run SQLCipher.
     long insertMamMessageRow(final Message message) {
+        final long source=UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MAM_PAGE);
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MAM_SQL_WRITE);
+        try {
         applyModerationMarker(message);
-        return getWritableDatabase().insert(Message.TABLENAME, null, message.getContentValues());
+        return diagnosticWritable().insert(Message.TABLENAME, null, message.getContentValues());
+        } finally { UiPerformanceDiagnostics.end(span); UiPerformanceDiagnostics.popSource(source); }
     }
 
     @Override
@@ -1666,9 +1670,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     int updateMamConversationRow(final Conversation conversation) {
-        return getWritableDatabase().update(
+        final long source=UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MAM_PAGE);
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MAM_SQL_WRITE);
+        try {
+        return diagnosticWritable().update(
                 Conversation.TABLENAME, conversation.getContentValues(),
                 Conversation.UUID + "=?", new String[] {conversation.getUuid()});
+        } finally { UiPerformanceDiagnostics.end(span); UiPerformanceDiagnostics.popSource(source); }
     }
 
     private static boolean isOutgoingAttachment(final Message message) {
@@ -1773,7 +1781,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         && message.getType() != Message.TYPE_PRIVATE)) {
             return false;
         }
-        final SQLiteDatabase db = getWritableDatabase();
+        final SQLiteDatabase db = diagnosticWritable();
         final String ownershipSql =
                 "SELECT 1 FROM "
                         + Conversation.TABLENAME
@@ -1799,7 +1807,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 SECURE_MESSAGE_PAYLOAD_MODE,
                 SecureMessagePayloadMode.PENDING.getPersistedValue());
         modeValues.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
-        db.beginTransaction();
+        diagnosticTransactionBegin(db,UiPerformanceDiagnostics.SCS_TEXT);
+        final long bodySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY,UiPerformanceDiagnostics.SCS_TEXT);
         try {
             if (db.insert(Message.TABLENAME, null, messageValues) == -1) {
                 return false;
@@ -1814,7 +1823,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             }
             db.setTransactionSuccessful();
         } finally {
-            db.endTransaction();
+            UiPerformanceDiagnostics.end(bodySpan);
+            diagnosticTransactionEnd(db,UiPerformanceDiagnostics.SCS_TEXT);
         }
         message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PENDING);
         return true;
@@ -4686,8 +4696,41 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 args);
     }
 
+    private SQLiteDatabase diagnosticReadable() {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_READABLE);
+        try { return getReadableDatabase(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    private SQLiteDatabase diagnosticWritable() {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_WRITABLE);
+        try { return getWritableDatabase(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    static int diagnosticCount(Cursor cursor) {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_CURSOR_COUNT);
+        try { return cursor.getCount(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    static boolean diagnosticMove(Cursor cursor,boolean first) {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_CURSOR_MOVE);
+        try { return first?cursor.moveToFirst():cursor.moveToNext(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    static FingerprintStatus diagnosticStatus(Cursor cursor) {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_RESULT_DECODE);
+        try { return FingerprintStatus.fromCursor(cursor); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    static void diagnosticClose(Cursor cursor) {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_CURSOR_CLOSE);
+        try { cursor.close(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    private static void diagnosticTransactionBegin(SQLiteDatabase db,int source) {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BEGIN,source);
+        try { db.beginTransaction(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+    private static void diagnosticTransactionEnd(SQLiteDatabase db,int source) {
+        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_END,source);
+        try { db.endTransaction(); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+
     private Cursor getIdentityKeyCursor(Account account, String name, boolean own) {
-        final SQLiteDatabase db = this.getReadableDatabase();
+        final SQLiteDatabase db = diagnosticReadable();
         return getIdentityKeyCursor(db, account, name, own);
     }
 
@@ -4697,7 +4740,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     private Cursor getIdentityKeyCursor(Account account, String fingerprint) {
-        final SQLiteDatabase db = this.getReadableDatabase();
+        final SQLiteDatabase db = diagnosticReadable();
         return getIdentityKeyCursor(db, account, fingerprint);
     }
 
@@ -4728,6 +4771,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             selectionArgs.add(own ? "1" : "0");
             selectionString += " AND " + SQLiteAxolotlStore.OWN + " = ?";
         }
+        final long querySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_QUERY);
+        try {
         Cursor cursor =
                 db.query(
                         SQLiteAxolotlStore.IDENTITIES_TABLENAME,
@@ -4739,6 +4784,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         null);
 
         return cursor;
+        } finally { UiPerformanceDiagnostics.end(querySpan); }
     }
 
     @Override
@@ -4818,10 +4864,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         Set<IdentityKey> identityKeys = new HashSet<>();
         Cursor cursor = getIdentityKeyCursor(account, name, false);
 
-        while (cursor.moveToNext()) {
-            if (status != null && !FingerprintStatus.fromCursor(cursor).equals(status)) {
+        while (diagnosticMove(cursor,false)) {
+            if (status != null && !diagnosticStatus(cursor).equals(status)) {
                 continue;
             }
+            final long decodeSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_RESULT_DECODE);
             try {
                 String key = cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
                 if (key != null) {
@@ -4843,9 +4890,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                 + account.getJid().asBareJid()
                                 + ", address: "
                                 + name);
-            }
+            } finally { UiPerformanceDiagnostics.end(decodeSpan); }
         }
-        cursor.close();
+        diagnosticClose(cursor);
 
         return identityKeys;
 
@@ -4890,8 +4937,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             String fingerprint,
             String base64Serialized,
             FingerprintStatus status) {
-        SQLiteDatabase db = this.getWritableDatabase();
-        if (!own) db.beginTransaction();
+        SQLiteDatabase db = diagnosticWritable();
+        if (!own) diagnosticTransactionBegin(db,UiPerformanceDiagnostics.currentSource());
+        final long bodySpan=own?0:UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY);
         try {
         ContentValues values = new ContentValues();
         values.put(SQLiteAxolotlStore.ACCOUNT, account.getUuid());
@@ -4908,7 +4956,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         + SQLiteAxolotlStore.FINGERPRINT
                         + " =?";
         String[] whereArgs = {account.getUuid(), name, fingerprint};
-        int rows = db.update(SQLiteAxolotlStore.IDENTITIES_TABLENAME, values, where, whereArgs);
+        final int rows;
+        final long updateSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_UPDATE);
+        try { rows=db.update(SQLiteAxolotlStore.IDENTITIES_TABLENAME, values, where, whereArgs); }
+        finally { UiPerformanceDiagnostics.end(updateSpan); }
         if (rows == 0) {
             db.insert(SQLiteAxolotlStore.IDENTITIES_TABLENAME, null, values);
         }
@@ -4916,7 +4967,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             normalizeVerifiedContactTrust(db, account, name);
             db.setTransactionSuccessful();
         }
-        } finally { if (!own) db.endTransaction(); }
+        } finally { UiPerformanceDiagnostics.end(bodySpan); if (!own) diagnosticTransactionEnd(db,UiPerformanceDiagnostics.currentSource()); }
     }
 
     @Override
@@ -4938,13 +4989,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         try {
         Cursor cursor = getIdentityKeyCursor(account, fingerprint);
         final FingerprintStatus status;
-        if (cursor.getCount() > 0) {
-            cursor.moveToFirst();
-            status = FingerprintStatus.fromCursor(cursor);
+        if (diagnosticCount(cursor) > 0) {
+            diagnosticMove(cursor,true);
+            status = diagnosticStatus(cursor);
         } else {
             status = null;
         }
-        cursor.close();
+        diagnosticClose(cursor);
         return status;
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }
@@ -4953,18 +5004,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public boolean setIdentityKeyTrust(
             Account account, String fingerprint, FingerprintStatus fingerprintStatus) {
-        SQLiteDatabase db = this.getWritableDatabase();
-        db.beginTransaction();
+        SQLiteDatabase db = diagnosticWritable();
+        diagnosticTransactionBegin(db,UiPerformanceDiagnostics.currentSource());
+        final long bodySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY);
         try {
             final boolean updated = setIdentityKeyTrust(db, account, fingerprint, fingerprintStatus);
             normalizeVerifiedContactTrust(db, account, null);
             db.setTransactionSuccessful();
             return updated;
-        } finally { db.endTransaction(); }
+        } finally { UiPerformanceDiagnostics.end(bodySpan); diagnosticTransactionEnd(db,UiPerformanceDiagnostics.currentSource()); }
     }
 
     private boolean setIdentityKeyTrust(
             SQLiteDatabase db, Account account, String fingerprint, FingerprintStatus status) {
+        final long updateSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_UPDATE);
+        try {
         String[] selectionArgs = {account.getUuid(), fingerprint};
         int rows =
                 db.update(
@@ -4976,6 +5030,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                 + " = ? ",
                         selectionArgs);
         return rows == 1;
+        } finally { UiPerformanceDiagnostics.end(updateSpan); }
     }
 
     /** One conditional UPDATE, not a read/modify/write of an old session's trust.
@@ -5008,15 +5063,16 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public int normalizeVerifiedContactTrust(Account account, String name) {
-        return normalizeVerifiedContactTrust(getWritableDatabase(), account, name);
+        return normalizeVerifiedContactTrust(diagnosticWritable(), account, name);
     }
 
     private int normalizeVerifiedContactTrust(SQLiteDatabase db, Account account, String name) {
         final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_SQL);
+        final long updateSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TRUST_UPDATE);
         try {
             return db.update(SQLiteAxolotlStore.IDENTITIES_TABLENAME, verifiedContactNormalizationValues(),
                     verifiedContactNormalizationSelection(name != null), verifiedContactNormalizationArgs(account, name));
-        } finally { UiPerformanceDiagnostics.end(timing); }
+        } finally { UiPerformanceDiagnostics.end(updateSpan); UiPerformanceDiagnostics.end(timing); }
     }
 
     @Override
@@ -6319,8 +6375,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 || !messageUuid.equals(reference.getMessageUuid())) {
             return false;
         }
-        final SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
+        final SQLiteDatabase db = diagnosticWritable();
+        diagnosticTransactionBegin(db,UiPerformanceDiagnostics.SCS_TEXT);
+        final long bodySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY,UiPerformanceDiagnostics.SCS_TEXT);
         try {
             final String sql =
                     "SELECT m."
@@ -6428,7 +6485,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             db.setTransactionSuccessful();
             return true;
         } finally {
-            db.endTransaction();
+            UiPerformanceDiagnostics.end(bodySpan);
+            diagnosticTransactionEnd(db,UiPerformanceDiagnostics.SCS_TEXT);
         }
     }
 

@@ -24,9 +24,10 @@ import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 public final class UiPerformanceActivity extends ActionBarActivity implements UiPerformanceDiagnostics.ManagementActivity {
     private static final int EXPORT = 701;
     private final ExecutorService reports = Executors.newSingleThreadExecutor();
-    private final TextView[] values = new TextView[8];
+    private final TextView[] values = new TextView[9];
     private MaterialSwitch toggle;
     private LinearLayout rows;
+    private boolean extended;
     private boolean pendingRefresh, exportPending, exportPickerOpen;
     private int reportJobs;
     private Uri pendingExportUri;
@@ -51,6 +52,12 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
             UiPerformanceDiagnostics.setEnabled(this, checked);
             revision++; requestReport(0, null);
         });
+        MaterialSwitch details = new MaterialSwitch(this);
+        details.setText(R.string.ui_perf_extended);
+        details.setChecked(state != null && state.getBoolean("ui_perf_extended",false));
+        extended=details.isChecked();
+        rows.addView(details,new LinearLayout.LayoutParams(-1,-2));
+        details.setOnCheckedChangeListener((button,checked)-> {extended=checked; revision++; requestReport(0,null);});
         button(R.string.ui_perf_refresh, () -> requestReport(0, null));
         button(R.string.ui_perf_reset, () -> {
             UiPerformanceDiagnostics.reset(this); revision++; requestReport(0, null);
@@ -67,7 +74,7 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
         });
         int[] labels = {R.string.ui_perf_capture, R.string.ui_perf_main, R.string.ui_perf_frames,
                 R.string.ui_perf_refresh_stats, R.string.ui_perf_slow, R.string.ui_perf_hitches,
-                R.string.ui_perf_locks, R.string.ui_perf_coverage};
+                R.string.ui_perf_locks, R.string.ui_perf_coverage, R.string.ui_perf_worst};
         for (int i = 0; i < labels.length; i++) {
             text(labels[i], true);
             values[i] = new TextView(this);
@@ -90,6 +97,7 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
     }
     @Override protected void onSaveInstanceState(Bundle state) {
         state.putBoolean("ui_perf_export_picker", exportPickerOpen);
+        state.putBoolean("ui_perf_extended",extended);
         super.onSaveInstanceState(state);
     }
     @Override protected void onActivityResult(int request, int result, Intent data) {
@@ -119,14 +127,16 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
         reportJobs++;
         UiPerformanceDiagnostics.reportWorkStarted();
         final int expected = revision;
-        try { reports.execute(() -> buildReport(action, destination, expected)); }
+        final boolean detailed=extended;
+        try { reports.execute(() -> buildReport(action, destination, expected,detailed)); }
         catch (RuntimeException ignored) { completeReport(action, expected, null, null, false); }
     }
-    private void buildReport(int action, Uri destination, int expected) {
+    private void buildReport(int action, Uri destination, int expected,boolean detailed) {
         String report = null; String[] rendered = null; boolean saved = false;
         try {
-            report = UiPerformanceDiagnostics.report();
-            rendered = sections(report);
+            report = UiPerformanceDiagnostics.report(detailed);
+            rendered = sections(detailed?UiPerformanceDiagnostics.report():report);
+            if(detailed) rendered[8]=between(report,"Worst Stalls\n","Diagnostic Coverage and Limitations\n");
             if (action == 2) saved = writeReport(getContentResolver().openOutputStream(destination, "wt"), report);
         } catch (Exception ignored) { /* No exception/provider text enters the report or UI. */ }
         finally {
@@ -170,7 +180,7 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
     private static String[] sections(String report) {
         String capture = line(report, "app_version=") + "\n" + line(report, "capture_active_ms=");
         String samples = between(report, "Main / Frame Samples\n", "Refresh Pipeline Samples\n");
-        String main = between(report, "Main Thread Responsiveness\n", "Frame Performance\n")
+        String main = between(report, "Main Thread Responsiveness\n", "Worst Stalls\n")
                 + line(samples, "HEARTBEAT M");
         String frames = between(report, "Frame Performance\n", "Refresh Pipeline\n")
                 + line(samples, "FRAME_NON_FIRST B") + "\n" + line(samples, "FRAME_OVERRUN B");
@@ -180,7 +190,8 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
         String hitches = between(report, "Recent Main Thread Delays\n", "Slow Events\n");
         String locks = between(report, "Lock Contention\n", "Worker Queues\n");
         String coverage = line(report, "coverage=") + "\n" + line(report, "storage=");
-        return new String[]{capture, main, frames, refresh, slow, hitches, locks, coverage};
+        return new String[]{capture, main, frames, refresh, slow, hitches, locks, coverage,
+                between(report,"Worst Stalls\n","Frame Performance\n")};
     }
     private static String line(String text, String key) {
         int start = text.indexOf(key); if (start < 0) return "—";

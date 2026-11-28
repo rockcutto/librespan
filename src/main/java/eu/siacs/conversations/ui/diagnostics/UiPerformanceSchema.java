@@ -22,7 +22,8 @@ public interface UiPerformanceSchema {
             OTHER_OPERATION=63, REFRESH_POST_IMMEDIATE=64, REFRESH_POST_DELAYED=65,
             REFRESH_INLINE=66, QUEUE_STAMP_REPLACED=67, MAM_UI_DEFER=68, MESSAGE_SQL_UPDATE=69, FRAGMENT_REFRESH_BODY=70, MESSAGE_LINK_WAIT=71, MESSAGE_LINK_HOLD=72,
             OMEMO_UI_REQUEST=73, OMEMO_UI_CACHE_HIT=74, OMEMO_UI_COALESCED=75, OMEMO_UI_WORK=76,
-            OMEMO_UI_QUEUE=77, OMEMO_UI_PUBLISH=78, OMEMO_UI_STALE=79, OMEMO_UI_ERROR=80;
+            OMEMO_UI_QUEUE=77, OMEMO_UI_PUBLISH=78, OMEMO_UI_STALE=79, OMEMO_UI_ERROR=80,
+            DB_READABLE=81, DB_WRITABLE=82, TRUST_QUERY=83, TRUST_CURSOR_COUNT=84, TRUST_CURSOR_MOVE=85, TRUST_RESULT_DECODE=86, TRUST_CURSOR_CLOSE=87, TRUST_UPDATE=88, DB_TX_BEGIN=89, DB_TX_BODY=90, DB_TX_END=91, FRAGMENT_LIST_WAIT=92, FRAGMENT_LIST_HOLD=93, DYNAMIC_SIGNATURE=94, TIMELINE_GATE=95, TIMELINE_POLICY=96, TIMELINE_REBUILD=97, COMPOSER_STATE=98, CHAT_HINT=99, SEND_BUTTON=100, EDITABILITY=101, REFRESH_SESSIONS=102, MUC_SUBJECT=103, CHROME_LAYOUT=104, REFRESH_PREFLIGHT=105, ACTIVITY_MENU=106, ACTIVITY_FRAGMENTS=107, ACTIVITY_TITLE=108, FRAGMENT_START=109, FRAGMENT_STOP=110, MAM_SQL_WRITE=111;
 
     static String sourceName(int kind) {
         switch (kind) {
@@ -34,6 +35,37 @@ public interface UiPerformanceSchema {
     }
     static String name(int kind) {
         switch (kind) {
+            case MAM_SQL_WRITE:return "MAM_SQL_WRITE";
+            case DB_READABLE:return "DB_READABLE";
+            case DB_WRITABLE:return "DB_WRITABLE";
+            case TRUST_QUERY:return "TRUST_QUERY";
+            case TRUST_CURSOR_COUNT:return "TRUST_CURSOR_COUNT";
+            case TRUST_CURSOR_MOVE:return "TRUST_CURSOR_MOVE";
+            case TRUST_RESULT_DECODE:return "TRUST_RESULT_DECODE";
+            case TRUST_CURSOR_CLOSE:return "TRUST_CURSOR_CLOSE";
+            case TRUST_UPDATE:return "TRUST_UPDATE";
+            case DB_TX_BEGIN:return "DB_TX_BEGIN";
+            case DB_TX_BODY:return "DB_TX_BODY";
+            case DB_TX_END:return "DB_TX_END";
+            case FRAGMENT_LIST_WAIT:return "FRAGMENT_LIST_WAIT";
+            case FRAGMENT_LIST_HOLD:return "FRAGMENT_LIST_HOLD";
+            case DYNAMIC_SIGNATURE:return "DYNAMIC_SIGNATURE";
+            case TIMELINE_GATE:return "TIMELINE_GATE";
+            case TIMELINE_POLICY:return "TIMELINE_POLICY";
+            case TIMELINE_REBUILD:return "TIMELINE_REBUILD";
+            case COMPOSER_STATE:return "COMPOSER_STATE";
+            case CHAT_HINT:return "CHAT_HINT";
+            case SEND_BUTTON:return "SEND_BUTTON";
+            case EDITABILITY:return "EDITABILITY";
+            case REFRESH_SESSIONS:return "REFRESH_SESSIONS";
+            case MUC_SUBJECT:return "MUC_SUBJECT";
+            case CHROME_LAYOUT:return "CHROME_LAYOUT";
+            case REFRESH_PREFLIGHT:return "REFRESH_PREFLIGHT";
+            case ACTIVITY_MENU:return "ACTIVITY_MENU";
+            case ACTIVITY_FRAGMENTS:return "ACTIVITY_FRAGMENTS";
+            case ACTIVITY_TITLE:return "ACTIVITY_TITLE";
+            case FRAGMENT_START:return "FRAGMENT_START";
+            case FRAGMENT_STOP:return "FRAGMENT_STOP";
             case OMEMO_UI_REQUEST:return "OMEMO_UI_REQUEST"; case OMEMO_UI_CACHE_HIT:return "OMEMO_UI_CACHE_HIT";
             case OMEMO_UI_COALESCED:return "OMEMO_UI_COALESCED"; case OMEMO_UI_WORK:return "OMEMO_UI_WORK";
             case OMEMO_UI_QUEUE:return "OMEMO_UI_QUEUE"; case OMEMO_UI_PUBLISH:return "OMEMO_UI_PUBLISH";
@@ -84,6 +116,9 @@ public interface UiPerformanceSchema {
         }
     }
     static int group(int kind) {
+        if (kind == MAM_SQL_WRITE) return 5;
+        if (kind >= DB_READABLE && kind <= DB_TX_END) return 5;
+        if (kind >= FRAGMENT_LIST_WAIT && kind <= FRAGMENT_STOP) return 1;
         if (kind >= OMEMO_UI_REQUEST && kind <= OMEMO_UI_ERROR) return 5;
         if (kind <= FRAME_OVERRUN) return 0;
         if (kind <= ADAPTER_NOTIFY || kind == LIFECYCLE_EVENT || kind == FRAGMENT_REFRESH_BODY || (kind >= REFRESH_POST_IMMEDIATE && kind <= QUEUE_STAMP_REPLACED)) return 1;

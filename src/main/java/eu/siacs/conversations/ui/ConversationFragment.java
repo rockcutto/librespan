@@ -2419,6 +2419,8 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void updateMessageListChromePadding() {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CHROME_LAYOUT);
+        try {
         if (binding == null || !isAdded() || getView() == null || getView() != binding.getRoot()) {
             return;
         }
@@ -2484,6 +2486,7 @@ public class ConversationFragment extends XmppFragment
         } else if (preservedScrollAnchor != null) {
             scheduleChromePaddingSettle(preservedScrollAnchor, false);
         }
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     private void updateNavigationBarProtectionHeight() {
@@ -3365,6 +3368,8 @@ public class ConversationFragment extends XmppFragment
     }
 
     public void updateChatMsgHint() {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CHAT_HINT);
+        try {
         final boolean multi = conversation.getMode() == Conversation.MODE_MULTI;
         if (conversation.getCorrectingMessage() != null) {
             this.binding.textInputHint.setVisibility(View.GONE);
@@ -3387,6 +3392,7 @@ public class ConversationFragment extends XmppFragment
             this.binding.textinput.setHint(UIHelper.getMessageHint(getActivity(), conversation));
             getActivity().invalidateOptionsMenu();
         }
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     public void setupIme() {
@@ -7600,6 +7606,8 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onStart() {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_START);
+        try {
         super.onStart();
         registerOmemoChatKeyListener();
         if (this.reInitRequiredOnStart && this.conversation != null) {
@@ -7635,10 +7643,13 @@ public class ConversationFragment extends XmppFragment
                         MaterialColors.getColor(
                                 binding.inputLayout, R.attr.neoColorComposerSurface)));
         restoreInlineVoiceRecordingUiIfNeeded();
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     @Override
     public void onStop() {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_STOP);
+        try {
         omemoUiForeground = false;
         releaseOmemoUiTrustTarget();
         unregisterOmemoChatKeyListener();
@@ -7659,6 +7670,7 @@ public class ConversationFragment extends XmppFragment
             this.activity.xmppConnectionService.getNotificationService().setOpenConversation(null);
         }
         this.reInitRequiredOnStart = true;
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     private void updateChatState(final Conversation conversation, final String msg) {
@@ -8616,6 +8628,8 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void updateComposerBlockingState(final Conversation conversation) {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.COMPOSER_STATE);
+        try {
         if (binding == null || conversation == null) {
             return;
         }
@@ -8788,6 +8802,7 @@ public class ConversationFragment extends XmppFragment
         // Presence/subscription requests, stranger controls and OTR verification are non-blocking
         // conversation actions. They are intentionally not rendered as persistent composer state.
         hideComposerBlockingState();
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     private void requestVoiceInMuc() {
@@ -8849,6 +8864,8 @@ public class ConversationFragment extends XmppFragment
     @Override
     public void refresh() {
         final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_REFRESH);
+        final long preflightSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.REFRESH_PREFLIGHT);
+        try {
         try {
         if (this.binding == null) {
             Log.d(
@@ -8871,12 +8888,15 @@ public class ConversationFragment extends XmppFragment
             activity.xmppConnectionService.scheduleProtectedTextRehydrateForConversation(
                     this.conversation);
         }
+        } finally { UiPerformanceDiagnostics.end(preflightSpan); }
         this.refresh(true);
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     private long dynamicTimelineSignature(final Conversation conversation) {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DYNAMIC_SIGNATURE);
+        try {
         if (conversation.getMode() != Conversation.MODE_MULTI
                 || conversation.getNextCounterpart() != null) {
             return timelinePresentationRevision;
@@ -8892,6 +8912,7 @@ public class ConversationFragment extends XmppFragment
             signature = 31L * signature + String.valueOf(user.getFullJid()).hashCode();
         }
         return 31L * (31L * signature + users.size()) + timelinePresentationRevision;
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     private void markTimelinePresentationChanged() {
@@ -8910,8 +8931,12 @@ public class ConversationFragment extends XmppFragment
 
     private void refresh(boolean notifyConversationRead) {
         final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_REFRESH_BODY);
+        final long listWait=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_LIST_WAIT);
         try {
         synchronized (this.messageList) {
+            UiPerformanceDiagnostics.end(listWait);
+            final long listHold=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_LIST_HOLD);
+            try {
             if (this.conversation != null) {
                 final boolean suppressBottomFollow = suppressNextRefreshBottomFollow;
                 suppressNextRefreshBottomFollow = false;
@@ -8924,8 +8949,10 @@ public class ConversationFragment extends XmppFragment
                 final boolean revisionChanged = renderedTimelineRevision != revisionAfter;
                 final boolean dynamicTimelineChanged =
                         renderedDynamicTimelineSignature != dynamicSignature;
-                final TimelineRefreshGate.RefreshAction refreshAction =
-                        TimelineRefreshGate.evaluate(
+                final TimelineRefreshGate.RefreshAction refreshAction;
+                final long gateSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TIMELINE_GATE);
+                try {
+                    refreshAction=TimelineRefreshGate.evaluate(
                                 forceTimelineRebuild,
                                 conversationChanged,
                                 renderedTimelineRevision,
@@ -8934,6 +8961,10 @@ public class ConversationFragment extends XmppFragment
                                 dynamicSignature,
                                 renderedConversationPresentationRevision,
                                 presentationRevisionAfter);
+                } finally { UiPerformanceDiagnostics.end(gateSpan); }
+                final long policySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TIMELINE_POLICY);
+                boolean policyEnded=false;
+                try {
                 if (UiPerformanceDiagnostics.isEnabled()) {
                     final int __uiGate = refreshAction == TimelineRefreshGate.RefreshAction.NONE
                             ? UiPerformanceDiagnostics.GATE_NONE
@@ -9038,6 +9069,10 @@ public class ConversationFragment extends XmppFragment
                     }
                 }
 
+                UiPerformanceDiagnostics.end(policySpan);
+                policyEnded=true;
+                final long rebuildSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TIMELINE_REBUILD);
+                try {
                 if (fullRebuild) {
                     final Message latestMessageBeforePresentation = conversation.getLatestMessage();
                     final String latestTailUuid =
@@ -9096,6 +9131,7 @@ public class ConversationFragment extends XmppFragment
                                 }
                             });
                 }
+                } finally { UiPerformanceDiagnostics.end(rebuildSpan); }
                 if (UiPerformanceDiagnostics.isEnabled())
                     UiPerformanceDiagnostics.timelineSizes(-1, messageList.size(), binding == null ? 0 : binding.messagesView.getChildCount());
                 updateComposerBlockingState(conversation);
@@ -9106,7 +9142,10 @@ public class ConversationFragment extends XmppFragment
                 }
                 updateSendButton();
                 updateEditablity();
-                conversation.refreshSessions();
+                final long sessionsSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.REFRESH_SESSIONS);
+                try { conversation.refreshSessions(); } finally { UiPerformanceDiagnostics.end(sessionsSpan); }
+                final long subjectSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MUC_SUBJECT);
+                try {
 
                 if (conversation != null
                         && conversation.getMode() == Conversational.MODE_MULTI
@@ -9134,10 +9173,13 @@ public class ConversationFragment extends XmppFragment
                     binding.mucSubject.setVisibility(View.GONE);
                     binding.mucSubject.post(this::updateMessageListChromePadding);
                 }
+                } finally { UiPerformanceDiagnostics.end(subjectSpan); }
+                } finally { if(!policyEnded) UiPerformanceDiagnostics.end(policySpan); }
             }
+            } finally { UiPerformanceDiagnostics.end(listHold); }
         }
 
-        } finally { UiPerformanceDiagnostics.end(__uiPerf); }
+        } finally { UiPerformanceDiagnostics.cancel(listWait); UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
     protected void messageSent() {
@@ -9221,6 +9263,8 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void updateEditablity() {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.EDITABILITY);
+        try {
         final boolean canWrite = canWriteToConversation(this.conversation);
         this.binding.textinput.setFocusable(canWrite);
         this.binding.textinput.setFocusableInTouchMode(canWrite);
@@ -9245,9 +9289,12 @@ public class ConversationFragment extends XmppFragment
         this.binding.textinput.setCursorVisible(canWrite);
         this.binding.textinput.setEnabled(canWrite);
         updateComposerFormattingToolbar();
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     public void updateSendButton() {
+        final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.SEND_BUTTON);
+        try {
         if (binding == null) {
             return;
         }
@@ -9321,6 +9368,7 @@ public class ConversationFragment extends XmppFragment
                                 : getString(R.string.send_message_to_x, c.getName()));
             }
         }
+            } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
 
     private void coalesceIncomingMediaPresentation() {

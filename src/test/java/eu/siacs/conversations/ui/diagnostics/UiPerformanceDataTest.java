@@ -146,9 +146,9 @@ public class UiPerformanceDataTest {
     }
     @Test public void numericStorageAndFormatterHaveAnExplicitBudget() {
         long numeric = (UiPerformanceData.OPS * 2L * (UiPerformanceData.BINS + 4) + 64
-                + UiPerformanceData.ACTIVE * 6L + (UiPerformanceData.EVENTS + UiPerformanceData.SLOW_EVENTS + UiPerformanceData.HITCH_EVENTS) * 9L) * 8;
-        assertTrue(numeric < 80 * 1024);
-        assertTrue(numeric + 4L * 20000 * 2 < 256 * 1024);
+                + UiPerformanceData.ACTIVE * 8L + (UiPerformanceData.EVENTS + UiPerformanceData.SLOW_EVENTS + UiPerformanceData.HITCH_EVENTS) * 9L) * 8;
+        assertTrue(numeric < 96 * 1024);
+        assertTrue(numeric + 4L * 20000 * 2 < 272 * 1024);
     }
     @Test public void heartbeatWorksWhenEveryActiveSpanSlotIsOccupied() {
         UiPerformanceData data = capture();
