@@ -251,8 +251,7 @@ public class MamInitialHistoryBootstrapTest {
     }
     @Test public void changedRecoveryAnchorDuringProbeCannotBePromotedToInitial() throws Exception {
         var h = fresh(); h.service.duringHistoryProbe = () -> {
-            h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime, "changed-floor"));
-            h.service.writeMucRecoveryAnchorRow(h.f.room);
+            assertTrue(h.f.room.persistMucRecoveryAnchor(new MamReference(h.floorTime, "changed-floor"), h.service::writeMucRecoveryAnchorRow));
         };
         h.join(); assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
         assertEquals("changed-floor", h.f.room.getMucRecoveryAnchor().getReference());
@@ -262,7 +261,7 @@ public class MamInitialHistoryBootstrapTest {
     @Test public void historyClearDuringProbeCannotAuthorizeFreshBootstrap() throws Exception {
         var h = fresh(); h.service.duringHistoryProbe = () -> {
             h.f.room.setLastClearHistory(h.floorTime, "cleared-history");
-            h.service.writeMucRecoveryAnchorRow(h.f.room);
+            h.service.databaseBackend.updateConversation(h.f.room);
         };
         h.join(); assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
         assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());

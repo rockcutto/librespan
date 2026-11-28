@@ -561,16 +561,6 @@ public class DatabaseBackendStub implements DatabaseBackend {
     }
 
     @Override
-    public int migrateLegacyConversationSecretsBatch(int limit) {
-        return 0;
-    }
-
-    @Override
-    public boolean hasLegacyConversationSecrets() {
-        return false;
-    }
-
-    @Override
     public boolean retireProtectedAccountScopedSecrets(Account account) {
         return true;
     }

@@ -7,7 +7,7 @@ import java.util.concurrent.atomic.AtomicLongArray;
 public final class UiPerformanceData {
     public static final int SCHEMA = 4;
     public static final int EVENTS = 256, SLOW_EVENTS = 32, HITCH_EVENTS = 16, ACTIVE = 128;
-    public static final int OPS = 120, BINS = 25;
+    public static final int OPS = 122, BINS = 25;
     // Histogram upper bounds: 1 us, powers of two through ~8.4 s, then overflow.
     private static final long NS_PER_US = 1000L;
     private final AtomicLong ids;

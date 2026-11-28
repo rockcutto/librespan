@@ -421,7 +421,7 @@ public class MucBootstrapCoordinatorTest {
         @Override public void updateMucRosterUi() {}
         @Override public void updateConversation(Conversation room) {}
         @Override public void persistSelfNick(MucOptions.User self, boolean modified) {}
-        @Override public void hydrateConversationSecrets(Conversation room) { room.getMucOptions().setPassword("synthetic"); }
+        @Override public boolean hydrateConversationSecrets(Conversation room) { room.getMucOptions().setPassword("synthetic"); return true; }
         @Override public void saveConversationAsBookmark(Conversation room, String name) { bookmarks++; }
         @Override public void archiveConversation(Conversation room) { archived++; }
         @Override List<Jid> mucBootstrapOwnResources(Account account) { return resources; }

@@ -395,8 +395,14 @@ public class MucJoinReliabilityTest {
         TestService() { attachBaseContext(RuntimeEnvironment.getApplication()); }
         // This fixture has no SQLite. Model success explicitly; failure tests override the
         // checked seam or use the real service with a rejecting backend.
-        @Override boolean writeMucRecoveryAnchorRow(Conversation conversation) {
-            databaseBackend.updateConversation(conversation);
+        @Override boolean writeMucRecoveryAnchorRow(Conversation.AttributeWrite write) {
+            android.content.ContentValues row = new android.content.ContentValues(write.row);
+            try {
+                row.put(Conversation.ATTRIBUTES, write.merge(write.insertAttributes()));
+            } catch (org.json.JSONException invalid) {
+                throw new AssertionError(invalid);
+            }
+            databaseBackend.updateConversation(MamTestHarness.restore(row, room.getAccount()));
             return true;
         }
         Conversation room;
@@ -464,9 +470,10 @@ public class MucJoinReliabilityTest {
         @Override public void updateMucRosterUi() { roster++; }
         @Override public void updateConversation(Conversation conversation) {}
         @Override public void persistSelfNick(MucOptions.User self, boolean modified) {}
-        @Override public void hydrateConversationSecrets(Conversation conversation) {
+        @Override public boolean hydrateConversationSecrets(Conversation conversation) {
             secretHydrations.add(conversation);
             conversation.getMucOptions().setPassword(password);
+            return true;
         }
         @Override public boolean rememberMucPassword(Conversation conversation, String value) {
             if (!acceptPassword) return false;

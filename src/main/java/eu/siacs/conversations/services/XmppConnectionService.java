@@ -2274,25 +2274,14 @@ public class XmppConnectionService extends Service {
             }
         }
 
-        // Message plaintext is exhausted for enabled accounts. Retire legacy conversation
-        // secrets next; this includes archived/not-opened rows and is bounded independently.
-        final int conversationSecrets = databaseBackend.migrateLegacyConversationSecretsBatch(32);
-        if (conversationSecrets > 0) {
-            Log.d(
-                    Config.LOGTAG,
-                    "background conversation secret migration migrated=" + conversationSecrets);
-            return;
-        }
-
         // Private crypto state is migrated independently and includes disabled accounts because
         // local key material remains sensitive.
         if (migrateLegacyPrivateCryptoStateBatch()) {
             return;
         }
 
-        // No message/conversation-secret/private-crypto candidate remains. Run the normal message
-        // residue scrub and a
-        // second one-shot scrub for pages that previously contained OMEMO private state.
+        // No message/private-crypto candidate remains. Run the normal message
+        // residue scrub and a second one-shot scrub for pages that previously contained OMEMO private state.
         maybeRunLegacyPlaintextSqliteCleanup();
         maybeRunPrivateCryptoSqliteCleanup();
     }
@@ -7372,29 +7361,13 @@ public class XmppConnectionService extends Service {
     }
 
     // Overridden only by controlled test services that model conversation persistence.
-    boolean writeMucRecoveryAnchorRow(final Conversation room) {
-        return databaseBackend.updateConversationForMam(room);
+    boolean writeMucRecoveryAnchorRow(Conversation.AttributeWrite write) {
+        return databaseBackend.updateConversationForMam(write);
     }
 
     private void persistMucRecoveryAnchor(Conversation room, MamReference start) {
-        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
-        synchronized (room.getAttributesLock()) {
-            UiPerformanceDiagnostics.end(wait);
-            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
-            try {
-                final MamReference previous = room.getMucRecoveryAnchor();
-                room.setMucRecoveryAnchor(start);
-                try {
-                    if (!writeMucRecoveryAnchorRow(room)) {
-                        throw new IllegalStateException("MAM recovery anchor row was not updated");
-                    }
-                } catch (RuntimeException failed) {
-                    room.setMucRecoveryAnchor(previous);
-                    throw failed;
-                }
-            } finally {
-                UiPerformanceDiagnostics.end(hold);
-            }
+        if (!room.persistMucRecoveryAnchor(start, this::writeMucRecoveryAnchorRow)) {
+            throw new IllegalStateException("MAM recovery anchor row was not updated");
         }
     }
 
@@ -8268,11 +8241,11 @@ public class XmppConnectionService extends Service {
         return true;
     }
 
-    public void hydrateConversationSecrets(final Conversation conversation) {
+    public boolean hydrateConversationSecrets(final Conversation conversation) {
         final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DRAFT_LOAD);
         try {
         if (conversation == null || conversation.getAccount() == null) {
-            return;
+            return false;
         }
         final String accountUuid = conversation.getAccount().getUuid();
 
@@ -8326,27 +8299,15 @@ public class XmppConnectionService extends Service {
 
         if (conversation.getMode() == Conversation.MODE_MULTI) hydrateOwnerPasswordState(conversation);
 
-        final String legacyDraft = conversation.getLegacyNextMessage();
-        final long timestamp = conversation.getLongAttribute("next_message_timestamp", 0L);
-        if (!Strings.isNullOrEmpty(legacyDraft)
-                && ScopedAccountSecretVaultV1.storeString(
-                        getApplicationContext(),
-                        accountUuid,
-                        "DRAFT_TEXT",
-                        conversation.getUuid(),
-                        legacyDraft)) {
-            conversation.hydrateProtectedDraft(legacyDraft, timestamp);
-            if (conversation.clearLegacyNextMessage()) {
-                updateConversation(conversation);
+        synchronized (conversation.getDraftLock()) {
+            try {
+                final String draft = readVaultDraft(conversation);
+                conversation.hydrateProtectedDraft(draft, conversation.getLongAttribute("next_message_timestamp", 0L));
+                return true;
+            } catch (IllegalStateException unavailable) {
+                conversation.hideUnavailableDraft();
+                return false;
             }
-        } else if (legacyDraft == null) {
-            final String protectedDraft =
-                    ScopedAccountSecretVaultV1.readString(
-                            getApplicationContext(),
-                            accountUuid,
-                            "DRAFT_TEXT",
-                            conversation.getUuid());
-            conversation.hydrateProtectedDraft(protectedDraft, timestamp);
         }
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }
@@ -8359,20 +8320,29 @@ public class XmppConnectionService extends Service {
             return false;
         }
         final String normalized = value == null || value.trim().isEmpty() ? null : value;
-        if (!ScopedAccountSecretVaultV1.storeString(
-                getApplicationContext(),
-                conversation.getAccount().getUuid(),
-                "DRAFT_TEXT",
-                conversation.getUuid(),
-                normalized)) {
-            return false;
+        synchronized (conversation.getDraftLock()) {
+            // The archive path explicitly requests deletion with null. Lifecycle autosave
+            // supplies composer text and cannot infer deletion from an unreadable draft.
+            if (value != null && normalized == null && conversation.isDraftReadUnavailable()) {
+                return false;
+            }
+            if (!writeVaultDraft(conversation, normalized)) return false;
+            conversation.setNextMessage(normalized);
         }
-        conversation.setNextMessage(normalized);
-        conversation.clearLegacyNextMessage();
         updateConversation(conversation);
         return true;
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }
+    }
+
+    boolean writeVaultDraft(Conversation conversation, String value) {
+        return ScopedAccountSecretVaultV1.storeString(getApplicationContext(),
+                conversation.getAccount().getUuid(), "DRAFT_TEXT", conversation.getUuid(), value);
+    }
+
+    String readVaultDraft(Conversation conversation) {
+        return ScopedAccountSecretVaultV1.readDraft(getApplicationContext(),
+                conversation.getAccount().getUuid(), conversation.getUuid());
     }
 
     public void providePasswordForMuc(final Conversation conversation, final String password) {

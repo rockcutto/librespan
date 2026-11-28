@@ -48,10 +48,20 @@ final class MamTestHarness {
                 if (service.failConversationWrite) throw new IllegalStateException("injected write failure");
                 service.saved = new ContentValues(c.getContentValues());
             }
-            @Override public boolean updateConversationForMam(Conversation c) {
+            @Override public boolean updateConversationForMam(Conversation.AttributeWrite write) {
                 if (service.zeroConversationWrite) return false;
-                updateConversation(c);
-                return true;
+                if (service.failConversationWrite) throw new IllegalStateException("injected write failure");
+                String disk = service.saved == null ? write.insertAttributes()
+                        : service.saved.getAsString(Conversation.ATTRIBUTES);
+                try {
+                    String merged = write.merge(disk);
+                    if (merged == null) return false;
+                    service.saved = new ContentValues(write.row);
+                    service.saved.put(Conversation.ATTRIBUTES, merged);
+                    return true;
+                } catch (org.json.JSONException invalid) {
+                    throw new AssertionError(invalid);
+                }
             }
             @Override public ArrayList<Message> getMessagesByLocalUuids(
                     eu.siacs.conversations.entities.Conversational c, Collection<String> ids) {
@@ -180,7 +190,7 @@ final class MamTestHarness {
             return null; // Controlled clock: tests invoke the captured deadline explicitly.
         }
         SecureMessageTextRepository failingRepository;
-        @Override boolean writeMucRecoveryAnchorRow(Conversation c) {
+        @Override boolean writeMucRecoveryAnchorRow(Conversation.AttributeWrite c) {
             return databaseBackend.updateConversationForMam(c);
         }
         @Override public boolean isMamMessagePersisted(Message m) {

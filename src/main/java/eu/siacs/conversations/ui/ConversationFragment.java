@@ -546,6 +546,7 @@ public class ConversationFragment extends XmppFragment
 
     private String lastMessageUuid = null;
     private Conversation conversation;
+    private boolean composerDraftLoaded;
 
     private static final class VisualScrollAnchor {
         @Nullable final String messageUuid;
@@ -7037,6 +7038,7 @@ public class ConversationFragment extends XmppFragment
 
                     // Do not let the editor watcher persist the scrub as a user-authored empty
                     // draft. Durable protected draft state has already been retired by the service.
+                    composerDraftLoaded = false;
                     binding.textinput.setKeyboardListener(null);
                     binding.textinput.setText("");
                     binding.textinput.setKeyboardListener(this);
@@ -7758,6 +7760,7 @@ public class ConversationFragment extends XmppFragment
             return false;
         }
 
+        composerDraftLoaded = false;
         final Conversation originalConversation = this.conversation;
         final boolean conversationChanged = originalConversation != conversation;
         this.conversation = conversation;
@@ -7828,7 +7831,7 @@ public class ConversationFragment extends XmppFragment
             final long vaultStartMs = android.os.SystemClock.elapsedRealtime();
             ScsTextDiagnosticsRuntime.record(activity, "SCS_DIAG vault-begin muc="
                     + (conversation.getMode() == Conversational.MODE_MULTI));
-            this.activity.xmppConnectionService.hydrateConversationSecrets(this.conversation);
+            composerDraftLoaded = activity.xmppConnectionService.hydrateConversationSecrets(conversation);
             ScsTextDiagnosticsRuntime.record(activity, "SCS_DIAG vault-end elapsedMs="
                     + (android.os.SystemClock.elapsedRealtime() - vaultStartMs));
             this.binding.textinput.setText(this.conversation.getNextMessage());
@@ -9273,7 +9276,12 @@ public class ConversationFragment extends XmppFragment
                 conversation.getMode() == Conversational.MODE_SINGLE
                         || conversation.getMucOptions().participating();
         if (this.conversation.getStatus() != Conversation.STATUS_ARCHIVED && participating) {
-            return this.activity.xmppConnectionService.persistSecureDraft(this.conversation, msg);
+            // A background room join may hydrate the model after this editor showed an empty
+            // placeholder. Only the editor that loaded or saved a draft may autosave a clear.
+            if (msg == null || (!composerDraftLoaded && msg.trim().isEmpty())) return false;
+            final boolean saved = activity.xmppConnectionService.persistSecureDraft(conversation, msg);
+            if (saved) composerDraftLoaded = true;
+            return saved;
         }
         return false;
     }

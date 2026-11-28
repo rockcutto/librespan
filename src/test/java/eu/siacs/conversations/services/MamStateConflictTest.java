@@ -178,8 +178,7 @@ public class MamStateConflictTest {
     }
     @Test public void replacedDurableFloorCannotBeClearedByAnOlderOwner() throws Exception {
         var h = new MamTestHarness(); h.join();
-        h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime - 1000, "replacement"));
-        h.service.writeMucRecoveryAnchorRow(h.f.room);
+        assertTrue(h.f.room.persistMucRecoveryAnchor(new MamReference(h.floorTime - 1000, "replacement"), h.service::writeMucRecoveryAnchorRow));
         h.finish(0, true, null, null);
         assertEquals("replacement", h.f.room.getMucRecoveryAnchor().getReference()); assertIncomplete(h);
     }

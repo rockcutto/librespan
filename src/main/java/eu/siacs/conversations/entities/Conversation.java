@@ -99,6 +99,7 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
 import eu.siacs.conversations.Config;
@@ -181,7 +182,6 @@ public class Conversation extends AbstractEntity
     static final String ATTRIBUTE_MEMBERS_ONLY = "members_only";
     static final String ATTRIBUTE_MODERATED = "moderated";
     static final String ATTRIBUTE_NON_ANONYMOUS = "non_anonymous";
-    private static final String ATTRIBUTE_NEXT_MESSAGE = "next_message";
     private static final String ATTRIBUTE_NEXT_MESSAGE_TIMESTAMP = "next_message_timestamp";
     private static final String ATTRIBUTE_CRYPTO_TARGETS = "crypto_targets";
     private static final String ATTRIBUTE_NEXT_ENCRYPTION = "next_encryption";
@@ -193,9 +193,7 @@ public class Conversation extends AbstractEntity
     private final AtomicLong timelineRevision = new AtomicLong();
     protected Account account = null;
     private String draftMessage;
-    private String protectedDraftMessage;
-    private long protectedDraftTimestamp;
-    private boolean protectedDraftHydrated = false;
+    private volatile Draft protectedDraft;
     private final String name;
     private final String contactUuid;
     private final String accountUuid;
@@ -206,6 +204,12 @@ public class Conversation extends AbstractEntity
     // Published trees are privately owned. Writers replace the root and never mutate its children.
     private volatile JSONObject attributes;
     private final Object attributesLock = new Object();
+    private final Object persistenceLock = new Object();
+    // A blank composer may delete an existing record only after a successful read or edit.
+    private boolean draftReadUnavailable = true;
+    private final Object draftLock = new Object();
+    // Last local COW root acknowledged by a row writer; owned by persistenceLock.
+    private JSONObject persistedAttributes;
     private Jid nextCounterpart;
     private boolean hasPermanentCounterpart;
     private transient SessionImpl otrSession;
@@ -261,6 +265,7 @@ public class Conversation extends AbstractEntity
         this.status = status;
         this.mode = mode;
         this.attributes = parseAttributes(attributes);
+        this.persistedAttributes = this.attributes;
 
         this.nextCounterpart = nextCounterpart;
         if (nextCounterpart != null) {
@@ -285,29 +290,18 @@ public class Conversation extends AbstractEntity
     }
 
     public JSONObject getAttributes() {
-        return parseAttributes(serializeAttributes());
+        return parseAttributes(serializeAttributes(attributes));
     }
 
-    private JSONObject attributesForPersistence() {
-        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
-        synchronized (attributesLock) {
-            UiPerformanceDiagnostics.end(wait);
-            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
-            try {
-                return attributes;
-            } finally {
-                UiPerformanceDiagnostics.end(hold);
-            }
-        }
+    public Object getDraftLock() {
+        return draftLock;
     }
 
-    /** Stable lock shared with ordered persistence and recovery rollback. */
     public Object getAttributesLock() {
         return attributesLock;
     }
 
-    private String serializeAttributes() {
-        final JSONObject snapshot = attributesForPersistence();
+    private static String serializeAttributes(JSONObject snapshot) {
         final long span = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_SERIALIZE);
         try {
             return snapshot.toString();
@@ -1313,6 +1307,12 @@ public class Conversation extends AbstractEntity
     }
 
     public ContentValues getContentValues() {
+        ContentValues values = rowValues();
+        values.put(ATTRIBUTES, serializeAttributes(attributes));
+        return values;
+    }
+
+    private ContentValues rowValues() {
         ContentValues values = new ContentValues();
         values.put(UUID, uuid);
         values.put(NAME, name);
@@ -1327,8 +1327,93 @@ public class Conversation extends AbstractEntity
             values.put(NEXT_COUNTERPART, nextCounterpart.toString());
         }
 
-        values.put(ATTRIBUTES, serializeAttributes());
         return values;
+    }
+
+    /** Immutable attribute roots, captured after writer admission. A driver merges only
+     * local changes into the row it reads in its write transaction (including after reopen). */
+    public static final class AttributeWrite {
+        public final ContentValues row;
+        private final JSONObject previous, current;
+        private final boolean anchorWrite;
+        private final String anchor;
+
+        private AttributeWrite(ContentValues row, JSONObject previous, JSONObject current,
+                               boolean anchorWrite, String anchor) {
+            this.row = row;
+            this.previous = previous;
+            this.current = current;
+            this.anchorWrite = anchorWrite;
+            this.anchor = anchor;
+        }
+
+        public boolean needsAttributes() {
+            return anchorWrite || previous != current;
+        }
+
+        public String insertAttributes() {
+            return serializeAttributes(current);
+        }
+
+        /** Null rejects a checked write whose durable anchor has changed under another owner. */
+        public String merge(String stored) throws JSONException {
+            JSONObject disk = Strings.isNullOrEmpty(stored) ? new JSONObject() : new JSONObject(stored);
+            if (anchorWrite && !Objects.equals(
+                    disk.optString(ATTRIBUTE_MUC_RECOVERY_ANCHOR, null),
+                    current.optString(ATTRIBUTE_MUC_RECOVERY_ANCHOR, null))) {
+                return null;
+            }
+            for (java.util.Iterator<String> keys = previous.keys(); keys.hasNext();) {
+                String key = keys.next();
+                if (!current.has(key)) mergeKey(disk, key);
+            }
+            for (java.util.Iterator<String> keys = current.keys(); keys.hasNext();) {
+                String key = keys.next();
+                if (current.opt(key) != previous.opt(key)) mergeKey(disk, key);
+            }
+            if (anchorWrite) disk.put(ATTRIBUTE_MUC_RECOVERY_ANCHOR, anchor);
+            return serializeAttributes(disk);
+        }
+
+        private void mergeKey(JSONObject disk, String key) throws JSONException {
+            if (ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key)) return;
+            // A detached owner or account cleanup may have superseded the captured base.
+            Object before = previous.opt(key);
+            Object found = disk.opt(key);
+            if (before == null || found == null) {
+                if (before != found) return;
+            } else if (before.getClass() != found.getClass() || !before.toString().equals(found.toString())) {
+                return;
+            }
+            disk.put(key, current.opt(key));
+        }
+    }
+
+    public boolean persistAttributes(Predicate<AttributeWrite> writer) {
+        return persistAttributes(writer, false, null);
+    }
+
+    public boolean persistMucRecoveryAnchor(MamReference start, Predicate<AttributeWrite> writer) {
+        return persistAttributes(writer, true, encodeMucRecoveryAnchor(start));
+    }
+
+    private boolean persistAttributes(Predicate<AttributeWrite> writer,
+                                      boolean anchorWrite, String anchor) {
+        long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_WAIT);
+        synchronized (persistenceLock) {
+            UiPerformanceDiagnostics.end(wait);
+            long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_HOLD);
+            try {
+                JSONObject snapshot = attributes;
+                AttributeWrite write = new AttributeWrite(rowValues(), persistedAttributes, snapshot, anchorWrite, anchor);
+                if (!writer.test(write)) return false;
+                persistedAttributes = snapshot;
+                if (anchorWrite) setAttribute(ATTRIBUTE_MUC_RECOVERY_ANCHOR, anchor);
+                return true;
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
+            }
+        }
     }
 
     public int getMode() {
@@ -1539,19 +1624,8 @@ public class Conversation extends AbstractEntity
     }
 
     public String getNextMessage() {
-        if (protectedDraftHydrated) {
-            return protectedDraftMessage == null ? "" : protectedDraftMessage;
-        }
-        final String nextMessage = getAttribute(ATTRIBUTE_NEXT_MESSAGE);
-        return nextMessage == null ? "" : nextMessage;
-    }
-
-    public String getLegacyNextMessage() {
-        return getAttribute(ATTRIBUTE_NEXT_MESSAGE);
-    }
-
-    public boolean clearLegacyNextMessage() {
-        return setAttribute(ATTRIBUTE_NEXT_MESSAGE, (String) null);
+        final Draft draft = protectedDraft;
+        return draft == null ? "" : draft.message;
     }
 
     public String getLegacyMucPassword() {
@@ -1563,16 +1637,21 @@ public class Conversation extends AbstractEntity
     }
 
     public void hydrateProtectedDraft(final String message, final long timestamp) {
-        this.protectedDraftHydrated = true;
-        this.protectedDraftMessage = message;
-        this.protectedDraftTimestamp = message == null ? 0L : Math.max(0L, timestamp);
+        draftReadUnavailable = false;
+        protectedDraft = message == null ? null : new Draft(message, Math.max(0L, timestamp));
+    }
+
+    public boolean isDraftReadUnavailable() { return draftReadUnavailable; }
+
+    public void hideUnavailableDraft() {
+        synchronized (draftLock) {
+            hydrateProtectedDraft(null, 0);
+            draftReadUnavailable = true;
+        }
     }
 
     public void clearTransientProtectedSecrets() {
-        this.protectedDraftMessage = null;
-        this.protectedDraftTimestamp = 0L;
-        // Explicit empty protected state prevents locked runtime from falling back to legacy attrs.
-        this.protectedDraftHydrated = true;
+        hideUnavailableDraft();
         if (this.mucOptions != null) {
             this.mucOptions.setPassword(null);
         }
@@ -1596,31 +1675,20 @@ public class Conversation extends AbstractEntity
     }
 
     public @Nullable Draft getDraft() {
-        final long timestamp =
-                protectedDraftHydrated
-                        ? protectedDraftTimestamp
-                        : getLongAttribute(ATTRIBUTE_NEXT_MESSAGE_TIMESTAMP, 0);
-        final String message = getNextMessage();
-        if (timestamp > getLatestMessage().getTimeSent()
-                && !TextUtils.isEmpty(message)
-                && timestamp != 0) {
-            return new Draft(message, timestamp);
-        }
-        return null;
+        final Draft draft = protectedDraft;
+        return draft != null && !TextUtils.isEmpty(draft.message) && draft.timestamp != 0
+                && draft.timestamp > getLatestMessage().getTimeSent() ? draft : null;
     }
 
     public boolean setNextMessage(final String input) {
         final String message = input == null || input.trim().isEmpty() ? null : input;
         final boolean changed = !java.util.Objects.equals(getNextMessage(), message);
-        this.protectedDraftHydrated = true;
-        this.protectedDraftMessage = message;
+        draftReadUnavailable = false;
         if (changed) {
-            this.protectedDraftTimestamp =
-                    message == null ? 0L : System.currentTimeMillis();
-            this.setAttribute(ATTRIBUTE_NEXT_MESSAGE_TIMESTAMP, this.protectedDraftTimestamp);
+            final long timestamp = message == null ? 0L : System.currentTimeMillis();
+            protectedDraft = message == null ? null : new Draft(message, timestamp);
+            setAttribute(ATTRIBUTE_NEXT_MESSAGE_TIMESTAMP, timestamp);
         }
-        // New drafts are never persisted in Conversation.attributes.
-        this.setAttribute(ATTRIBUTE_NEXT_MESSAGE, (String) null);
         return changed;
     }
 
@@ -1726,17 +1794,18 @@ public class Conversation extends AbstractEntity
     }
 
     public void setMucRecoveryAnchor(final MamReference start) {
-        if (start == null) {
-            setAttribute(ATTRIBUTE_MUC_RECOVERY_ANCHOR, (String) null);
-            return;
-        }
+        setAttribute(ATTRIBUTE_MUC_RECOVERY_ANCHOR, encodeMucRecoveryAnchor(start));
+    }
+
+    private String encodeMucRecoveryAnchor(MamReference start) {
+        if (start == null) return null;
         try {
             final JSONObject value = new JSONObject();
             value.put("account", account.getUuid());
             value.put("room", contactJid.asBareJid().toString());
             value.put("time", start.getTimestamp());
             if (start.getReference() != null) value.put("id", start.getReference());
-            setAttribute(ATTRIBUTE_MUC_RECOVERY_ANCHOR, value.toString());
+            return value.toString();
         } catch (JSONException invalid) {
             throw new IllegalStateException("Cannot encode MUC recovery anchor", invalid);
         }
@@ -1860,18 +1929,7 @@ public class Conversation extends AbstractEntity
     }
 
     public String getAttribute(String key) {
-        // Recovery stages this key while holding the lock until the checked row write or rollback.
-        if (!ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key)) return attributes.optString(key, null);
-        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
-        synchronized (attributesLock) {
-            UiPerformanceDiagnostics.end(wait);
-            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
-            try {
-                return this.attributes.optString(key, null);
-            } finally {
-                UiPerformanceDiagnostics.end(hold);
-            }
-        }
+        return attributes.optString(key, null);
     }
 
     private List<Jid> getJidListAttribute(String key) {

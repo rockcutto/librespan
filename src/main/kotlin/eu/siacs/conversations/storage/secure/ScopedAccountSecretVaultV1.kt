@@ -43,6 +43,17 @@ object ScopedAccountSecretVaultV1 {
         }
     }
 
+    /** An unreadable record must not become an empty composer that deletes it on stop. */
+    @JvmStatic
+    fun readDraft(context: Context, accountUuid: String, conversationUuid: String): String? {
+        val key = AccountSecretKeyV1(accountUuid, AccountSecretTypeV1.DRAFT_TEXT, conversationUuid)
+        return when (val opened = PersistentAccountSecretVaultV1(context.applicationContext).open(key)) {
+            is AccountSecretVaultResultV1.Failure -> throw IllegalStateException("Draft vault unavailable")
+            is AccountSecretVaultResultV1.Success ->
+                opened.value?.use { value -> value.useBytes { String(it, StandardCharsets.UTF_8) } }
+        }
+    }
+
     @JvmStatic
     fun storeBytes(context: Context, accountUuid: String, type: String, scopeId: String, value: ByteArray?): Boolean {
         val secretType =

@@ -54,7 +54,7 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default boolean createMessageForMam(Message message) { return false; }
 
     /** MAM recovery marker write must affect exactly one conversation row. */
-    default boolean updateConversationForMam(Conversation conversation) { return false; }
+    default boolean updateConversationForMam(Conversation.AttributeWrite write) { return false; }
 
     /** Creates or confirms an owned pending attachment row before transport dispatch. */
     boolean prepareOutgoingAttachmentMessage(Message message, boolean insert);
@@ -500,8 +500,6 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     void storeIdentityKey(
             Account account, String name, IdentityKey identityKey, FingerprintStatus status);
     void storeOwnIdentityKeyPair(Account account, IdentityKeyPair identityKeyPair);
-    int migrateLegacyConversationSecretsBatch(int limit);
-    boolean hasLegacyConversationSecrets();
     boolean retireProtectedAccountScopedSecrets(Account account);
     int migrateLegacyPrivateCryptoStateBatch(Account account, int limit);
     boolean hasLegacyPrivateCryptoState(Account account);

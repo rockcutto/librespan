@@ -1618,8 +1618,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public void createConversation(Conversation conversation) {
-        SQLiteDatabase db = this.getWritableDatabase();
-        db.insert(Conversation.TABLENAME, null, conversation.getContentValues());
+        conversation.persistAttributes(write -> {
+            write.row.put(Conversation.ATTRIBUTES, write.insertAttributes());
+            return getWritableDatabase().insert(Conversation.TABLENAME, null, write.row) != -1;
+        });
     }
 
     static boolean applyModerationMarker(
@@ -1663,27 +1665,40 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
-    public boolean updateConversationForMam(final Conversation conversation) {
-        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
-        synchronized (conversation.getAttributesLock()) {
-            UiPerformanceDiagnostics.end(wait);
-            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
-            try {
-                return updateMamConversationRow(conversation) == 1;
-            } finally {
-                UiPerformanceDiagnostics.end(hold);
-            }
+    public boolean updateConversationForMam(final Conversation.AttributeWrite write) {
+        final long source = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MAM_PAGE);
+        final long span = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MAM_SQL_WRITE);
+        try {
+            return updateConversationRow(write) == 1;
+        } finally {
+            UiPerformanceDiagnostics.end(span);
+            UiPerformanceDiagnostics.popSource(source);
         }
     }
 
-    int updateMamConversationRow(final Conversation conversation) {
-        final long source=UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MAM_PAGE);
-        final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MAM_SQL_WRITE);
+    int updateConversationRow(Conversation.AttributeWrite write) {
+        final SQLiteDatabase db = diagnosticWritable();
+        String[] args = {write.row.getAsString(Conversation.UUID)};
+        String where = Conversation.UUID + "=?";
+        if (!write.needsAttributes()) return db.update(Conversation.TABLENAME, write.row, where, args);
+        db.beginTransaction();
         try {
-        return diagnosticWritable().update(
-                Conversation.TABLENAME, conversation.getContentValues(),
-                Conversation.UUID + "=?", new String[] {conversation.getUuid()});
-        } finally { UiPerformanceDiagnostics.end(span); UiPerformanceDiagnostics.popSource(source); }
+            String merged;
+            try (Cursor c = db.query(Conversation.TABLENAME, new String[]{Conversation.ATTRIBUTES},
+                    where, args, null, null, null)) {
+                if (!c.moveToFirst()) return 0;
+                merged = write.merge(c.getString(0));
+            }
+            if (merged == null) return 0;
+            write.row.put(Conversation.ATTRIBUTES, merged);
+            int rows = db.update(Conversation.TABLENAME, write.row, where, args);
+            if (rows == 1) db.setTransactionSuccessful();
+            return rows;
+        } catch (JSONException invalid) {
+            throw new IllegalStateException("Invalid stored conversation attributes", invalid);
+        } finally {
+            db.endTransaction();
+        }
     }
 
     private static boolean isOutgoingAttachment(final Message message) {
@@ -3657,22 +3672,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public void updateConversation(final Conversation conversation) {
-        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
-        synchronized (conversation.getAttributesLock()) {
-            UiPerformanceDiagnostics.end(wait);
-            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
-            try {
-                final SQLiteDatabase db = this.getWritableDatabase();
-                final String[] args = {conversation.getUuid()};
-                db.update(
-                        Conversation.TABLENAME,
-                        conversation.getContentValues(),
-                        Conversation.UUID + "=?",
-                        args);
-            } finally {
-                UiPerformanceDiagnostics.end(hold);
-            }
-        }
+        conversation.persistAttributes(write -> updateConversationRow(write) == 1);
     }
 
     @Override
@@ -5213,134 +5213,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         db.execSQL(CREATE_SIGNED_PREKEYS_STATEMENT);
         db.execSQL("DROP TABLE IF EXISTS " + SQLiteAxolotlStore.IDENTITIES_TABLENAME);
         db.execSQL(CREATE_IDENTITIES_STATEMENT);
-    }
-
-    @Override
-    public int migrateLegacyConversationSecretsBatch(int limit) {
-        if (limit <= 0) {
-            return 0;
-        }
-        final int bounded = Math.min(limit, 50);
-        final ArrayList<String[]> candidates = new ArrayList<>();
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                Conversation.TABLENAME,
-                                new String[] {
-                                    Conversation.UUID,
-                                    Conversation.ACCOUNT,
-                                    Conversation.ATTRIBUTES
-                                },
-                                Conversation.ATTRIBUTES
-                                        + " LIKE ? OR "
-                                        + Conversation.ATTRIBUTES
-                                        + " LIKE ?",
-                                new String[] {"%\"muc_password\"%", "%\"next_message\"%"},
-                                null,
-                                null,
-                                Conversation.CREATED + " DESC",
-                                Integer.toString(bounded))) {
-            while (cursor.moveToNext()) {
-                candidates.add(
-                        new String[] {
-                            cursor.getString(0),
-                            cursor.getString(1),
-                            cursor.getString(2)
-                        });
-            }
-        }
-
-        int migrated = 0;
-        for (final String[] candidate : candidates) {
-            final String conversationUuid = candidate[0];
-            final String accountUuid = candidate[1];
-            final String encodedAttributes = candidate[2];
-            if (conversationUuid == null
-                    || accountUuid == null
-                    || encodedAttributes == null
-                    || !ScopedAccountSecretVaultV1.isAvailable(
-                            applicationContext, accountUuid)) {
-                continue;
-            }
-
-            final JSONObject attributes;
-            try {
-                attributes = new JSONObject(encodedAttributes);
-            } catch (final JSONException ignored) {
-                continue;
-            }
-
-            boolean changed = false;
-            final String mucPassword = attributes.optString("muc_password", null);
-            if (mucPassword != null && !mucPassword.isEmpty()) {
-                if (!ScopedAccountSecretVaultV1.storeString(
-                        applicationContext,
-                        accountUuid,
-                        "MUC_PASSWORD",
-                        conversationUuid,
-                        mucPassword)) {
-                    continue;
-                }
-                attributes.remove("muc_password");
-                changed = true;
-            } else if (attributes.has("muc_password")) {
-                attributes.remove("muc_password");
-                changed = true;
-            }
-
-            final String draft = attributes.optString("next_message", null);
-            if (draft != null && !draft.isEmpty()) {
-                if (!ScopedAccountSecretVaultV1.storeString(
-                        applicationContext,
-                        accountUuid,
-                        "DRAFT_TEXT",
-                        conversationUuid,
-                        draft)) {
-                    continue;
-                }
-                attributes.remove("next_message");
-                changed = true;
-            } else if (attributes.has("next_message")) {
-                attributes.remove("next_message");
-                changed = true;
-            }
-
-            if (!changed) {
-                continue;
-            }
-            final ContentValues values = new ContentValues();
-            values.put(Conversation.ATTRIBUTES, attributes.toString());
-            if (getWritableDatabase()
-                            .update(
-                                    Conversation.TABLENAME,
-                                    values,
-                                    Conversation.UUID + "=? AND " + Conversation.ACCOUNT + "=?",
-                                    new String[] {conversationUuid, accountUuid})
-                    == 1) {
-                migrated++;
-            }
-        }
-        return migrated;
-    }
-
-    @Override
-    public boolean hasLegacyConversationSecrets() {
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                Conversation.TABLENAME,
-                                new String[] {"1"},
-                                Conversation.ATTRIBUTES
-                                        + " LIKE ? OR "
-                                        + Conversation.ATTRIBUTES
-                                        + " LIKE ?",
-                                new String[] {"%\"muc_password\"%", "%\"next_message\"%"},
-                                null,
-                                null,
-                                null,
-                                "1")) {
-            return cursor.moveToFirst();
-        }
     }
 
     @Override

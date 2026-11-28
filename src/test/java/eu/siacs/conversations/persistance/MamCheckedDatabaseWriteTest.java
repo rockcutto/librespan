@@ -25,7 +25,7 @@ public class MamCheckedDatabaseWriteTest {
             if (throwInsert) throw new IllegalStateException("injected driver exception");
             return insertResult;
         }
-        @Override int updateMamConversationRow(Conversation conversation) {
+        @Override int updateConversationRow(Conversation.AttributeWrite write) {
             if (throwUpdate) throw new IllegalStateException("injected driver exception");
             return updateResult;
         }
@@ -41,20 +41,20 @@ public class MamCheckedDatabaseWriteTest {
     }
     @Test public void zeroOrMultipleUpdatedConversationRowsAreNotSuccessful() {
         var db = new Driver(); var conversation = room();
-        db.updateResult = 0; assertFalse(db.updateConversationForMam(conversation));
-        db.updateResult = 2; assertFalse(db.updateConversationForMam(conversation));
-        db.updateResult = 1; assertTrue(db.updateConversationForMam(conversation));
+        db.updateResult = 0; assertFalse(conversation.persistMucRecoveryAnchor(null, db::updateConversationForMam));
+        db.updateResult = 2; assertFalse(conversation.persistMucRecoveryAnchor(null, db::updateConversationForMam));
+        db.updateResult = 1; assertTrue(conversation.persistMucRecoveryAnchor(null, db::updateConversationForMam));
     }
     @Test public void exceptionsAreNotConvertedToSuccessfulWrites() {
         var db = new Driver(); var conversation = room();
         db.throwInsert = true;
         assertThrows(IllegalStateException.class, () -> db.createMessageForMam(new Message(conversation, "", 0)));
         db.throwUpdate = true;
-        assertThrows(IllegalStateException.class, () -> db.updateConversationForMam(conversation));
+        assertThrows(IllegalStateException.class, () -> conversation.persistMucRecoveryAnchor(null, db::updateConversationForMam));
     }
     @Test public void unsupportedBackendCannotAcknowledgeVoidWritesAsDurable() {
         var db = new DatabaseBackendStub();
         assertFalse(db.createMessageForMam(new Message(room(), "", 0)));
-        assertFalse(db.updateConversationForMam(room()));
+        assertFalse(room().persistMucRecoveryAnchor(null, db::updateConversationForMam));
     }
 }
