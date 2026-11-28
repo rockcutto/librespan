@@ -203,7 +203,9 @@ public class Conversation extends AbstractEntity
     private int status;
     private final long created;
     private int mode;
-    private final JSONObject attributes;
+    // Published trees are privately owned. Writers replace the root and never mutate its children.
+    private volatile JSONObject attributes;
+    private final Object attributesLock = new Object();
     private Jid nextCounterpart;
     private boolean hasPermanentCounterpart;
     private transient SessionImpl otrSession;
@@ -283,7 +285,52 @@ public class Conversation extends AbstractEntity
     }
 
     public JSONObject getAttributes() {
-        return attributes;
+        return parseAttributes(serializeAttributes());
+    }
+
+    private JSONObject attributesForPersistence() {
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (attributesLock) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
+            try {
+                return attributes;
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
+            }
+        }
+    }
+
+    /** Stable lock shared with ordered persistence and recovery rollback. */
+    public Object getAttributesLock() {
+        return attributesLock;
+    }
+
+    private String serializeAttributes() {
+        final JSONObject snapshot = attributesForPersistence();
+        final long span = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_SERIALIZE);
+        try {
+            return snapshot.toString();
+        } finally {
+            UiPerformanceDiagnostics.end(span);
+        }
+    }
+
+    // The caller holds attributesLock. Child objects are shared only between read-only versions.
+    private void replaceAttribute(String key, Object value) throws JSONException {
+        final long span = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_SNAPSHOT_PUBLISH);
+        try {
+            JSONObject next = new JSONObject();
+            for (java.util.Iterator<String> keys = attributes.keys(); keys.hasNext();) {
+                String existing = keys.next();
+                next.put(existing, attributes.get(existing));
+            }
+            if (value == null) next.remove(key);
+            else next.put(key, value);
+            attributes = next;
+        } finally {
+            UiPerformanceDiagnostics.end(span);
+        }
     }
 
     public static Conversation fromCursor(final Cursor cursor) {
@@ -1047,7 +1094,13 @@ public class Conversation extends AbstractEntity
 
     public Message getCorrectingMessage() {
         final String uuid = getAttribute(ATTRIBUTE_CORRECTING_MESSAGE);
-        return uuid == null ? null : findSentMessageWithUuid(uuid);
+        if (uuid == null) return null;
+        final long lookup = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CORRECTING_MESSAGE_LOOKUP);
+        try {
+            return findSentMessageWithUuid(uuid);
+        } finally {
+            UiPerformanceDiagnostics.end(lookup);
+        }
     }
 
     public boolean withSelf() {
@@ -1274,9 +1327,7 @@ public class Conversation extends AbstractEntity
             values.put(NEXT_COUNTERPART, nextCounterpart.toString());
         }
 
-        synchronized (this.attributes) {
-            values.put(ATTRIBUTES, attributes.toString());
-        }
+        values.put(ATTRIBUTES, serializeAttributes());
         return values;
     }
 
@@ -1759,22 +1810,29 @@ public class Conversation extends AbstractEntity
     }
 
     public boolean setAttribute(String key, String value) {
-        synchronized (this.attributes) {
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (attributesLock) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
             try {
-                if (value == null) {
-                    if (this.attributes.has(key)) {
-                        this.attributes.remove(key);
-                        return true;
+                try {
+                    if (value == null) {
+                        if (this.attributes.has(key)) {
+                            replaceAttribute(key, null);
+                            return true;
+                        } else {
+                            return false;
+                        }
                     } else {
-                        return false;
+                        final String prev = this.attributes.optString(key, null);
+                        replaceAttribute(key, value);
+                        return !value.equals(prev);
                     }
-                } else {
-                    final String prev = this.attributes.optString(key, null);
-                    this.attributes.put(key, value);
-                    return !value.equals(prev);
+                } catch (JSONException e) {
+                    throw new AssertionError(e);
                 }
-            } catch (JSONException e) {
-                throw new AssertionError(e);
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
             }
         }
     }
@@ -1784,37 +1842,49 @@ public class Conversation extends AbstractEntity
         for (Jid jid : jids) {
             array.put(jid.asBareJid().toString());
         }
-        synchronized (this.attributes) {
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (attributesLock) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
             try {
-                this.attributes.put(key, array);
-                return true;
-            } catch (JSONException e) {
-                return false;
+                try {
+                    replaceAttribute(key, array);
+                    return true;
+                } catch (JSONException e) {
+                    return false;
+                }
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
             }
         }
     }
 
     public String getAttribute(String key) {
-        synchronized (this.attributes) {
-            return this.attributes.optString(key, null);
+        // Recovery stages this key while holding the lock until the checked row write or rollback.
+        if (!ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key)) return attributes.optString(key, null);
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (attributesLock) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
+            try {
+                return this.attributes.optString(key, null);
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
+            }
         }
     }
 
     private List<Jid> getJidListAttribute(String key) {
         ArrayList<Jid> list = new ArrayList<>();
-        synchronized (this.attributes) {
+        final JSONArray array = attributes.optJSONArray(key);
+        if (array != null) {
             try {
-                JSONArray array = this.attributes.getJSONArray(key);
                 for (int i = 0; i < array.length(); ++i) {
                     try {
                         list.add(Jid.of(array.getString(i)));
-                    } catch (IllegalArgumentException e) {
-                        // ignored
-                    }
+                    } catch (IllegalArgumentException ignored) { }
                 }
-            } catch (JSONException e) {
-                // ignored
-            }
+            } catch (JSONException ignored) { }
         }
         return list;
     }

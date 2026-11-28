@@ -1664,8 +1664,15 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public boolean updateConversationForMam(final Conversation conversation) {
-        synchronized (conversation.getAttributes()) {
-            return updateMamConversationRow(conversation) == 1;
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (conversation.getAttributesLock()) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
+            try {
+                return updateMamConversationRow(conversation) == 1;
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
+            }
         }
     }
 
@@ -3650,14 +3657,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public void updateConversation(final Conversation conversation) {
-        synchronized (conversation.getAttributes()) {
-            final SQLiteDatabase db = this.getWritableDatabase();
-            final String[] args = {conversation.getUuid()};
-            db.update(
-                    Conversation.TABLENAME,
-                    conversation.getContentValues(),
-                    Conversation.UUID + "=?",
-                    args);
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (conversation.getAttributesLock()) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
+            try {
+                final SQLiteDatabase db = this.getWritableDatabase();
+                final String[] args = {conversation.getUuid()};
+                db.update(
+                        Conversation.TABLENAME,
+                        conversation.getContentValues(),
+                        Conversation.UUID + "=?",
+                        args);
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
+            }
         }
     }
 

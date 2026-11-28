@@ -7377,16 +7377,23 @@ public class XmppConnectionService extends Service {
     }
 
     private void persistMucRecoveryAnchor(Conversation room, MamReference start) {
-        synchronized (room.getAttributes()) {
-            final MamReference previous = room.getMucRecoveryAnchor();
-            room.setMucRecoveryAnchor(start);
+        final long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_WAIT);
+        synchronized (room.getAttributesLock()) {
+            UiPerformanceDiagnostics.end(wait);
+            final long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_HOLD);
             try {
-                if (!writeMucRecoveryAnchorRow(room)) {
-                    throw new IllegalStateException("MAM recovery anchor row was not updated");
+                final MamReference previous = room.getMucRecoveryAnchor();
+                room.setMucRecoveryAnchor(start);
+                try {
+                    if (!writeMucRecoveryAnchorRow(room)) {
+                        throw new IllegalStateException("MAM recovery anchor row was not updated");
+                    }
+                } catch (RuntimeException failed) {
+                    room.setMucRecoveryAnchor(previous);
+                    throw failed;
                 }
-            } catch (RuntimeException failed) {
-                room.setMucRecoveryAnchor(previous);
-                throw failed;
+            } finally {
+                UiPerformanceDiagnostics.end(hold);
             }
         }
     }

@@ -3248,7 +3248,8 @@ public class ConversationFragment extends XmppFragment
         final String outgoingBody = MessageMarkup.bodyForMode(body, prepared, wireMode);
 
         final Message message;
-        if (conversation.getCorrectingMessage() == null) {
+        final Message correcting = conversation.getCorrectingMessage();
+        if (correcting == null) {
             if (replyTo != null) {
                 if (Emoticons.isEmoji(prepared.getPlainBody().replaceAll("\\s", ""))) {
                     message = replyTo.react(prepared.getPlainBody().replaceAll("\\s", ""));
@@ -3268,7 +3269,7 @@ public class ConversationFragment extends XmppFragment
 
             Message.configurePrivateMessage(message);
         } else {
-            message = conversation.getCorrectingMessage();
+            message = correcting;
             final String correctionTargetId = message.getCorrectionTargetId();
             if (correctionTargetId == null) {
                 return;

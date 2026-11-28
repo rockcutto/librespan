@@ -48,8 +48,9 @@ public class SendButtonTool {
         }
         final boolean empty = text.isEmpty();
         final boolean conference = c.getMode() == Conversation.MODE_MULTI;
-        if (c.getCorrectingMessage() != null
-                && (empty || text.equals(c.getCorrectingMessage().getBody()))) {
+        final var correcting = c.getCorrectingMessage();
+        if (correcting != null
+                && (empty || text.equals(correcting.getBody()))) {
             return SendButtonAction.CANCEL;
         } else if (conference && !c.getAccount().httpUploadAvailable()) {
             if (empty && c.getNextCounterpart() != null) {
