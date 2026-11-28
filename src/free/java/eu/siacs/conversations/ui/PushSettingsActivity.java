@@ -31,7 +31,7 @@ public final class PushSettingsActivity extends XmppActivity
     private String selectedProvider = "";
     private final List<String> providerLabels = new ArrayList<>();
     private TextInputEditText gateway, vapid;
-    private TextView status, diagnostics;
+    private TextView status, diagnostics, deliveryLog;
     private SwitchCompat enabled;
     private final List<Account> accountList = new ArrayList<>();
     private final Set<String> availableProviders = new HashSet<>();
@@ -52,7 +52,7 @@ public final class PushSettingsActivity extends XmppActivity
     private final List<View> editorViews = new ArrayList<>();
     private final List<View> diagnosticViews = new ArrayList<>();
     private String action = "";
-    private boolean details;
+    private boolean details, deliveryLogOpened;
 
 
     @Override protected void onCreate(Bundle state) {
@@ -254,6 +254,17 @@ public final class PushSettingsActivity extends XmppActivity
             diagnosticRow.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_BodyLarge);
             int diagnosticStart=rows.getChildCount();
             diagnostics=text(R.string.ps_wait);
+            MaterialButton deliveryLogButton=button(R.string.ps_delivery_log,()->{
+                final TextView target=deliveryLog;
+                eu.siacs.conversations.services.PushDeliveryDiagnostics.readAsync(this,log->runOnUiThread(()->{
+                    if(isFinishing() || target!=deliveryLog)return;
+                    deliveryLogOpened=true;
+                    target.setText(getString(R.string.ps_delivery_log_hint)+"\n\n"+log);
+                    target.setVisibility(View.VISIBLE);
+                }));
+            });
+            deliveryLog=text(R.string.ps_delivery_log_hint);deliveryLog.setTextIsSelectable(true);
+            deliveryLogOpened=false;deliveryLog.setVisibility(View.GONE);
             for(int i=diagnosticStart;i<rows.getChildCount();i++)diagnosticViews.add(rows.getChildAt(i));
             android.text.TextWatcher watcher=new android.text.TextWatcher(){
                 public void beforeTextChanged(CharSequence t,int start,int count,int after){}
@@ -343,7 +354,7 @@ public final class PushSettingsActivity extends XmppActivity
         primary.setEnabled(!submitting && account()!=null && account().isEnabled() && (!connects||valid));
     }
     private void updateVisibility() {
-        for(View view:diagnosticViews)view.setVisibility(details?View.VISIBLE:View.GONE);
+        for(View view:diagnosticViews)view.setVisibility(details && (view!=deliveryLog || deliveryLogOpened)?View.VISIBLE:View.GONE);
     }
     private void connect() {
         Account a=account(); if(a==null||submitting)return;

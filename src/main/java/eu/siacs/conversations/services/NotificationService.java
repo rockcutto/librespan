@@ -248,9 +248,15 @@ public class NotificationService {
     /** Parser-only publication, after checked persistence, duplicate and crypto validation. */
     public void pushPersistedIncoming(
             final Message message, final boolean freshLive) {
+        PushDeliveryDiagnostics.record(mXmppConnectionService,PushDeliveryDiagnostics.Event.NOTIFICATION_CANDIDATE,
+                PushDeliveryDiagnostics.Reason.NONE);
         final long generation = notificationGeneration();
         final long epoch = notificationCryptoEpoch();
-        if (!notificationAccessAllowed()) return;
+        if (!notificationAccessAllowed()) {
+            PushDeliveryDiagnostics.record(mXmppConnectionService,PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,
+                    PushDeliveryDiagnostics.Reason.CRYPTO_LOCKED);
+            return;
+        }
         inPresentation(generation, () -> {
             // Lock order is CATCHUP -> notifications; crypto calls above never hold either lock.
             synchronized (CATCHUP_LOCK) {
@@ -2537,36 +2543,56 @@ public class NotificationService {
 
     void notify(final String tag, final int id, final Notification notification) {
         final long postingGeneration = presentation().generation;
-        if (id == NOTIFICATION_ID && !currentPresentation()) return;
+        if (id == NOTIFICATION_ID && !currentPresentation()) {
+            PushDeliveryDiagnostics.record(mXmppConnectionService,PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,
+                    PushDeliveryDiagnostics.Reason.PRESENTATION);
+            return;
+        }
         if (ActivityCompat.checkSelfPermission(
                         mXmppConnectionService, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
+            if (id == NOTIFICATION_ID) PushDeliveryDiagnostics.record(mXmppConnectionService,
+                    PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,PushDeliveryDiagnostics.Reason.PERMISSION);
             return;
         }
         final var notificationManager =
                 mXmppConnectionService.getSystemService(NotificationManager.class);
         try {
             notificationManager.notify(tag, id, notification);
+            if (id == NOTIFICATION_ID) PushDeliveryDiagnostics.record(mXmppConnectionService,
+                    PushDeliveryDiagnostics.Event.NOTIFICATION_PUBLISHED,PushDeliveryDiagnostics.Reason.ANDROID_ACCEPTED);
             if (id == NOTIFICATION_ID) POSTED_MESSAGE_OWNERS.put(tag == null ? "" : tag, new PostedMessageOwner(postingGeneration));
         } catch (final RuntimeException e) {
+            if (id == NOTIFICATION_ID) PushDeliveryDiagnostics.record(mXmppConnectionService,
+                    PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,PushDeliveryDiagnostics.Reason.ANDROID_RESTRICTION);
             Log.d(Config.LOGTAG, "unable to make notification", e);
         }
     }
 
     public void notify(final int id, final Notification notification) {
         final long postingGeneration = presentation().generation;
-        if (id == NOTIFICATION_ID && !currentPresentation()) return;
+        if (id == NOTIFICATION_ID && !currentPresentation()) {
+            PushDeliveryDiagnostics.record(mXmppConnectionService,PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,
+                    PushDeliveryDiagnostics.Reason.PRESENTATION);
+            return;
+        }
         if (ActivityCompat.checkSelfPermission(
                         mXmppConnectionService, Manifest.permission.POST_NOTIFICATIONS)
                 != PackageManager.PERMISSION_GRANTED) {
+            if (id == NOTIFICATION_ID) PushDeliveryDiagnostics.record(mXmppConnectionService,
+                    PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,PushDeliveryDiagnostics.Reason.PERMISSION);
             return;
         }
         final var notificationManager =
                 mXmppConnectionService.getSystemService(NotificationManager.class);
         try {
             notificationManager.notify(id, notification);
+            if (id == NOTIFICATION_ID) PushDeliveryDiagnostics.record(mXmppConnectionService,
+                    PushDeliveryDiagnostics.Event.NOTIFICATION_PUBLISHED,PushDeliveryDiagnostics.Reason.ANDROID_ACCEPTED);
             if (id == NOTIFICATION_ID) POSTED_MESSAGE_OWNERS.put("", new PostedMessageOwner(postingGeneration));
         } catch (final RuntimeException e) {
+            if (id == NOTIFICATION_ID) PushDeliveryDiagnostics.record(mXmppConnectionService,
+                    PushDeliveryDiagnostics.Event.NOTIFICATION_SUPPRESSED,PushDeliveryDiagnostics.Reason.ANDROID_RESTRICTION);
             Log.d(Config.LOGTAG, "unable to make notification", e);
         }
     }

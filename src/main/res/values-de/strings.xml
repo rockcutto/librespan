@@ -2192,4 +2192,6 @@
     <string name="external_jpeg">Bilder aus Links</string>
     <string name="external_jpeg_enable">Bilder in diesem Chat anzeigen</string>
     <string name="external_jpeg_privacy">Bilder werden von externen Servern geladen, die deine IP-Adresse und die Anfrage sehen können. Es wird nur HTTPS verwendet. Wenn keine sichere Verbindung verfügbar ist, bleibt das Bild ein normaler Link.</string>
+    <string name="ps_delivery_log">Zustellungsprotokoll</string>
+    <string name="ps_delivery_log_hint">Nur Client-Schritte. IQ bestätigt die Verbindung, keine Nachricht. Zum Kopieren lange drücken. Ein fehlendes PUSH_RECEIVED beweist nicht, dass der Server keinen Push gesendet hat. ctx: Doze / interaktiv / Akku-Ausnahme / Hintergrundlimit; 1=ja, 0=nein, ?=unbekannt.</string>
 </resources>

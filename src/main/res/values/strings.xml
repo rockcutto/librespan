@@ -1915,4 +1915,6 @@ Your server administrator may then be able to read message contents in transit o
     <string name="external_jpeg">Images from links</string>
     <string name="external_jpeg_enable">Show images in this chat</string>
     <string name="external_jpeg_privacy">Images are downloaded from external servers, which can see your IP address and the request. Only HTTPS is used. If a secure connection is unavailable, the image remains a normal link.</string>
+    <string name="ps_delivery_log">Delivery log</string>
+    <string name="ps_delivery_log_hint">Client stages only. IQ confirms the stream, not a message. Long press to copy. Missing PUSH_RECEIVED does not prove that the server sent no push. ctx: idle / interactive / battery exempt / background restricted; 1=yes, 0=no, ?=unknown.</string>
 </resources>

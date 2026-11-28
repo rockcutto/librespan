@@ -19,10 +19,16 @@ public abstract class FossPushConnectorReceiver extends BroadcastReceiver {
     @Override
     public final void onReceive(final Context context, final Intent intent) {
         if (intent == null || intent.getAction() == null) return;
+        if ((PREFIX+"MESSAGE").equals(intent.getAction())) PushDeliveryDiagnostics.record(context,
+                PushDeliveryDiagnostics.Event.PUSH_RECEIVED,PushDeliveryDiagnostics.Reason.NONE);
         final String token;
         try { token = intent.getStringExtra("token"); }
         catch (final RuntimeException malformed) { return; }
-        if (token == null) return;
+        if (token == null) {
+            if ((PREFIX+"MESSAGE").equals(intent.getAction())) PushDeliveryDiagnostics.record(context,
+                    PushDeliveryDiagnostics.Event.PUSH_REJECTED,PushDeliveryDiagnostics.Reason.TOKEN);
+            return;
+        }
         final String senderPackage = Build.VERSION.SDK_INT >= 34 ? getSentFromPackage() : null;
         final PendingResult pending = goAsync();
         try { WORK.execute(() -> {
@@ -30,13 +36,24 @@ public abstract class FossPushConnectorReceiver extends BroadcastReceiver {
                 final String action = intent.getAction();
                 final FossPushStore store = new FossPushStore(context);
                 final boolean unregistered = (PREFIX + "UNREGISTERED").equals(action);
-                final FossPushStore.Record candidate = unregistered
-                        ? store.findByPreviousToken(token) : store.findByToken(token);
-                final boolean activeUnregistered = unregistered && candidate == null;
-                final FossPushStore.Record record = activeUnregistered
-                        ? store.findByToken(token) : candidate;
+                final FossPushStore.Record candidate,record;
+                final boolean activeUnregistered;
+                try {
+                    candidate = unregistered ? store.findByPreviousToken(token) : store.findByToken(token);
+                    activeUnregistered = unregistered && candidate == null;
+                    record = activeUnregistered ? store.findByToken(token) : candidate;
+                } catch (RuntimeException storageFailure) {
+                    if ((PREFIX+"MESSAGE").equals(action)) PushDeliveryDiagnostics.record(context,
+                            PushDeliveryDiagnostics.Event.WAKE_STORAGE_ERROR,PushDeliveryDiagnostics.Reason.READ);
+                    return;
+                }
                 if (record == null || (!unregistered && !record.enabled)
-                        || !trusted(context, intent, record, senderPackage)) return;
+                        || !trusted(context, intent, record, senderPackage)) {
+                    if ((PREFIX+"MESSAGE").equals(action)) PushDeliveryDiagnostics.record(context,
+                            PushDeliveryDiagnostics.Event.PUSH_REJECTED,record==null
+                                    ?PushDeliveryDiagnostics.Reason.TOKEN:PushDeliveryDiagnostics.Reason.TRUST);
+                    return;
+                }
                 if (unregistered) {
                     if (!new FossPushEventJournal(context).enqueue(
                             activeUnregistered ? "revoked" : "unregistered", token, "")) return;
@@ -54,8 +71,7 @@ public abstract class FossPushConnectorReceiver extends BroadcastReceiver {
                     serviceIntent.setAction(XmppConnectionService.ACTION_FOSS_PUSH_DRAIN);
                     Compatibility.startService(context, serviceIntent);
                 } else if ((PREFIX + "MESSAGE").equals(action)) {
-                    ack(context, record, intent);
-                    PushManagementService.wake(context, token, intent.getByteArrayExtra("bytesMessage"));
+                    handleMessage(context, record, intent, store);
                 } else if ((PREFIX + "REGISTRATION_FAILED").equals(action)) {
                     if (!new FossPushEventJournal(context).enqueue("failed", token,
                             intent.getStringExtra("reason"))) return;
@@ -69,19 +85,35 @@ public abstract class FossPushConnectorReceiver extends BroadcastReceiver {
                     Compatibility.startService(context, serviceIntent);
                 }
             } catch (final RuntimeException ignored) {
+                if ((PREFIX+"MESSAGE").equals(intent.getAction())) PushDeliveryDiagnostics.record(context,
+                        PushDeliveryDiagnostics.Event.PUSH_REJECTED,PushDeliveryDiagnostics.Reason.MALFORMED_INTENT);
                 // A malformed external broadcast must not crash the process or expose secrets.
             } finally { pending.finish(); }
         }); } catch (final RuntimeException rejected) { pending.finish(); }
     }
 
+    static PushManagementService.WakeResult handleMessage(Context context,
+            FossPushStore.Record trustedRecord, Intent incoming, FossPushStore store) {
+        final PushManagementService.WakeResult result = PushManagementService.receiveWake(
+                context, incoming.getStringExtra("token"), incoming.getByteArrayExtra("bytesMessage"), store);
+        // AND_3.1.0 acknowledges reception. A storage error is NEVER local acceptance,
+        // but withholding receipt ACK would not comply and would not guarantee a retry.
+        // This helper runs only after the receiver established a known trusted route.
+        // Unknown tokens never reach it; readiness and durable acceptance are separate.
+        ack(context, trustedRecord, incoming);
+        return result;
+    }
+
     private static void ack(final Context context, final FossPushStore.Record record, final Intent incoming) {
         final String id = incoming.getStringExtra("id");
-        if (id == null || id.length() > 100 || !"external".equals(record.mode)) return;
+        if (id == null || id.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 100 || !"external".equals(record.mode)) return;
         final Intent ack = new Intent("org.unifiedpush.android.distributor.MESSAGE_ACK");
         ack.setPackage(record.distributor);
         ack.putExtra("token", record.token);
         ack.putExtra("id", id);
         context.sendBroadcast(ack);
+        PushDeliveryDiagnostics.record(context,PushDeliveryDiagnostics.Event.PUSH_ACK_SENT,
+                PushDeliveryDiagnostics.Reason.RECEIPT_ONLY);
     }
 
     public static final class Embedded extends FossPushConnectorReceiver {

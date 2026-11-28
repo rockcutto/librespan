@@ -1725,6 +1725,10 @@ public class XmppConnectionService extends Service {
     @Override
     public int onStartCommand(final Intent intent, int flags, int startId) {
         final String action = Strings.nullToEmpty(intent == null ? null : intent.getAction());
+        final PushDeliveryDiagnostics.WakeTrace foregroundWake=ACTION_FOSS_PUSH_WAKE.equals(action)
+                ?PushDeliveryDiagnostics.wakeTrace(intent.getExtras()):null;
+        if (ACTION_FOSS_PUSH_WAKE.equals(action)) PushDeliveryDiagnostics.record(this,
+                PushDeliveryDiagnostics.Event.WAKE_SERVICE_ENTERED,PushDeliveryDiagnostics.Reason.NONE,foregroundWake);
         final boolean needsForegroundService =
                 intent != null
                         && intent.getBooleanExtra(
@@ -1735,7 +1739,7 @@ public class XmppConnectionService extends Service {
                     "toggle forced foreground service after receiving event (action="
                             + action
                             + ")");
-            toggleForegroundService(true);
+            toggleForegroundService(true,foregroundWake);
         }
         final String uuid = intent == null ? null : intent.getStringExtra("uuid");
         switch (action) {
@@ -2040,7 +2044,11 @@ public class XmppConnectionService extends Service {
 
     private synchronized void manageAccountConnectionStates(
             final String action, final Bundle extras) {
+        final PushDeliveryDiagnostics.WakeTrace wakeTrace=ACTION_FOSS_PUSH_WAKE.equals(action)
+                ?PushDeliveryDiagnostics.wakeTrace(extras):null;
         if (isSecureConnectivityBlocked()) {
+            if (ACTION_FOSS_PUSH_WAKE.equals(action)) PushDeliveryDiagnostics.record(this,
+                    PushDeliveryDiagnostics.Event.WAKE_DEFERRED,PushDeliveryDiagnostics.Reason.CRYPTO_LOCKED,wakeTrace);
             enforceSecureConnectivityBlocked();
             return;
         }
@@ -2082,12 +2090,19 @@ public class XmppConnectionService extends Service {
         final String androidId = pushedAccountHash == null ? null : PhoneHelper.getAndroidId(this);
         for (final Account account : accounts) {
             if (accountsWithUnavailableSecrets.contains(account)) {
+                if (ACTION_FOSS_PUSH_WAKE.equals(action)) PushDeliveryDiagnostics.record(this,
+                        PushDeliveryDiagnostics.Event.WAKE_DEFERRED,PushDeliveryDiagnostics.Reason.SECRETS_UNAVAILABLE,wakeTrace);
                 enforceSecureConnectivityBlocked(account);
                 continue;
             }
             try {
-                final boolean deferredFossWake = mPushManagementService.consumePendingWake(account)
-                        && hasInternetConnection();
+                final boolean pendingFossWake=mPushManagementService.consumePendingWake(account);
+                final boolean deferredFossWake = pendingFossWake && hasInternetConnection();
+                if (pendingFossWake && !deferredFossWake) PushDeliveryDiagnostics.record(this,
+                        PushDeliveryDiagnostics.Event.WAKE_DEFERRED,PushDeliveryDiagnostics.Reason.NO_NETWORK,wakeTrace);
+                else if (pendingFossWake && account.getStatus()==Account.State.CONNECTING)
+                    PushDeliveryDiagnostics.record(this,PushDeliveryDiagnostics.Event.WAKE_DEFERRED,
+                            PushDeliveryDiagnostics.Reason.CONNECTING,wakeTrace);
                 final boolean pushWasMeantForThisAccount =
                         (fossPushAccountUuid != null
                                 && fossPushAccountUuid.equals(account.getUuid()))
@@ -2101,7 +2116,8 @@ public class XmppConnectionService extends Service {
                                 interactive,
                                 "ui".equals(action),
                                 pushWasMeantForThisAccount,
-                                pingCandidates);
+                                pingCandidates,fossPushAccountUuid!=null && fossPushAccountUuid.equals(account.getUuid())
+                                        ?wakeTrace:null);
                 mPushManagementService.confirmPendingWake(account);
             } catch (final RuntimeException | AssertionError e) {
                 Log.e(
@@ -2364,11 +2380,13 @@ public class XmppConnectionService extends Service {
             final boolean interactive,
             final boolean isUiAction,
             final boolean isAccountPushed,
-            final HashSet<Account> pingCandidates) {
+            final HashSet<Account> pingCandidates,final PushDeliveryDiagnostics.WakeTrace wake) {
         if (!account.getStatus().isAttemptReconnect()) {
             return false;
         }
         if (isNetworkTransitionGraceActive()) {
+            if(wake!=null)PushDeliveryDiagnostics.record(this,PushDeliveryDiagnostics.Event.WAKE_DEFERRED,
+                    PushDeliveryDiagnostics.Reason.NETWORK_TRANSITION,wake);
             return false;
         }
         final var requestCode = account.getUuid().hashCode();
@@ -2396,8 +2414,12 @@ public class XmppConnectionService extends Service {
                     if (lastSent > lastReceived) {
                         if (pingTimeoutIn < 0) {
                             Log.d(Config.LOGTAG, account.getJid().asBareJid() + ": ping timeout");
+                            if(wake!=null)PushDeliveryDiagnostics.record(this,PushDeliveryDiagnostics.Event.XMPP_RECONNECT_REQUESTED,
+                                    PushDeliveryDiagnostics.Reason.PING_DEADLINE,wake);
                             this.reconnectAccount(account, true, interactive);
                         } else {
+                            if(wake!=null)PushDeliveryDiagnostics.record(this,PushDeliveryDiagnostics.Event.WAKE_DEFERRED,
+                                    PushDeliveryDiagnostics.Reason.WAITING_FOR_PING,wake);
                             this.scheduleWakeUpCall(pingTimeoutIn, requestCode);
                         }
                     } else {
@@ -2424,6 +2446,8 @@ public class XmppConnectionService extends Service {
                     }
                 }
             } else if (account.getStatus() == Account.State.OFFLINE) {
+                if(wake!=null)PushDeliveryDiagnostics.record(this,PushDeliveryDiagnostics.Event.XMPP_RECONNECT_REQUESTED,
+                        PushDeliveryDiagnostics.Reason.OFFLINE,wake);
                 reconnectAccount(account, true, interactive);
             } else if (account.getStatus() == Account.State.CONNECTING) {
                 final var connection = account.getXmppConnection();
@@ -3141,7 +3165,9 @@ public class XmppConnectionService extends Service {
         toggleForegroundService(false);
     }
 
-    private void toggleForegroundService(final boolean force) {
+    private void toggleForegroundService(final boolean force) { toggleForegroundService(force,null); }
+
+    private void toggleForegroundService(final boolean force,final PushDeliveryDiagnostics.WakeTrace wake) {
         final String state;
         final OngoingCall ongoing = ongoingCall.get();
         final boolean ongoingVideoTranscoding = mOngoingVideoTranscoding.get();
@@ -3156,22 +3182,22 @@ public class XmppConnectionService extends Service {
                 notification = this.mNotificationService.getOngoingCallNotification(ongoing);
                 id = NotificationService.ONGOING_CALL_NOTIFICATION_ID;
                 state =
-                        startForegroundOrCatch(
-                                        id, notification, true, ongoing.media.contains(Media.VIDEO))
+                        startForegroundObserved(
+                                        id, notification, true, ongoing.media.contains(Media.VIDEO),wake)
                                 ? "started"
                                 : "start failed";
             } else if (ongoingVideoTranscoding) {
                 notification = this.mNotificationService.getIndeterminateVideoTranscoding();
                 id = NotificationService.ONGOING_VIDEO_TRANSCODING_NOTIFICATION_ID;
                 state =
-                        startForegroundOrCatch(id, notification, false, false)
+                        startForegroundObserved(id, notification, false, false,wake)
                                 ? "started"
                                 : "start failed";
             } else {
                 notification = this.mNotificationService.createForegroundNotification();
                 id = NotificationService.FOREGROUND_NOTIFICATION_ID;
                 state =
-                        startForegroundOrCatch(id, notification, false, false)
+                        startForegroundObserved(id, notification, false, false,wake)
                                 ? "started"
                                 : "start failed";
             }
@@ -3219,7 +3245,16 @@ public class XmppConnectionService extends Service {
                 : ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
     }
 
-    private boolean startForegroundOrCatch(
+    private boolean startForegroundObserved(int id,Notification notification,boolean microphone,boolean camera,
+            PushDeliveryDiagnostics.WakeTrace wake) {
+        final boolean promoted=startForegroundOrCatch(id,notification,microphone,camera);
+        if(wake!=null)PushDeliveryDiagnostics.record(this,promoted?PushDeliveryDiagnostics.Event.FGS_PROMOTED
+                :PushDeliveryDiagnostics.Event.FGS_PROMOTION_FAILED,promoted?PushDeliveryDiagnostics.Reason.NONE
+                :PushDeliveryDiagnostics.Reason.ANDROID_RESTRICTION,wake);
+        return promoted;
+    }
+
+    boolean startForegroundOrCatch(
             final int id,
             final Notification notification,
             final boolean requireMicrophone,

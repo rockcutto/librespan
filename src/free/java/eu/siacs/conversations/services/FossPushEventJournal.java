@@ -14,6 +14,7 @@ import org.json.JSONObject;
 final class FossPushEventJournal {
     static final String FILE = "foss_push_events_v1";
     private static final Object LOCK = new Object();
+    private static final Object DRAIN_LOCK = new Object();
     private final SharedPreferences prefs;
     private final Context context;
     FossPushEventJournal(Context context) {
@@ -67,24 +68,32 @@ final class FossPushEventJournal {
             catch (Exception e) { return true; }
         }
     }
-    boolean revoked(String token) {
+    enum Revocation { CLEAR, REVOKED, STORAGE_ERROR }
+    boolean revoked(String token) { return revocation(token)!=Revocation.CLEAR; }
+    Revocation revocation(String token) {
         synchronized (LOCK) {
             try {
                 JSONArray q = read();
                 for (int i = 0; i < q.length(); i++) {
                     JSONObject e = q.getJSONObject(i);
-                    if ("revoked".equals(e.getString("action")) && token.equals(e.getString("token"))) return true;
+                    if ("revoked".equals(e.getString("action")) && token.equals(e.getString("token"))) return Revocation.REVOKED;
                 }
-                return false;
-            } catch (Exception e) { return true; }
+                return Revocation.CLEAR;
+            } catch (Exception e) { return Revocation.STORAGE_ERROR; }
         }
     }
     void drain(PushManagementService manager) {
-        synchronized (LOCK) {
+        // A manager can query revoked() while holding its monitor. Never call that
+        // manager under LOCK. Serialize drainers separately and retain concurrent appends.
+        synchronized (DRAIN_LOCK) {
             try {
-                JSONArray q = read();
-                while (q.length() > 0) {
-                    JSONObject e = q.getJSONObject(0);
+                while (true) {
+                    final JSONObject e;
+                    synchronized (LOCK) {
+                        JSONArray queue = read();
+                        if (queue.length() == 0) return;
+                        e = queue.getJSONObject(0);
+                    }
                     String action = e.getString("action"), token = e.getString("token");
                     String value = e.optString("value", "");
                     if ("endpoint".equals(action)) manager.onEndpoint(token, value);
@@ -93,10 +102,13 @@ final class FossPushEventJournal {
                     else if ("failed".equals(action)) manager.onFailed(token, value);
                     else if ("unavailable".equals(action)) manager.onUnavailable(token);
                     else throw new IllegalStateException("Unknown event");
-                    JSONArray remaining = new JSONArray();
-                    for (int i = 1; i < q.length(); i++) remaining.put(q.get(i));
-                    write(remaining);
-                    q = remaining;
+                    synchronized (LOCK) {
+                        JSONArray queue = read();
+                        if (queue.length() == 0 || !e.toString().equals(queue.getJSONObject(0).toString())) return;
+                        JSONArray remaining = new JSONArray();
+                        for (int i = 1; i < queue.length(); i++) remaining.put(queue.get(i));
+                        write(remaining);
+                    }
                 }
             } catch (Exception ignored) { /* Preserve the unprocessed journal for retry. */ }
         }

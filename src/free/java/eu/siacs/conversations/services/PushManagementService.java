@@ -1,11 +1,14 @@
 package eu.siacs.conversations.services;
 
 import android.app.BroadcastOptions;
+import static eu.siacs.conversations.services.PushDeliveryDiagnostics.Event.*;
+import static eu.siacs.conversations.services.PushDeliveryDiagnostics.Reason.*;
 import android.app.PendingIntent;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
+import android.os.SystemClock;
 import android.util.Base64;
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.receiver.SystemEventReceiver;
@@ -37,7 +40,16 @@ public final class PushManagementService {
     private final XmppConnectionService service;
     private final FossPushStore store;
     private final Map<String, String> inFlight = new HashMap<>();
-    private final Map<String, Long> wakePings = new HashMap<>();
+    private static final class WakePing {
+        final String generation, owner;
+        final long version, deadline;
+        final eu.siacs.conversations.xmpp.XmppConnection connection;
+        WakePing(FossPushStore.Record r, eu.siacs.conversations.xmpp.XmppConnection connection) {
+            generation = r.generation; owner = r.subscriptionOwner; version = r.lastWake; this.connection = connection;
+            deadline = SystemClock.elapsedRealtime() + IQ_TIMEOUT_SECONDS * 1000L;
+        }
+    }
+    private final Map<String, WakePing> wakePings = new HashMap<>();
     private final HashSet<String> renewedThisProcess = new HashSet<>();
 
     private boolean busy(final FossPushStore.Record r) {
@@ -53,14 +65,18 @@ public final class PushManagementService {
     }
 
     public PushManagementService(final XmppConnectionService service) {
+        this(service, new FossPushStore(service));
+    }
+
+    PushManagementService(XmppConnectionService service, FossPushStore store) {
         this.service = service;
-        this.store = new FossPushStore(service);
+        this.store = store;
     }
 
     // A confirmed subscription informs background ping policy; registration stays in onBound().
     public boolean available(final Account account) {
         final FossPushStore.Record r = account == null ? null : safeRead(account.getUuid());
-        return r != null && r.enabled && "connected".equals(r.phase)
+        return account != null && account.isEnabled() && FossPushStore.deliveryReady(r)
                 && !new FossPushEventJournal(service).revoked(r.token);
     }
     public void drainControlEvents() { new FossPushEventJournal(service).drain(this); }
@@ -102,7 +118,7 @@ public final class PushManagementService {
                     || previous.pendingDistributor)) {
                 // Persist the old cancellation under its own generation before replacing the active record.
                 previous.accountUuid = account.getUuid() + "~" + previous.generation;
-                store.write(previous);
+                store.writeLifecycle(previous);
             }
             final WebPushCrypto.Keys keys = WebPushCrypto.generate();
             final FossPushStore.Record r = new FossPushStore.Record();
@@ -132,8 +148,10 @@ public final class PushManagementService {
             r.auth = Base64.encodeToString(keys.auth, Base64.URL_SAFE | Base64.NO_WRAP);
             r.enabled = true;
             r.phase = "connecting";
+            r.confirmedGeneration = "";
             r.generation = UUID.randomUUID().toString();
-            store.write(r); // Consent and keys are durable before contacting Google or a distributor.
+            r.subscriptionOwner = r.generation;
+            store.writeLifecycle(r); // Consent and keys are durable before contacting Google or a distributor.
             // A revoked subscription may already have old distributor tokens awaiting cancellation.
             // Retry those on their original distributor without mixing them with the new token.
             for (final String pending : r.pendingTokens) sendDistributor(r, true, pending);
@@ -143,7 +161,7 @@ public final class PushManagementService {
             if (!sent) {
                 r.phase = "error";
                 r.failureReason = "INTERNAL_ERROR";
-                store.write(r);
+                store.writeLifecycle(r);
             }
             // One durable retry chain per explicit subscription; a later failure must not reset backoff.
             FossPushAutoRetryWorker.schedule(service, r, true);
@@ -188,6 +206,16 @@ public final class PushManagementService {
     }
 
     public synchronized void onBound(final Account account) {
+        try { onBoundInternal(account); }
+        catch (FossPushStore.StorageException unavailable) {
+            PushDeliveryDiagnostics.record(service,WAKE_STORAGE_ERROR,STORAGE);
+            inFlight.remove(account.getUuid());
+            scheduleSubscriptionRecovery(account.getUuid());
+            scheduleWakeRecovery(account.getUuid());
+        }
+    }
+
+    private void onBoundInternal(final Account account) {
         confirmPendingWake(account);
         for (final FossPushStore.Record old : store.cancellationRecords(account.getUuid())) {
             for (final String token : old.pendingTokens) sendDistributor(old, true, token);
@@ -221,7 +249,7 @@ public final class PushManagementService {
                 r.phase = "connecting";
                 r.failureReason = "";
                 r.attempts = 0;
-                store.write(r);
+                store.writeLifecycle(r);
                 FossPushAutoRetryWorker.schedule(service, r, false);
             }
             final Account account = service.findAccountByUuid(r.accountUuid);
@@ -237,11 +265,15 @@ public final class PushManagementService {
         r.endpoint = endpoint;
         r.phase = "connecting";
         r.failureReason = "";
+        r.confirmedGeneration = "";
         r.generation = UUID.randomUUID().toString();
+        r.subscriptionOwner = r.generation;
         inFlight.remove(r.accountUuid);
+        wakePings.remove(r.accountUuid);
         renewedThisProcess.remove(r.accountUuid);
         r.attempts = 0;
-        store.write(r);
+        store.writeLifecycle(r);
+        if (r.pendingWake) scheduleWakeRecovery(r.accountUuid);
         FossPushAutoRetryWorker.schedule(service, r, false);
         final Account account = service.findAccountByUuid(r.accountUuid);
         if (account != null && account.isOnlineAndConnected()) onBound(account);
@@ -256,10 +288,13 @@ public final class PushManagementService {
         r.token = randomToken();
         r.failureReason = FossPushPolicy.failureReason(reason);
         r.phase = "error";
+        r.confirmedGeneration = "";
         r.generation = UUID.randomUUID().toString();
+        r.subscriptionOwner = r.generation;
         inFlight.remove(r.accountUuid);
+        wakePings.remove(r.accountUuid);
         final FossPushStore.Record cancellation = queueDistributorCancellation(r, oldToken);
-        store.write(r);
+        store.writeLifecycle(r);
         sendDistributor(cancellation, true, oldToken);
         if (FossPushPolicy.shouldAutoRetry(r.enabled, r.phase, r.failureReason)) {
             FossPushAutoRetryWorker.schedule(service, r, false);
@@ -274,9 +309,11 @@ public final class PushManagementService {
             r.phase = "error";
             r.failureReason = "NETWORK";
             // A late IQ must not confirm a distributor that has just become unavailable.
+            r.confirmedGeneration = "";
             r.generation = UUID.randomUUID().toString();
             inFlight.remove(r.accountUuid);
-            store.write(r);
+            wakePings.remove(r.accountUuid);
+            store.writeLifecycle(r);
             FossPushAutoRetryWorker.schedule(service, r, false);
         }
     }
@@ -288,12 +325,15 @@ public final class PushManagementService {
         r.pendingWake = false;
         r.phase = "error";
         r.failureReason = "UNREGISTERED";
+        r.confirmedGeneration = "";
         r.generation = UUID.randomUUID().toString();
+        r.subscriptionOwner = r.generation;
         inFlight.remove(r.accountUuid);
+        wakePings.remove(r.accountUuid);
         savePrevious(r);
         r.pendingDistributor = !r.pendingTokens.isEmpty();
         r.token = r.endpoint = r.node = r.secret = "";
-        store.write(r);
+        store.writeLifecycle(r);
         FossPushAutoRetryWorker.cancel(service, r.accountUuid);
         final Account account = service.findAccountByUuid(r.accountUuid);
         if (account != null && account.isOnlineAndConnected()) revoke(account, r);
@@ -307,8 +347,11 @@ public final class PushManagementService {
         r.enabled = false;
         r.pendingWake = false;
         r.phase = "off";
+        r.confirmedGeneration = "";
         r.generation = UUID.randomUUID().toString();
+        r.subscriptionOwner = r.generation;
         inFlight.remove(r.accountUuid);
+        wakePings.remove(r.accountUuid);
         r.attempts = 0;
         if (!r.pendingDisable && !r.pendingUnregister) {
             // Keep gateway cleanup separate from distributor-token routing.
@@ -325,7 +368,7 @@ public final class PushManagementService {
         r.secret = "";
         r.token = "";
         r.endpoint = "";
-        store.write(r); // Close local channel before asynchronous remote cancellation.
+        store.writeLifecycle(r); // Close local channel before asynchronous remote cancellation.
         for (final String pending : r.pendingTokens) sendDistributor(r, true, pending);
         if (cancellation != null && cancellation != r) sendDistributor(cancellation, true, token);
         if (account.isOnlineAndConnected()) revoke(account, r);
@@ -348,7 +391,7 @@ public final class PushManagementService {
             old.previousDistributor = r.distributor;
             old.pendingTokens.add(token);
             old.pendingDistributor = true;
-            store.write(old);
+            store.writeLifecycle(old);
             return old;
         }
         r.previousToken = token;
@@ -384,17 +427,21 @@ public final class PushManagementService {
             r.pendingTokens.remove(token);
             r.pendingDistributor = !r.pendingTokens.isEmpty();
             if (!r.pendingDisable && !r.pendingUnregister) clearPrevious(r);
-            store.write(r);
+            store.writeLifecycle(r);
     }
 
     private FossPushStore.Record safeRead(final String uuid) {
         try { return store.read(uuid); }
-        catch (final RuntimeException e) { return null; }
+        catch (final RuntimeException e) {
+            PushDeliveryDiagnostics.record(service,WAKE_STORAGE_ERROR,READ);return null;
+        }
     }
 
     private FossPushStore.Record safeFind(final String token) {
         try { return store.findByToken(token); }
-        catch (final RuntimeException e) { return null; }
+        catch (final RuntimeException e) {
+            PushDeliveryDiagnostics.record(service,WAKE_STORAGE_ERROR,READ);return null;
+        }
     }
 
     private FossPushStore.Record current(final String uuid, final String generation) {
@@ -410,7 +457,7 @@ public final class PushManagementService {
                 && !(!r.enabled && "UNREGISTERED".equals(r.failureReason))) {
             r.failureReason = "INTERNAL_ERROR";
         }
-        store.write(r);
+        store.writeLifecycle(r);
         if (FossPushPolicy.shouldAutoRetry(r.enabled, r.phase, r.failureReason)) {
             FossPushAutoRetryWorker.schedule(service, r, false);
         }
@@ -428,11 +475,11 @@ public final class PushManagementService {
         if (r.pendingDisable) {
             mark(r);
             r.attempts++;
-            store.write(r);
+            store.writeLifecycle(r);
             final Iq iq = service.getIqGenerator().disablePush(
                     Jid.of(r.previousService), r.previousNode);
             iq.setId(UUID.randomUUID().toString());
-            service.sendIqPacket(account, iq, response -> {
+            sendPushIq(account, r, iq, response -> {
                 synchronized (PushManagementService.this) {
                     finish(r.accountUuid, generation);
                     final FossPushStore.Record active = current(r.accountUuid, generation);
@@ -440,21 +487,21 @@ public final class PushManagementService {
                     if (!accepted(response, iq)) { fail(active); return; }
                     active.pendingDisable = false;
                     active.attempts = 0;
-                    store.write(active);
+                    store.writeLifecycle(active);
                     revoke(account, active);
                 }
             }, IQ_TIMEOUT_SECONDS);
         } else if (r.pendingUnregister) {
             mark(r);
             r.attempts++;
-            store.write(r);
+            store.writeLifecycle(r);
             final Jid gateway = Jid.of(r.previousService);
             final Iq iq = r.previousNode.isEmpty()
                     ? PushGatewayProtocol.unregisterEndpoint(gateway, service.getPackageName(),
                             r.previousEndpoint)
                     : PushGatewayProtocol.unregister(gateway, service.getPackageName(), r.previousNode);
             iq.setId(UUID.randomUUID().toString());
-            service.sendIqPacket(account, iq, response -> {
+            sendPushIq(account, r, iq, response -> {
                 synchronized (PushManagementService.this) {
                     finish(r.accountUuid, generation);
                     final FossPushStore.Record active = current(r.accountUuid, generation);
@@ -464,7 +511,7 @@ public final class PushManagementService {
                     active.pendingUnregister = false;
                     active.attempts = 0;
                     clearPrevious(active);
-                    store.write(active);
+                    store.writeLifecycle(active);
                     if (active.enabled) registerGateway(account, active);
                 }
             }, IQ_TIMEOUT_SECONDS);
@@ -481,12 +528,12 @@ public final class PushManagementService {
         final String generation = r.generation;
         r.attempts++;
         r.phase = "connecting";
-        store.write(r);
+        store.writeLifecycle(r);
         final Iq disco = new Iq(Iq.Type.GET);
         disco.setTo(gateway);
         disco.setId(UUID.randomUUID().toString());
         disco.addChild("query", "http://jabber.org/protocol/disco#info");
-        service.sendIqPacket(account, disco, response -> {
+        sendPushIq(account, r, disco, response -> {
             synchronized (PushManagementService.this) {
                 finish(r.accountUuid, generation);
                 final FossPushStore.Record active = current(r.accountUuid, generation);
@@ -518,7 +565,7 @@ public final class PushManagementService {
                     r.publicKey, r.auth);
         } catch (final IllegalArgumentException e) { fail(r); return; }
         iq.setId(UUID.randomUUID().toString());
-        service.sendIqPacket(account, iq, response -> {
+        sendPushIq(account, r, iq, response -> {
             synchronized (PushManagementService.this) {
                 finish(r.accountUuid, generation);
                 final PushGatewayProtocol.Registration confirmed =
@@ -535,7 +582,7 @@ public final class PushManagementService {
                         // Pending endpoint cancellation was persisted before this callback.
                         final Iq undo = PushGatewayProtocol.unregister(
                                 gateway, service.getPackageName(), confirmed.node);
-                        service.sendIqPacket(account, undo, ignored -> {}, IQ_TIMEOUT_SECONDS);
+                        sendPushIq(account, r, undo, ignored -> {}, IQ_TIMEOUT_SECONDS);
                     }
                     return;
                 }
@@ -544,23 +591,24 @@ public final class PushManagementService {
                 active.secret = confirmed.secret;
                 active.expiresAtMillis = confirmed.expiresAtMillis;
                 active.phase = "enabling";
-                store.write(active); // Never lose a confirmed node before XEP-0357 enable.
+                store.writeLifecycle(active); // Never lose a confirmed node before XEP-0357 enable.
                 final Iq enable = service.getIqGenerator().enablePush(
                         gateway, confirmed.node, confirmed.secret);
                 enable.setId(UUID.randomUUID().toString());
                 mark(r);
-                service.sendIqPacket(account, enable, result -> {
+                sendPushIq(account, active, enable, result -> {
                     synchronized (PushManagementService.this) {
                         finish(r.accountUuid, generation);
                         final FossPushStore.Record current = current(r.accountUuid, generation);
                         if (current == null || !current.enabled) return;
                         if (accepted(result, enable)) {
                             current.phase = "connected";
+                            current.confirmedGeneration = current.generation;
                             current.attempts = 0;
                             current.renewPending = false;
                             current.renewConfirmedAt = System.currentTimeMillis();
                             current.failureReason = "";
-                            store.write(current);
+                            store.writeLifecycle(current);
                             FossPushAutoRetryWorker.cancel(service, current.accountUuid);
                             FossPushRenewWorker.schedule(service, current.accountUuid,
                                     current.generation, current.expiresAtMillis);
@@ -574,133 +622,242 @@ public final class PushManagementService {
     public synchronized void retry(final Account account) {
         final FossPushStore.Record r = safeRead(account.getUuid());
         if (r == null) return;
+        retryRecord(account,r);
+    }
+
+    private void retryRecord(Account account,FossPushStore.Record r) {
         // Preserve explicit cancellation retries, including disabled push records.
         if (!r.pendingDisable && !r.pendingUnregister
                 && (!account.isEnabled() || !FossPushPolicy.shouldAutoRetry(
                         r.enabled, r.phase, r.failureReason))) return;
         final boolean distributorUnavailable = "NETWORK".equals(r.failureReason);
+        final boolean keepConfirmation = FossPushStore.deliveryReady(r);
         r.attempts = 0;
         r.generation = UUID.randomUUID().toString();
+        r.confirmedGeneration = keepConfirmation ? r.generation : "";
         inFlight.remove(r.accountUuid);
-        store.write(r);
+        wakePings.remove(r.accountUuid);
+        store.writeLifecycle(r);
         for (final String pending : r.pendingTokens) sendDistributor(r, true, pending);
         if (r.pendingDisable || r.pendingUnregister) revoke(account, r);
         else if (r.endpoint.isEmpty() || distributorUnavailable) {
             r.phase = "connecting";
-            store.write(r);
+            store.writeLifecycle(r);
             if (!sendDistributor(r, false)) fail(r);
         } else if (account.isOnlineAndConnected()) registerGateway(account, r);
     }
 
     public synchronized void onAutoRetry(final String uuid, final String owner) {
         if (uuid == null || owner == null) return;
-        final FossPushStore.Record r = safeRead(uuid);
-        if (r == null || !owner.equals(r.publicKey)
-                || !FossPushPolicy.shouldAutoRetry(r.enabled, r.phase, r.failureReason)) return;
-        final Account account = service.findAccountByUuid(uuid);
-        if (account == null || !account.isEnabled()) {
-            FossPushAutoRetryWorker.cancel(service, uuid);
-            return; // onBound schedules recovery again after the account is enabled.
+        FossPushStore.Record r=null;
+        final String markerBefore=inFlight.get(uuid);
+        try {
+            r=store.read(uuid);
+            if (r == null || !owner.equals(r.publicKey)
+                    || !FossPushPolicy.shouldAutoRetry(r.enabled,r.phase,r.failureReason)) return;
+            final Account account=service.findAccountByUuid(uuid);
+            if (account==null || !account.isEnabled()) {
+                FossPushAutoRetryWorker.cancel(service,uuid);
+                return;
+            }
+            if (!busy(r)) retryRecord(account,r);
+        } catch (FossPushStore.StorageException failure) {
+            lifecycleStorageFailure(uuid,r,markerBefore);
         }
-        if (!busy(r)) retry(account);
     }
 
     public synchronized void onRenewal(final String uuid, final String generation) {
-        if (uuid == null || generation == null) return;
-        final FossPushStore.Record r = current(uuid, generation);
-        final Account account = service.findAccountByUuid(uuid);
-        if (r == null || !r.enabled || account == null) return;
-        r.attempts = 0;
-        r.renewPending = true;
-        store.write(r);
-        if (account.isOnlineAndConnected()) registerGateway(account, r);
-        // When offline the normal connection lifecycle invokes onBound.
+        if (uuid==null || generation==null) return;
+        FossPushStore.Record r=null;
+        final String markerBefore=inFlight.get(uuid);
+        try {
+            r=store.read(uuid);
+            final Account account=service.findAccountByUuid(uuid);
+            if (r==null || !generation.equals(r.generation) || !r.enabled || account==null) return;
+            r.attempts=0;
+            r.renewPending=true;
+            store.writeLifecycle(r);
+            if (account.isOnlineAndConnected()) registerGateway(account,r);
+        } catch (FossPushStore.StorageException failure) {
+            lifecycleStorageFailure(uuid,r,markerBefore);
+        }
+    }
+
+    private void lifecycleStorageFailure(String uuid,FossPushStore.Record r,String markerBefore) {
+        // All calls hold the manager monitor. registerGateway cannot mark over a busy
+        // same-generation IQ; preserve such an existing owner's marker on failure.
+        if (r!=null && !java.util.Objects.equals(markerBefore,r.generation)) finish(uuid,r.generation);
+        PushDeliveryDiagnostics.record(service,WAKE_STORAGE_ERROR,STORAGE);
+        scheduleSubscriptionRecovery(uuid);
+        scheduleWakeRecovery(uuid);
     }
 
     public synchronized boolean consumePendingWake(final Account account) {
+        if (account == null) return false;
         final FossPushStore.Record r = safeRead(account.getUuid());
-        if (r != null && !account.isEnabled() && r.pendingWake) {
-            r.pendingWake = false;
-            store.write(r);
+        if (!account.isEnabled()) {
+            if (r!=null && r.pendingWake) {
+                final FossPushStore.WakeConfirmation result=store.discardWake(r.accountUuid,r.generation,r.lastWake);
+                PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,ACCOUNT_DISABLED,r.subscriptionOwner,r.lastWake);
+                if(result==FossPushStore.WakeConfirmation.STORAGE_ERROR)
+                    PushDeliveryDiagnostics.record(service,WAKE_STORAGE_ERROR,STORAGE,r.subscriptionOwner,r.lastWake);
+            }
             return false;
         }
-        if (r == null || !r.enabled || !"connected".equals(r.phase) || !r.pendingWake) return false;
-        return true;
+        return FossPushStore.deliveryReady(r) && r.pendingWake
+                && !new FossPushEventJournal(service).revoked(r.token);
     }
 
-    /** A server IQ reply proves that the restored stream is usable. */
+    /** A reply proves stream liveness, never receipt/persistence of a chat message. */
     public synchronized void confirmPendingWake(final Account account) {
+        if (account == null || !account.isEnabled() || !account.isOnlineAndConnected()) return;
         final FossPushStore.Record r = safeRead(account.getUuid());
-        if (r == null || !r.pendingWake || !r.enabled || !account.isOnlineAndConnected()) return;
-        final long wakeVersion = r.lastWake;
-        if (wakePings.containsKey(r.accountUuid)) return;
-        wakePings.put(r.accountUuid, wakeVersion);
-        final String generation = r.generation;
+        if (!FossPushStore.deliveryReady(r) || !r.pendingWake
+                || new FossPushEventJournal(service).revoked(r.token)) return;
+        final var connection = account.getXmppConnection();
+        final WakePing previous = wakePings.get(r.accountUuid);
+        if (previous != null && previous.generation.equals(r.generation)
+                && previous.connection == connection && previous.deadline > SystemClock.elapsedRealtime()) return;
+        final WakePing owner = new WakePing(r, connection);
+        wakePings.put(r.accountUuid, owner);
         final Iq ping = new Iq(Iq.Type.GET);
         ping.setId(UUID.randomUUID().toString());
         ping.addChild("ping", "urn:xmpp:ping");
-        service.sendIqPacket(account, ping, response -> {
-            synchronized (PushManagementService.this) {
-                wakePings.remove(r.accountUuid);
-                FossPushStore.Record latest = current(r.accountUuid, generation);
-                if (latest != null && latest.enabled && latest.pendingWake
-                        && latest.lastWake == wakeVersion && response != null
-                        && (response.getType() == Iq.Type.RESULT || response.getType() == Iq.Type.ERROR)
-                        && ping.getId().equals(response.getId())) {
-                    latest.pendingWake = false;
-                    store.write(latest);
-                } else if (latest != null && latest.enabled && latest.pendingWake
-                        && latest.lastWake != wakeVersion && response != null
-                        && (response.getType() == Iq.Type.RESULT || response.getType() == Iq.Type.ERROR)) {
-                    confirmPendingWake(account);
+        try {
+            service.sendIqPacket(account, ping, response -> {
+                synchronized (PushManagementService.this) {
+                    if (!wakePings.remove(r.accountUuid, owner)) {
+                        PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STALE,OLD_OWNER,owner.owner,owner.version);
+                        return;
+                    }
+                    if (!account.isEnabled() || account.getXmppConnection() != owner.connection
+                            || response == null || !ping.getId().equals(response.getId())
+                            || (response.getType() != Iq.Type.RESULT && response.getType() != Iq.Type.ERROR)) {
+                        PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,
+                                response!=null && response.getType()==Iq.Type.TIMEOUT ? IQ_TIMEOUT : IQ_ID,
+                                owner.owner,owner.version);
+                        return;
+                    }
+                    final FossPushStore.WakeConfirmation result =
+                            store.confirmWake(r.accountUuid, owner.generation, owner.version);
+                    if (result == FossPushStore.WakeConfirmation.CONFIRMED
+                            || result == FossPushStore.WakeConfirmation.ALREADY_CONFIRMED)
+                        PushDeliveryDiagnostics.record(service,XMPP_WAKE_CONFIRMED,NONE,owner.owner,owner.version);
+                    else if (result == FossPushStore.WakeConfirmation.NEWER_WAKE_PENDING) {
+                        PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STALE,NEWER_WAKE,owner.owner,owner.version);
+                        confirmPendingWake(account);
+                    } else if (result == FossPushStore.WakeConfirmation.STORAGE_ERROR) {
+                        PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STORAGE_ERROR,STORAGE,owner.owner,owner.version);
+                        scheduleWakeRecovery(r.accountUuid);
+                    } else PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STALE,OLD_OWNER,owner.owner,owner.version);
                 }
-            }
-        }, IQ_TIMEOUT_SECONDS);
+            }, IQ_TIMEOUT_SECONDS);
+        } catch (RuntimeException sendFailure) {
+            PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,SEND_FAILED,owner.owner,owner.version);
+            wakePings.remove(r.accountUuid, owner);
+            scheduleWakeRecovery(r.accountUuid);
+        }
+    }
+
+    private void scheduleWakeRecovery(String uuid) {
+        try { FossPushRecoveryWorker.schedule(service, uuid); }
+        catch (RuntimeException unavailable) { /* pendingWake remains durable for normal startup. */ }
+    }
+
+    /** Contain storage failures at the Push callback boundary, not at processIq(). */
+    private void sendPushIq(Account account, FossPushStore.Record owner, Iq packet,
+            java.util.function.Consumer<Iq> callback, long timeout) {
+        try {
+            service.sendIqPacket(account, packet, response -> {
+                try { callback.accept(response); }
+                catch (FossPushStore.StorageException storageFailure) {
+                    PushDeliveryDiagnostics.record(service,WAKE_STORAGE_ERROR,STORAGE);
+                    synchronized (PushManagementService.this) {
+                        finish(owner.accountUuid, owner.generation);
+                        scheduleSubscriptionRecovery(owner.accountUuid);
+                    }
+                }
+            }, timeout);
+        } catch (RuntimeException sendFailure) {
+            finish(owner.accountUuid, owner.generation);
+            scheduleSubscriptionRecovery(owner.accountUuid);
+        }
+    }
+
+    private void scheduleSubscriptionRecovery(String uuid) {
+        final FossPushStore.Record latest = safeRead(uuid);
+        if (latest == null || !latest.enabled) return;
+        try { FossPushAutoRetryWorker.schedule(service, latest, false); }
+        catch (RuntimeException unavailable) { /* onBound retains the existing recovery path. */ }
+    }
+
+    enum WakeResult {
+        ACCEPTED, ACCEPTED_DEFERRED, COALESCED, INVALID, STALE, STORAGE_ERROR;
+        boolean locallyAccepted() { return this==ACCEPTED || this==ACCEPTED_DEFERRED || this==COALESCED; }
     }
 
     public static boolean wake(final Context context, final String token, final byte[] body) {
+        return receiveWake(context,token,body).locallyAccepted();
+    }
+
+    static WakeResult receiveWake(Context context, String token, byte[] body) {
+        try { return receiveWake(context, token, body, new FossPushStore(context)); }
+        catch (RuntimeException storageFailure) {
+            PushDeliveryDiagnostics.record(context,WAKE_STORAGE_ERROR,READ);return WakeResult.STORAGE_ERROR;
+        }
+    }
+
+    static WakeResult receiveWake(Context context, String token, byte[] body, FossPushStore store) {
+        final FossPushStore.Record r;
+        try { r=store.findByToken(token); }
+        catch (RuntimeException storageFailure) {
+            PushDeliveryDiagnostics.record(context,WAKE_STORAGE_ERROR,READ);return WakeResult.STORAGE_ERROR;
+        }
+        if (!FossPushStore.deliveryReady(r)) {
+            PushDeliveryDiagnostics.record(context,PUSH_REJECTED,NOT_READY);return WakeResult.STALE;
+        }
+        final FossPushEventJournal.Revocation revocation=new FossPushEventJournal(context).revocation(token);
+        if(revocation==FossPushEventJournal.Revocation.STORAGE_ERROR){
+            PushDeliveryDiagnostics.record(context,WAKE_STORAGE_ERROR,READ);return WakeResult.STORAGE_ERROR;
+        }
+        if(revocation==FossPushEventJournal.Revocation.REVOKED){
+            PushDeliveryDiagnostics.record(context,PUSH_REJECTED,REVOKED);return WakeResult.STALE;
+        }
+        if (body==null || body.length<1 || body.length>4096) {
+            PushDeliveryDiagnostics.record(context,PUSH_REJECTED,PAYLOAD);return WakeResult.INVALID;
+        }
         try {
-            final FossPushStore store = new FossPushStore(context);
-            final FossPushStore.Record r = store.findByToken(token);
-            if (r == null || !r.enabled || !"connected".equals(r.phase)) return false;
-            if (new FossPushEventJournal(context).revoked(token)) return false;
-            final byte[] clear = WebPushCrypto.decrypt(body,
-                    Base64.decode(r.privateKey, Base64.NO_WRAP),
-                    Base64.decode(r.publicKey, Base64.URL_SAFE | Base64.NO_WRAP),
-                    Base64.decode(r.auth, Base64.URL_SAFE | Base64.NO_WRAP));
-            final boolean valid = "{\"type\":\"wakeup\",\"v\":1}".equals(
-                    new String(clear, StandardCharsets.UTF_8));
-            Arrays.fill(clear, (byte) 0);
-            if (!valid) return false;
-            synchronized (PushManagementService.class) {
-                FossPushStore.Record fresh = store.findByToken(token);
-                final long now = System.currentTimeMillis();
-                if (fresh == null || !fresh.enabled || !"connected".equals(fresh.phase)) return false;
-                boolean recent = false;
-                boolean persisted = false;
-                for (int attempt = 0; attempt < 3; attempt++) {
-                    if (fresh == null || !fresh.enabled || !"connected".equals(fresh.phase)) return false;
-                    recent = now - fresh.lastWake < 5000L;
-                    fresh.lastWake = Math.max(now, fresh.lastWake + 1);
-                    fresh.pendingWake = true;
-                    try { store.write(fresh); persisted = true; break; }
-                    catch (IllegalStateException conflict) { fresh = store.findByToken(token); }
-                }
-                if (!persisted) return false;
-                FossPushRecoveryWorker.schedule(context, fresh.accountUuid);
-                if (recent) return true;
-                final Intent wake = new Intent(context, XmppConnectionService.class);
-                wake.setAction(XmppConnectionService.ACTION_FOSS_PUSH_WAKE);
-                wake.putExtra("push_account_uuid", fresh.accountUuid);
-                wake.putExtra(SystemEventReceiver.EXTRA_NEEDS_FOREGROUND_SERVICE, true);
-                try {
-                    ContextCompat.startForegroundService(context, wake);
-                    return true;
-                } catch (final RuntimeException denied) {
-                    // Keep the authenticated wake pending for the next normal service start.
-                    return false;
-                }
+            final byte[] clear=WebPushCrypto.decrypt(body,
+                    Base64.decode(r.privateKey,Base64.NO_WRAP),
+                    Base64.decode(r.publicKey,Base64.URL_SAFE|Base64.NO_WRAP),
+                    Base64.decode(r.auth,Base64.URL_SAFE|Base64.NO_WRAP));
+            final boolean valid;
+            try { valid="{\"type\":\"wakeup\",\"v\":1}".equals(new String(clear,StandardCharsets.UTF_8)); }
+            finally { Arrays.fill(clear,(byte)0); }
+            if (!valid) {
+                PushDeliveryDiagnostics.record(context,PUSH_REJECTED,PAYLOAD);return WakeResult.INVALID;
             }
-        } catch (final RuntimeException | GeneralSecurityException e) { return false; }
+        } catch (RuntimeException | GeneralSecurityException invalid) {
+            PushDeliveryDiagnostics.record(context,PUSH_REJECTED,PAYLOAD);return WakeResult.INVALID;
+        }
+        PushDeliveryDiagnostics.record(context,PUSH_ACCEPTED,NONE,r.subscriptionOwner,0);
+        final FossPushStore.WakeReceipt receipt;
+        try { receipt=store.acceptWake(r,System.currentTimeMillis()); }
+        catch (RuntimeException storageFailure) {
+            PushDeliveryDiagnostics.record(context,WAKE_STORAGE_ERROR,COMMIT,r.subscriptionOwner,0);return WakeResult.STORAGE_ERROR;
+        }
+        if (receipt==null) {
+            PushDeliveryDiagnostics.record(context,PUSH_REJECTED,OLD_OWNER,r.subscriptionOwner,0);return WakeResult.STALE;
+        }
+        PushDeliveryDiagnostics.record(context,WAKE_PERSISTED,NONE,receipt.owner,receipt.version);
+        // Request FGS during the distributor's temporary foreground allowance, before
+        // waiting for WorkManager admission on this receiving executor.
+        final FossPushWakeStarter.Start start=FossPushWakeStarter.request(context,receipt);
+        try { FossPushRecoveryWorker.scheduleWake(context,receipt); }
+        catch (java.util.concurrent.RejectedExecutionException unavailable) {
+            PushDeliveryDiagnostics.record(context,WAKE_DEFERRED,WORK_UNAVAILABLE,receipt.owner,receipt.version);
+        }
+        if (start==FossPushWakeStarter.Start.DENIED) return WakeResult.ACCEPTED_DEFERRED;
+        return start==FossPushWakeStarter.Start.COALESCED ? WakeResult.COALESCED : WakeResult.ACCEPTED;
     }
 }

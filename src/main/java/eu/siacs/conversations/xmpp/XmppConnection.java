@@ -1584,6 +1584,7 @@ public class XmppConnection implements Runnable {
                 if (pair.first.toServer(account)) {
                     if (stanza.fromServer(account)) {
                         packetCallbacks.remove(stanza.getId());
+                        if (pair.second.second != null) pair.second.second.cancel(false);
                         return pair.second.first;
                     } else {
                         Log.e(
@@ -1594,6 +1595,7 @@ public class XmppConnection implements Runnable {
                 } else {
                     if (stanza.getFrom() != null && stanza.getFrom().equals(pair.first.getTo())) {
                         packetCallbacks.remove(stanza.getId());
+                        if (pair.second.second != null) pair.second.second.cancel(false);
                         return pair.second.first;
                     } else {
                         Log.e(
@@ -2377,9 +2379,9 @@ public class XmppConnection implements Runnable {
             final var iterator = this.packetCallbacks.values().iterator();
             while (iterator.hasNext()) {
                 final var entry = iterator.next();
-                if (entry.second.second == null || entry.second.second.cancel(false)) {
-                    callbacks.add(entry.second.first);
-                }
+                if (entry.second.second != null) entry.second.second.cancel(false);
+                // Ownership is the registry entry, not ScheduledFuture.cancel()'s result.
+                callbacks.add(entry.second.first);
                 iterator.remove();
             }
         }
@@ -2893,19 +2895,25 @@ public class XmppConnection implements Runnable {
             synchronized (this.packetCallbacks) {
                 ScheduledFuture timeoutFuture = null;
                 if (timeout != null) {
-                    timeoutFuture = SCHEDULER.schedule(() -> {
-                        synchronized (this.packetCallbacks) {
-                            final Iq failurePacket = new Iq(Iq.Type.TIMEOUT);
-                            final Pair<Iq, Pair<Consumer<Iq>, ScheduledFuture>> removedCallback = packetCallbacks.remove(packet.getId());
-                            if (removedCallback != null) removedCallback.second.first.accept(failurePacket);
-                        }
-                    }, timeout, TimeUnit.SECONDS);
+                    timeoutFuture = SCHEDULER.schedule(() -> timeoutIq(packet), timeout, TimeUnit.SECONDS);
                 }
                 packetCallbacks.put(packet.getId(), new Pair<>(packet, new Pair<>(callback, timeoutFuture)));
             }
         }
         this.sendPacket(packet, force);
         return packet.getId();
+    }
+
+    private void timeoutIq(final Iq request) {
+        final Consumer<Iq> callback;
+        synchronized (this.packetCallbacks) {
+            final var entry = packetCallbacks.get(request.getId());
+            if (entry == null || entry.first != request) return;
+            packetCallbacks.remove(request.getId());
+            callback = entry.second.first;
+        }
+        // No external callback may run under packetCallbacks (including the shared scheduler).
+        callback.accept(new Iq(Iq.Type.TIMEOUT));
     }
 
     public void sendMessagePacket(final im.conversations.android.xmpp.model.stanza.Message packet) {
