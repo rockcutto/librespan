@@ -271,6 +271,11 @@ public class ConversationFragment extends XmppFragment
     private boolean omemoUiForeground, omemoUiRetryError;
     private volatile boolean omemoUiPrivacyBlocked;
     private OmemoTrustChatState omemoUiRenderedState;
+    private static final long OMEMO_UI_CHECKING_DELAY_MS = 250L;
+    private final Handler omemoUiHandler = new Handler(Looper.getMainLooper());
+    private Runnable omemoUiCheckingPublish;
+    private boolean omemoUiCheckingDelayElapsed;
+
 
 
     public static final String RECENTLY_USED_QUICK_ACTION = "recently_used_quick_action";
@@ -8446,6 +8451,7 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void releaseOmemoUiTrustTarget() {
+        cancelOmemoUiChecking();
         if (omemoUiTrustResolver != null) {
             omemoUiTrustResolver.removeListener(omemoUiTrustListener);
             if (omemoUiTrustTarget != null)
@@ -8454,6 +8460,8 @@ public class ConversationFragment extends XmppFragment
         omemoUiTrustTarget = null;
         omemoUiTrustSnapshot = null;
         omemoUiTrustResolver = null;
+        // A warning belongs to this exact UI lease, never the next chat or recreated View.
+        renderOmemoTrustBanner(OmemoTrustChatState.HIDDEN);
     }
 
     private void onOmemoUiTrustChanged() {
@@ -8487,9 +8495,65 @@ public class ConversationFragment extends XmppFragment
                 && !omemoUiTrustResolver.isCurrent(omemoUiTrustSnapshot, omemoUiTrustTarget.contact, omemoUiTrustTarget.lease))
             state = OmemoTrustChatState.CHECKING;
         if (!owned || state == OmemoTrustChatState.PROTECTED || voiceRecordingActive || binding.composerBlockingState.getVisibility() == View.VISIBLE
-                || ((state == OmemoTrustChatState.FETCHING || state == OmemoTrustChatState.CHECKING)
+                || ((state == OmemoTrustChatState.FETCHING
+                        || (state == OmemoTrustChatState.CHECKING && !hasOmemoUiWarning()))
                     && !target.getAccount().isOnlineAndConnected())) state = OmemoTrustChatState.HIDDEN;
-        renderOmemoTrustBanner(state);
+        presentOmemoTrustBanner(state);
+    }
+
+    private boolean hasOmemoUiWarning() {
+        return omemoUiRenderedState == OmemoTrustChatState.TRUST_REQUIRED
+                || omemoUiRenderedState == OmemoTrustChatState.NO_ACTIVE_KEYS;
+    }
+
+    private void cancelOmemoUiChecking() {
+        if (omemoUiCheckingPublish != null) omemoUiHandler.removeCallbacks(omemoUiCheckingPublish);
+        omemoUiCheckingPublish = null;
+        omemoUiCheckingDelayElapsed = false;
+    }
+
+    /** Delay only neutral presentation. The resolver's computation starts immediately. */
+    private void presentOmemoTrustBanner(final OmemoTrustChatState state) {
+        if (state != OmemoTrustChatState.CHECKING) {
+            cancelOmemoUiChecking();
+            renderOmemoTrustBanner(state);
+            return;
+        }
+        if (hasOmemoUiWarning()) {
+            cancelOmemoUiChecking();
+            return; // Keep this owner's warning; never reuse its invalidated crypto snapshot.
+        }
+        if (omemoUiCheckingDelayElapsed) {
+            renderOmemoTrustBanner(state);
+            return;
+        }
+        if (omemoUiCheckingPublish != null || omemoUiTrustTarget == null) return;
+        final OmemoTrustUiResolver.Target target = omemoUiTrustTarget;
+        final OmemoTrustUiResolver resolver = omemoUiTrustResolver;
+        final Object viewOwner = omemoUiViewOwner;
+        omemoUiCheckingPublish = new Runnable() {
+            @Override public void run() {
+                if (omemoUiCheckingPublish != this) return;
+                omemoUiCheckingPublish = null;
+                if (omemoUiTrustTarget != target || omemoUiTrustResolver != resolver
+                        || omemoUiViewOwner != viewOwner) return;
+                if (!omemoUiTargetMayPublish(conversation)
+                        || conversation.getMode() != Conversation.MODE_SINGLE || conversation.withSelf()
+                        || !target.contact.equals(conversation.getJid().asBareJid().toString())
+                        || voiceRecordingActive || binding.composerBlockingState.getVisibility() == View.VISIBLE
+                        || !conversation.getAccount().isOnlineAndConnected()) {
+                    omemoUiCheckingDelayElapsed = false;
+                    renderOmemoTrustBanner(OmemoTrustChatState.HIDDEN);
+                    return;
+                }
+                omemoUiCheckingDelayElapsed = true;
+                // Check the cache without request(): a ready BG result may be awaiting MAIN delivery.
+                if (omemoUiTrustSnapshot == null || omemoUiTrustSnapshot.status != OmemoTrustUiResolver.Status.PENDING
+                        || !resolver.isCurrent(omemoUiTrustSnapshot, target.contact, target.lease)) return;
+                if (!hasOmemoUiWarning()) renderOmemoTrustBanner(OmemoTrustChatState.CHECKING);
+            }
+        };
+        omemoUiHandler.postDelayed(omemoUiCheckingPublish, OMEMO_UI_CHECKING_DELAY_MS);
     }
 
     private void renderOmemoTrustBanner(final OmemoTrustChatState state) {
