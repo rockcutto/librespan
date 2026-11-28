@@ -1367,6 +1367,7 @@ Your server administrator may then be able to read message contents in transit o
     <string name="trust_ux_device_inactive">Device %1$d · no longer active</string>
     <string name="trust_ux_verify_device_title">Verify device</string>
     <string name="trust_ux_verify_device_message">Compare this code with your contact in person or over another trusted channel. If it matches, tap “Confirm”.\n\nDevice ID: %1$d\n%2$s</string>
+    <string name="trust_ux_summary_loading">Loading OMEMO devices…</string>
     <string name="trust_ux_summary_no_devices">Encryption keys have not been received yet</string>
     <string name="trust_ux_summary_attention">%1$d of %2$d devices verified</string>
     <string name="trust_ux_summary_unavailable">Encryption information is unavailable</string>

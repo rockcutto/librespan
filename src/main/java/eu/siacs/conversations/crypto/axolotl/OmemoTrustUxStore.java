@@ -28,6 +28,7 @@ public final class OmemoTrustUxStore {
         INACTIVE
     }
 
+    private static final Object OBSERVATION_LOCK = new Object();
     private final SharedPreferences preferences;
 
     public OmemoTrustUxStore(@NonNull final Context context) {
@@ -38,8 +39,28 @@ public final class OmemoTrustUxStore {
             @NonNull final Account account,
             @NonNull final Jid contactJid,
             @NonNull final XmppAxolotlSession session) {
+        final AxolotlService crypto = account.getAxolotlService();
+        final long revision = crypto == null ? 0 : crypto.getUiTrustResolver().revisionStamp();
         final String fingerprint = session.getFingerprint();
         final FingerprintStatus trust = session.getTrust();
+        final State observed = observeCurrent(account, contactJid, session.getRemoteAddress().getDeviceId(),
+                fingerprint, trust, () -> crypto != null
+                        && crypto.isCurrentUiSession(session, revision));
+        if (observed != null) return observed;
+        if (!trust.isActive()) return State.INACTIVE;
+        return trust.isVerified() ? State.VERIFIED : State.NEEDS_VERIFICATION;
+    }
+
+    State observeCurrent(Account account, Jid contactJid, int deviceId, String fingerprint,
+                         FingerprintStatus trust, java.util.function.BooleanSupplier current) {
+        synchronized (OBSERVATION_LOCK) {
+            if (!current.getAsBoolean()) return null;
+            return observeLocked(account, contactJid, deviceId, fingerprint, trust);
+        }
+    }
+
+    private State observeLocked(Account account, Jid contactJid, int deviceId, String fingerprint,
+                                FingerprintStatus trust) {
         if (!trust.isActive()) {
             return State.INACTIVE;
         }
@@ -47,7 +68,7 @@ public final class OmemoTrustUxStore {
             return State.NEEDS_VERIFICATION;
         }
 
-        final String baseKey = key(account, contactJid, session.getRemoteAddress().getDeviceId());
+        final String baseKey = key(account, contactJid, deviceId);
         final String fingerprintKey = baseKey + SUFFIX_FINGERPRINT;
         final String newKey = baseKey + SUFFIX_NEW;
         final String changedKey = baseKey + SUFFIX_CHANGED;
@@ -105,11 +126,15 @@ public final class OmemoTrustUxStore {
             final int deviceId,
             @NonNull final String fingerprint) {
         final String baseKey = key(account, contactJid, deviceId);
-        preferences.edit()
-                .putString(baseKey + SUFFIX_FINGERPRINT, fingerprint)
-                .putBoolean(baseKey + SUFFIX_NEW, false)
-                .putBoolean(baseKey + SUFFIX_CHANGED, false)
-                .apply();
+        synchronized (OBSERVATION_LOCK) {
+            final AxolotlService crypto = account.getAxolotlService();
+            if (crypto == null || !crypto.isCurrentUiFingerprint(contactJid, deviceId, fingerprint)) return;
+            preferences.edit()
+                    .putString(baseKey + SUFFIX_FINGERPRINT, fingerprint)
+                    .putBoolean(baseKey + SUFFIX_NEW, false)
+                    .putBoolean(baseKey + SUFFIX_CHANGED, false)
+                    .apply();
+        }
     }
 
     private static String key(

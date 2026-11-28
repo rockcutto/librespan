@@ -1,5 +1,7 @@
 package eu.siacs.conversations.ui;
 
+import eu.siacs.conversations.crypto.axolotl.ContactOmemoPresentation;
+
 import java.lang.ref.WeakReference;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -61,7 +63,14 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
     public static final class Presentation {
         public final OmemoTrustChatState banner;
         public final X509 hint;
+        public final ContactOmemoPresentation details;
+
         public Presentation(OmemoTrustChatState banner, X509 hint) {
+            this(banner, hint, null);
+        }
+
+        public Presentation(OmemoTrustChatState banner, X509 hint, ContactOmemoPresentation details) {
+            this.details = details;
             this.banner = banner;
             this.hint = hint;
         }
@@ -86,8 +95,12 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
         public final Status status;
         public final OmemoTrustChatState state;
         public final X509 hint;
+        public final ContactOmemoPresentation details;
+        private final Presentation result;
         private Snapshot(OmemoTrustUiResolver owner, String contact, Object lease,
                          long generation, Status status, Presentation result) {
+            this.result = result;
+            this.details = result.details;
             this.owner = owner; this.contact = contact; this.lease = lease;
             this.generation = generation; this.status = status; this.state = result.banner; this.hint = result.hint;
         }
@@ -180,7 +193,7 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
                 e.snapshot = snapshot(contact, lease, version, Status.PENDING, OmemoTrustChatState.CHECKING);
                 e.pending = true;
             } else if (!sameLease) {
-                e.snapshot = snapshot(contact, lease, version, e.snapshot.status, new Presentation(e.snapshot.state, e.snapshot.hint));
+                e.snapshot = snapshot(contact, lease, version, e.snapshot.status, e.snapshot.result);
                 if (e.snapshot.status == Status.PENDING) e.pending = true;
             }
             e.lease = lease;
@@ -215,6 +228,12 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
         }
     }
     public boolean isClosed() { return closed; }
+
+    public long revisionStamp() { return generation.get(); }
+
+    public boolean isStableRevision(long stamp) {
+        return !closed && writers.get() == 0 && generation.get() == stamp;
+    }
 
     public void release(String contact, Object lease) {
         if (contact == null || lease == null) return;

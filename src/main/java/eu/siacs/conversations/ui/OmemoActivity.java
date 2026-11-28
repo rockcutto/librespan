@@ -124,12 +124,17 @@ public abstract class OmemoActivity extends XmppActivity {
 			final OmemoTrustUxStore.State uxState,
 			final boolean highlight,
 			final OmemoTrustUxStore trustUxStore) {
-		final String fingerprint = session.getFingerprint();
+		addContactFingerprintRow(keys, account, contactJid, session.getRemoteAddress().getDeviceId(),
+				session.getFingerprint(), session.getTrust(), uxState, highlight, trustUxStore);
+	}
+
+	protected void addContactFingerprintRow(
+			LinearLayout keys, Account account, eu.siacs.conversations.xmpp.Jid contactJid,
+			int deviceId, String fingerprint, FingerprintStatus status,
+			OmemoTrustUxStore.State uxState, boolean highlight, OmemoTrustUxStore trustUxStore) {
 		if (fingerprint == null) {
 			return;
 		}
-		final FingerprintStatus status = session.getTrust();
-		final int deviceId = session.getRemoteAddress().getDeviceId();
 		final ContactKeyBinding binding = DataBindingUtil.inflate(
 				getLayoutInflater(), R.layout.contact_key, keys, true);
 
@@ -184,8 +189,13 @@ public abstract class OmemoActivity extends XmppActivity {
 		}
 
 		if (binding.verifyDeviceButton.getVisibility() == View.VISIBLE) {
-			final View.OnClickListener verify = v -> showContactVerificationDialog(
-					account, contactJid, deviceId, fingerprint, trustUxStore);
+			final var crypto = account.getAxolotlService();
+			final View.OnClickListener verify = v -> {
+				if (crypto != null && crypto == account.getAxolotlService()
+						&& canVerifyContactRow(account, contactJid)) {
+					showContactVerificationDialog(account, contactJid, deviceId, fingerprint, trustUxStore);
+				}
+			};
 			binding.verifyDeviceButton.setOnClickListener(verify);
 			binding.getRoot().setOnClickListener(verify);
 			binding.key.setOnClickListener(verify);
@@ -199,12 +209,17 @@ public abstract class OmemoActivity extends XmppActivity {
 		}
 	}
 
+	protected boolean canVerifyContactRow(Account account, eu.siacs.conversations.xmpp.Jid contactJid) {
+		return true;
+	}
+
 	private void showContactVerificationDialog(
 			final Account account,
 			final eu.siacs.conversations.xmpp.Jid contactJid,
 			final int deviceId,
 			final String fingerprint,
 			final OmemoTrustUxStore trustUxStore) {
+		final var crypto = account.getAxolotlService();
 		final String prettyFingerprint = prettifyOmemoFingerprint(fingerprint);
 		final MaterialAlertDialogBuilder builder = new MaterialAlertDialogBuilder(this)
 				.setTitle(R.string.trust_ux_verify_device_title)
@@ -214,9 +229,10 @@ public abstract class OmemoActivity extends XmppActivity {
 				.setPositiveButton(
 						R.string.trust_ux_confirm,
 						(dialog, which) -> {
-							final boolean verified = account.getAxolotlService()
-									.verifyContactFingerprint(contactJid, deviceId, fingerprint);
-							if (verified) {
+							final boolean verified = crypto != null
+									&& canVerifyContactRow(account, contactJid)
+									&& crypto.verifyContactFingerprint(contactJid, deviceId, fingerprint);
+							if (verified && trustUxStore != null) {
 								trustUxStore.markVerified(
 										account, contactJid, deviceId, fingerprint);
 							}
@@ -228,8 +244,11 @@ public abstract class OmemoActivity extends XmppActivity {
 		if (isCameraFeatureAvailable()) {
 			builder.setNeutralButton(
 					R.string.trust_ux_scan_qr,
-					(dialog, which) -> scanContactFingerprint(
-							account, contactJid, deviceId, fingerprint));
+					(dialog, which) -> {
+						if (crypto == account.getAxolotlService() && canVerifyContactRow(account, contactJid)) {
+							scanContactFingerprint(account, contactJid, deviceId, fingerprint);
+						}
+					});
 		}
 		builder.show();
 	}

@@ -105,6 +105,7 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     private final HashMap<Jid, List<OnDeviceIdsFetched>> fetchDeviceIdsMap = new HashMap<>();
     private final SerialSingleThreadExecutor executor;
     private final OmemoTrustUiResolver uiTrust;
+    private final OmemoTrustUiResolver contactUiTrust;
     private static final Runnable UI_TRUST_PRIVACY_INVALIDATION = OmemoTrustUiResolver.processRevision()::invalidatePresentation;
     private final Set<SignalProtocolAddress> healingAttempts = new HashSet<>();
     private final HashSet<Integer> cleanedOwnDeviceIds = new HashSet<>();
@@ -132,6 +133,10 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
                     public void end(long token) { UiPerformanceDiagnostics.end(token); }
                     public void point(int kind) { UiPerformanceDiagnostics.point(kind); }
                 });
+        this.contactUiTrust = new OmemoTrustUiResolver(OmemoTrustUiResolver.processRevision(),
+                command -> connectionService.executeOmemoUiTrustRead(this, command),
+                command -> uiHandler.post(command), this::loadContactOmemoPresentation,
+                OmemoTrustUiResolver.Trace.NONE);
         this.axolotlStore = new SQLiteAxolotlStore(this.account, this.mXmppConnectionService, uiTrust);
         this.deviceIds = new HashMap<>();
         this.messageCache = new HashMap<>();
@@ -146,7 +151,66 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
 
     public void closeUiTrustResolver() {
         uiTrust.close();
+        contactUiTrust.close();
         mXmppConnectionService.cancelOmemoUiTrustReads(this);
+    }
+
+    boolean isCurrentUiSession(XmppAxolotlSession session, long revision) {
+        return account.getAxolotlService() == this && sessions.get(session.getRemoteAddress()) == session
+                && uiTrust.isStableRevision(revision);
+    }
+
+    boolean isCurrentUiFingerprint(Jid jid, int deviceId, String fingerprint) {
+        final XmppAxolotlSession session = sessions.get(new SignalProtocolAddress(jid.asBareJid().toString(), deviceId));
+        return account.getAxolotlService() == this && session != null && fingerprint.equals(session.getFingerprint());
+    }
+
+    public OmemoTrustUiResolver getContactUiTrustResolver() {
+        return contactUiTrust;
+    }
+
+    private OmemoTrustUiResolver.Presentation loadContactOmemoPresentation(final String name) {
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONTACT_OMEMO_WORK);
+        try {
+            final long revision = contactUiTrust.revisionStamp();
+            if (SecureContentCryptoSessionRuntimeV1.requiresAuthentication(mXmppConnectionService)) {
+                return new OmemoTrustUiResolver.Presentation(OmemoTrustChatState.PROTECTED,
+                        OmemoTrustUiResolver.X509.UNKNOWN);
+            }
+            final Jid jid = Jid.of(name);
+            final boolean verified = axolotlStore.hasVerifiedFingerprintForUi(name);
+            final List<ContactOmemoPresentation.Device> devices = new ArrayList<>();
+            boolean filterInactive = false;
+            for (XmppAxolotlSession session : sessions.snapshotValues(name)) {
+                final String fingerprint = session.getFingerprint();
+                FingerprintStatus trust = axolotlStore.getFingerprintStatusForUi(fingerprint);
+                if (trust == null) trust = FingerprintStatus.createActiveUndecided();
+                filterInactive |= trust.isActive();
+                if (trust.isCompromised()) continue;
+                if (verified && trust.isUnverified()
+                        && !jid.equals(account.getJid().asBareJid())
+                        && mXmppConnectionService.databaseBackend.wouldNormalizeUiFingerprint(account, name, fingerprint)) {
+                    trust = trust.toUndecided();
+                }
+                devices.add(new ContactOmemoPresentation.Device(
+                        session.getRemoteAddress().getDeviceId(), fingerprint, trust, null));
+            }
+            Collections.sort(devices, (left, right) -> left.trust.compareTo(right.trust));
+            final OmemoTrustUxStore ux = new OmemoTrustUxStore(mXmppConnectionService);
+            final List<ContactOmemoPresentation.Device> observed = new ArrayList<>(devices.size());
+            for (ContactOmemoPresentation.Device device : devices) {
+                final OmemoTrustUxStore.State state = ux.observeCurrent(account, jid, device.id,
+                        device.fingerprint, device.trust, () -> account.getAxolotlService() == this
+                                && contactUiTrust.isStableRevision(revision));
+                if (state == null) return null;
+                observed.add(new ContactOmemoPresentation.Device(
+                        device.id, device.fingerprint, device.trust, state));
+            }
+            return new OmemoTrustUiResolver.Presentation(OmemoTrustChatState.HIDDEN,
+                    OmemoTrustUiResolver.X509.UNKNOWN, new ContactOmemoPresentation(observed, verified, filterInactive));
+        } finally {
+            UiPerformanceDiagnostics.end(timing);
+        }
     }
 
     /** Read-only public metadata on the existing DatabaseReader; no crypto normalizer or ratchet work. */
@@ -1287,14 +1351,22 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
 
     public boolean verifyContactFingerprint(final Jid jid, final int deviceId,
                                             final String fingerprint) {
-        if (!matchesContactFingerprint(jid, deviceId, fingerprint)) {
-            return false;
-        }
+        if (jid == null || deviceId <= 0 || fingerprint == null
+                || account.getAxolotlService() != this) return false;
         final SignalProtocolAddress address =
                 new SignalProtocolAddress(jid.asBareJid().toString(), deviceId);
         final XmppAxolotlSession session = sessions.get(address);
-        final boolean persisted = axolotlStore.verifyContactIdentity(
-                address, session.getIdentityKey());
+        if (session == null) return false;
+        final IdentityKey identity = session.getIdentityKey();
+        if (identity == null || !fingerprint.equals(CryptoHelper.bytesToHex(identity.getPublicKey().serialize()))) {
+            return false;
+        }
+        final FingerprintStatus trust = session.getTrust();
+        if (!trust.isActive() || trust.isCompromised() || sessions.get(address) != session
+                || session.getIdentityKey() != identity || account.getAxolotlService() != this) return false;
+        if (trust.getTrust() == FingerprintStatus.Trust.VERIFIED_X509) return true;
+        // Persist the checked key, even if the device ID is subsequently reused.
+        final boolean persisted = axolotlStore.verifyContactIdentity(address, identity);
         if (persisted) {
             mXmppConnectionService.updateAccountUi();
         }

@@ -1643,6 +1643,7 @@
         <item quantity="one">Geräteschlüssel geändert · Verifizierung erforderlich</item>
         <item quantity="other">Verschlüsselungsschlüssel auf %d Geräten geändert · Verifizierung erforderlich</item>
     </plurals>
+    <string name="trust_ux_summary_loading">OMEMO-Geräte werden geladen…</string>
     <string name="trust_ux_summary_no_devices">Verschlüsselungsschlüssel wurden noch nicht empfangen</string>
     <plurals name="trust_ux_summary_omemo_devices">
         <item quantity="one">OMEMO · %d Gerät</item>

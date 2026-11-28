@@ -1259,6 +1259,7 @@
     <string name="trust_ux_device_inactive">Устройство %1$d · больше не используется</string>
     <string name="trust_ux_verify_device_title">Проверка устройства</string>
     <string name="trust_ux_verify_device_message">Сравните этот код с кодом собеседника лично или по другому доверенному каналу. Если он совпадает, нажмите «Подтвердить».\n\nID устройства: %1$d\n%2$s</string>
+    <string name="trust_ux_summary_loading">Загрузка устройств OMEMO…</string>
     <string name="trust_ux_summary_no_devices">Ключи устройств ещё не получены</string>
     <string name="trust_ux_summary_attention">Подтверждено %1$d из %2$d устройств</string>
     <string name="trust_ux_summary_unavailable">Информация о шифровании недоступна</string>

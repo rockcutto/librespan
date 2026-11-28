@@ -46,7 +46,6 @@ import com.google.common.primitives.Ints;
 
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -58,9 +57,10 @@ import eu.siacs.conversations.Config;
 import eu.siacs.conversations.R;
 import eu.siacs.conversations.crypto.axolotl.AxolotlService;
 import eu.siacs.conversations.crypto.axolotl.ContactFingerprintVerification;
-import eu.siacs.conversations.crypto.axolotl.FingerprintStatus;
 import eu.siacs.conversations.crypto.axolotl.OmemoTrustUxStore;
-import eu.siacs.conversations.crypto.axolotl.XmppAxolotlSession;
+import eu.siacs.conversations.crypto.axolotl.ContactOmemoPresentation;
+import eu.siacs.conversations.security.applock.AppLockController;
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 import eu.siacs.conversations.databinding.ActivityContactDetailsBinding;
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.entities.Bookmark;
@@ -127,7 +127,16 @@ public class ContactDetailsActivity extends OmemoActivity
     private boolean showLastSeen = false;
     private boolean showInactiveOmemo = false;
     private String messageFingerprint;
-    private OmemoTrustUxStore omemoTrustUxStore;
+    private OmemoTrustUiResolver contactOmemoResolver;
+    private OmemoTrustUiResolver.Target contactOmemoTarget;
+    private OmemoTrustUiResolver.Snapshot renderedContactOmemo;
+    private boolean renderedInactiveOmemo;
+    private boolean contactOmemoForeground;
+    private int contactOmemoStatus;
+    private boolean retryContactOmemo;
+    private final java.util.concurrent.atomic.AtomicBoolean contactOmemoUpdatePosted =
+            new java.util.concurrent.atomic.AtomicBoolean();
+    private final OmemoTrustUiResolver.Listener contactOmemoListener = this::requestContactOmemo;
     private int qrSelectedDeviceId;
     private String qrSelectedFingerprint;
     private String qrSelectedAccountUuid;
@@ -193,7 +202,6 @@ public class ContactDetailsActivity extends OmemoActivity
         if (getIntent().getBooleanExtra(EXTRA_ANIMATE_FROM_HEADER, false)) {
             animateHeaderEntry();
         }
-        this.omemoTrustUxStore = new OmemoTrustUxStore(this);
 
         binding.detailsContactName.setOnClickListener(v -> editContactDisplayName());
         binding.contactHeaderShare.setOnClickListener(v -> showContactShareActions());
@@ -213,7 +221,7 @@ public class ContactDetailsActivity extends OmemoActivity
         binding.showInactiveDevices.setOnClickListener(
                 v -> {
                     showInactiveOmemo = !showInactiveOmemo;
-                    populateView();
+                    requestContactOmemo();
                 });
         binding.addContactButton.setOnClickListener(
                 v -> {
@@ -566,6 +574,142 @@ public class ContactDetailsActivity extends OmemoActivity
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        contactOmemoForeground = true;
+        retryContactOmemo = true;
+        requestContactOmemo();
+    }
+
+    @Override
+    public void onPause() {
+        contactOmemoForeground = false;
+        releaseContactOmemo();
+        if (binding != null) renderContactOmemo(null, R.string.trust_ux_summary_unavailable);
+        super.onPause();
+    }
+
+    private void releaseContactOmemo() {
+        if (contactOmemoResolver != null) {
+            contactOmemoResolver.removeListener(contactOmemoListener);
+            contactOmemoResolver.release(contactOmemoTarget.contact, contactOmemoTarget.lease);
+        }
+        contactOmemoTarget = null;
+        contactOmemoResolver = null;
+    }
+
+    private void requestContactOmemo() {
+        if (binding == null) return;
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONTACT_OMEMO_REQUEST);
+        try {
+            final Contact current = contact;
+            final Account account = current == null ? null : current.getAccount();
+            final AxolotlService crypto = account == null ? null : account.getAxolotlService();
+            final boolean available = Config.supportOmemo() && crypto != null;
+            binding.scanButton.setVisibility(View.GONE);
+            binding.keysWrapper.setVisibility(available ? View.VISIBLE : View.GONE);
+            if (!available || !canVerifyContactRow(account, current.getJid().asBareJid())
+                    || crypto.getContactUiTrustResolver().isClosed()) {
+                releaseContactOmemo();
+                renderContactOmemo(null, R.string.trust_ux_summary_unavailable);
+                return;
+            }
+            final String name = current.getJid().asBareJid().toString();
+            if (contactOmemoTarget == null || !name.equals(contactOmemoTarget.contact)
+                    || !contactOmemoTarget.matches(current, account, crypto, xmppConnectionService, binding)) {
+                releaseContactOmemo();
+                contactOmemoTarget = new OmemoTrustUiResolver.Target(
+                        current, account, crypto, xmppConnectionService, binding, name);
+                contactOmemoResolver = crypto.getContactUiTrustResolver();
+                contactOmemoResolver.addListener(contactOmemoListener);
+                retryContactOmemo = true;
+            }
+            final OmemoTrustUiResolver.Snapshot snapshot =
+                    contactOmemoResolver.request(name, contactOmemoTarget.lease, retryContactOmemo);
+            retryContactOmemo = false;
+            if (snapshot.details != null
+                    && account.getAxolotlService() == crypto
+                    && isCurrentContact(account, current.getJid().asBareJid())
+                    && contactOmemoResolver.isCurrent(snapshot, name, contactOmemoTarget.lease)) {
+                renderContactOmemo(snapshot, 0);
+            } else {
+                renderContactOmemo(null, snapshot.status == OmemoTrustUiResolver.Status.PENDING
+                        ? R.string.trust_ux_summary_loading : R.string.trust_ux_summary_unavailable);
+            }
+        } finally {
+            UiPerformanceDiagnostics.end(timing);
+        }
+    }
+
+    private void renderContactOmemo(OmemoTrustUiResolver.Snapshot snapshot, int status) {
+        if (renderedContactOmemo == snapshot && contactOmemoStatus == status
+                && renderedInactiveOmemo == showInactiveOmemo) return;
+        final long timing = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CONTACT_OMEMO_PUBLISH);
+        try {
+            renderedContactOmemo = snapshot;
+            renderedInactiveOmemo = showInactiveOmemo;
+            contactOmemoStatus = status;
+            binding.detailsContactKeys.removeAllViews();
+            binding.showInactiveDevices.setVisibility(View.GONE);
+            binding.unverifiedWarning.setVisibility(View.GONE);
+            if (snapshot == null) {
+                binding.encryptionStatus.setText(status);
+                return;
+            }
+
+            final ContactOmemoPresentation details = snapshot.details;
+            final int active = details.activeDevices;
+            final boolean changed = details.changedDevices;
+            boolean hasInactive = false;
+            for (ContactOmemoPresentation.Device device : details.devices) {
+                if (details.filterInactive && !device.trust.isActive()) {
+                    hasInactive = true;
+                    if (!showInactiveOmemo) continue;
+                }
+                addContactFingerprintRow(binding.detailsContactKeys, contact.getAccount(),
+                        contact.getJid().asBareJid(), device.id, device.fingerprint, device.trust,
+                        device.uxState, messageFingerprint != null && messageFingerprint.equals(device.fingerprint),
+                        null);
+            }
+            binding.encryptionStatus.setText(active == 0
+                    ? getString(R.string.trust_ux_summary_no_devices)
+                    : getResources().getQuantityString(R.plurals.trust_ux_summary_omemo_devices, active, active));
+            if (details.attentionDevices > 0) {
+                final int warning;
+                if (changed) {
+                    warning = details.verifiedContact ? R.string.trust_ux_warning_changed_blocked
+                            : R.string.trust_ux_warning_changed;
+                } else {
+                    warning = details.verifiedContact ? R.string.trust_ux_warning_unverified_blocked
+                            : R.string.trust_ux_warning_unverified;
+                }
+                binding.unverifiedWarningText.setText(warning);
+                applyTrustWarningColors(changed);
+                binding.unverifiedWarning.setVisibility(View.VISIBLE);
+            }
+            if (hasInactive) {
+                binding.showInactiveDevices.setText(showInactiveOmemo
+                        ? R.string.hide_inactive_devices : R.string.show_inactive_devices);
+                binding.showInactiveDevices.setVisibility(View.VISIBLE);
+            }
+        } finally {
+            UiPerformanceDiagnostics.end(timing);
+        }
+    }
+
+    @Override
+    protected boolean canVerifyContactRow(Account account, Jid jid) {
+        return contactOmemoForeground && isCurrentContact(account, jid);
+    }
+
+    private boolean isCurrentContact(Account account, Jid jid) {
+        return !isFinishing() && !isDestroyed() && xmppConnectionServiceBound && xmppConnectionService != null
+                && contact != null && contact.getAccount() == account
+                && contact.getJid().asBareJid().equals(jid)
+                && !AppLockController.snapshot(this).getLocked();
+    }
+
+    @Override
     public void onRequestPermissionsResult(
             int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
@@ -712,112 +856,8 @@ public class ContactDetailsActivity extends OmemoActivity
         binding.detailsContactBadge.setOnClickListener(this::onAvatarClicked);
         binding.presenceIndicator.setStatus(contact);
 
-        binding.detailsContactKeys.removeAllViews();
-        boolean hasKeys = false;
-        int activeDevices = 0;
-        int attentionDevices = 0;
-        int changedDevices = 0;
         final LayoutInflater inflater = getLayoutInflater();
-        final AxolotlService axolotlService = contact.getAccount().getAxolotlService();
-        if (Config.supportOmemo() && axolotlService != null) {
-            final Collection<XmppAxolotlSession> sessions =
-                    axolotlService.findSessionsForContact(contact);
-            boolean anyActive = false;
-            for (XmppAxolotlSession session : sessions) {
-                anyActive = session.getTrust().isActive();
-                if (anyActive) {
-                    break;
-                }
-            }
-            boolean skippedInactive = false;
-            boolean showsInactive = false;
-            for (final XmppAxolotlSession session : sessions) {
-                final FingerprintStatus trust = session.getTrust();
-                if (trust.isCompromised()) {
-                    continue;
-                }
-                hasKeys = true;
-                final OmemoTrustUxStore.State uxState = omemoTrustUxStore.observe(
-                        contact.getAccount(), contact.getJid().asBareJid(), session);
-                if (trust.isActive()) {
-                    activeDevices++;
-                    if (uxState == OmemoTrustUxStore.State.VERIFIED) {
-                    } else {
-                        attentionDevices++;
-                        if (uxState == OmemoTrustUxStore.State.CHANGED) {
-                            changedDevices++;
-                        }
-                    }
-                } else if (anyActive) {
-                    if (showInactiveOmemo) {
-                        showsInactive = true;
-                    } else {
-                        skippedInactive = true;
-                        continue;
-                    }
-                }
-                final boolean highlight =
-                        messageFingerprint != null && messageFingerprint.equals(session.getFingerprint());
-                addContactFingerprintRow(
-                        binding.detailsContactKeys,
-                        contact.getAccount(),
-                        contact.getJid().asBareJid(),
-                        session,
-                        uxState,
-                        highlight,
-                        omemoTrustUxStore);
-            }
-
-            if (activeDevices == 0) {
-                binding.encryptionStatus.setText(R.string.trust_ux_summary_no_devices);
-            } else {
-                binding.encryptionStatus.setText(
-                        getResources().getQuantityString(
-                                R.plurals.trust_ux_summary_omemo_devices,
-                                activeDevices,
-                                activeDevices));
-            }
-
-            if (changedDevices > 0) {
-                binding.unverifiedWarningText.setText(
-                        axolotlService.hasVerifiedKeys(contact.getJid().asBareJid().toString())
-                                ? R.string.trust_ux_warning_changed_blocked
-                                : R.string.trust_ux_warning_changed);
-                applyTrustWarningColors(true);
-                binding.unverifiedWarning.setVisibility(View.VISIBLE);
-            } else if (attentionDevices > 0) {
-                binding.unverifiedWarningText.setText(
-                        axolotlService.hasVerifiedKeys(contact.getJid().asBareJid().toString())
-                                ? R.string.trust_ux_warning_unverified_blocked
-                                : R.string.trust_ux_warning_unverified);
-                applyTrustWarningColors(false);
-                binding.unverifiedWarning.setVisibility(View.VISIBLE);
-            } else {
-                binding.unverifiedWarning.setVisibility(View.GONE);
-            }
-
-            if (showsInactive || skippedInactive) {
-                binding.showInactiveDevices.setText(
-                        showsInactive
-                                ? R.string.hide_inactive_devices
-                                : R.string.show_inactive_devices);
-                binding.showInactiveDevices.setVisibility(View.VISIBLE);
-            } else {
-                binding.showInactiveDevices.setVisibility(View.GONE);
-            }
-        } else {
-            binding.showInactiveDevices.setVisibility(View.GONE);
-            binding.unverifiedWarning.setVisibility(View.GONE);
-            binding.encryptionStatus.setText(R.string.trust_ux_summary_unavailable);
-        }
-        final boolean omemoAvailable = Config.supportOmemo() && axolotlService != null;
-        // QR verification is launched from a concrete device row. A contact QR can contain
-        // multiple identities, so a contact-wide action cannot safely select a trust target.
-        binding.scanButton.setVisibility(View.GONE);
-        // Keep the security card visible even when no local sessions exist yet. This is
-        // especially important after restore/reinstall: the user must see that device keys are
-        // being fetched instead of seeing the whole OMEMO section disappear.
-        binding.keysWrapper.setVisibility(omemoAvailable ? View.VISIBLE : View.GONE);
+        requestContactOmemo();
 
         final List<ListItem.Tag> tagList = contact.getTags(this);
         final boolean hasMetaTags =
@@ -941,7 +981,12 @@ public class ContactDetailsActivity extends OmemoActivity
 
     @Override
     public void onKeyStatusUpdated(AxolotlService.FetchStatus report) {
-        refreshUi();
+        if (contactOmemoUpdatePosted.compareAndSet(false, true)) {
+            runOnUiThread(() -> {
+                contactOmemoUpdatePosted.set(false);
+                requestContactOmemo();
+            });
+        }
     }
 
     @Override
@@ -956,7 +1001,7 @@ public class ContactDetailsActivity extends OmemoActivity
             }
             final Jid bareJid = contact.getJid().asBareJid();
             final AxolotlService axolotl = contact.getAccount().getAxolotlService();
-            if (axolotl == null) {
+            if (axolotl == null || !isCurrentContact(contact.getAccount(), bareJid)) {
                 showInvalidQr();
                 return;
             }
@@ -992,8 +1037,6 @@ public class ContactDetailsActivity extends OmemoActivity
                     refreshUi();
                     return;
                 }
-                omemoTrustUxStore.markVerified(
-                        contact.getAccount(), bareJid, fp.getDeviceId(), fingerprint);
             }
             Toast.makeText(this, R.string.verified_fingerprints, Toast.LENGTH_SHORT).show();
             refreshUi();
