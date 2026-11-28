@@ -126,12 +126,12 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         this.mXmppConnectionService = connectionService;
         this.account = account;
         final Handler uiHandler = new Handler(Looper.getMainLooper());
-        this.uiTrust = new OmemoTrustUiResolver(command -> connectionService.executeOmemoUiTrustRead(this, command), command -> uiHandler.post(command),
+        this.uiTrust = new OmemoTrustUiResolver(OmemoTrustUiResolver.processRevision(), command -> connectionService.executeOmemoUiTrustRead(this, command), command -> uiHandler.post(command),
                 this::computeUiTrustState, new OmemoTrustUiResolver.Trace() {
                     public long begin(int kind) { return UiPerformanceDiagnostics.begin(kind); }
                     public void end(long token) { UiPerformanceDiagnostics.end(token); }
                     public void point(int kind) { UiPerformanceDiagnostics.point(kind); }
-                }, OmemoTrustUiResolver.processRevision());
+                });
         this.axolotlStore = new SQLiteAxolotlStore(this.account, this.mXmppConnectionService, uiTrust);
         this.deviceIds = new HashMap<>();
         this.messageCache = new HashMap<>();
@@ -150,14 +150,23 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     /** Read-only public metadata on the existing DatabaseReader; no crypto normalizer or ratchet work. */
-    private OmemoTrustChatState computeUiTrustState(final String name) {
+    private OmemoTrustUiResolver.Presentation computeUiTrustState(final String name) {
         // Existing read-only protection predicate, on the worker. Never request vault write authority.
         if (SecureContentCryptoSessionRuntimeV1.requiresAuthentication(mXmppConnectionService))
-            return OmemoTrustChatState.PROTECTED;
+            return new OmemoTrustUiResolver.Presentation(OmemoTrustChatState.PROTECTED, OmemoTrustUiResolver.X509.UNKNOWN);
         final boolean verifiedOnly = axolotlStore.hasVerifiedFingerprintForUi(name);
         final OmemoTrustChatState.Summary summary = new OmemoTrustChatState.Summary(verifiedOnly);
+        final ComposerX509Summary hint = new ComposerX509Summary();
         for (XmppAxolotlSession session : sessions.snapshotValues(name)) {
             FingerprintStatus trust = axolotlStore.getFingerprintStatusForUi(session.getFingerprint());
+            try {
+                boolean normalized = trust != null && trust.isTrustedAndActive() && trust.isUnverified()
+                    && verifiedOnly && mXmppConnectionService.databaseBackend.wouldNormalizeUiFingerprint(
+                            account, name, session.getFingerprint());
+                hint.include(trust, normalized);
+            } catch (RuntimeException unavailable) {
+                hint.include(null, false);
+            }
             if (trust == null) trust = FingerprintStatus.createActiveUndecided();
             summary.include(trust.isActive(), trust.isTrustedAndActive(), trust.isVerified());
         }
@@ -165,7 +174,18 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         boolean fetching = fetchStatusMap.snapshotValues(own).contains(FetchStatus.PENDING)
                 || fetchStatusMap.snapshotValues(name).contains(FetchStatus.PENDING);
         synchronized (fetchDeviceIdsMap) { fetching |= fetchDeviceIdsMap.containsKey(Jid.of(name)); }
-        return summary.resolve(fetching);
+        OmemoTrustChatState banner = summary.resolve(fetching);
+        try {
+            if (!hint.hasCounterexample()) {
+                for (XmppAxolotlSession session : sessions.snapshotValues(own)) {
+                    hint.include(axolotlStore.getFingerprintStatusForUi(session.getFingerprint()), false);
+                    if (hint.hasCounterexample()) break;
+                }
+            }
+            return new OmemoTrustUiResolver.Presentation(banner, hint.result());
+        } catch (RuntimeException unavailable) {
+            return new OmemoTrustUiResolver.Presentation(banner, OmemoTrustUiResolver.X509.UNKNOWN);
+        }
     }
 
     /** Startup repair may precede Account installing this exact service; repaint after installation. */

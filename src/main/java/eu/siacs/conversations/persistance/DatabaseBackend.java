@@ -488,6 +488,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     boolean setIdentityKeyTrust(
             Account account, String fingerprint, FingerprintStatus fingerprintStatus);
     /** Atomically demote only currently TRUSTED remote identities with a persisted verified peer. */
+    default boolean wouldNormalizeUiFingerprint(Account account, String name, String fingerprint) {
+        return false;
+    }
+
     int normalizeVerifiedContactTrust(Account account, String name);
     boolean setIdentityKeyCertificate(
             Account account, String fingerprint, X509Certificate x509Certificate);

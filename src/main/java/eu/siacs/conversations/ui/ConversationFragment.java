@@ -266,6 +266,8 @@ public class ConversationFragment extends XmppFragment
     private final OmemoTrustUiResolver.Listener omemoUiTrustListener = this::onOmemoUiTrustChanged;
     private OmemoTrustUiResolver omemoUiTrustResolver;
     private OmemoTrustUiResolver.Target omemoUiTrustTarget;
+    private Conversation omemoComposerOwner;
+    private boolean omemoComposerX509;
     private OmemoTrustUiResolver.Snapshot omemoUiTrustSnapshot;
     private Object omemoUiViewOwner;
     private boolean omemoUiForeground, omemoUiRetryError;
@@ -3371,6 +3373,8 @@ public class ConversationFragment extends XmppFragment
     public void updateChatMsgHint() {
         final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.CHAT_HINT);
         try {
+        omemoComposerOwner = null;
+        omemoComposerX509 = false;
         final boolean multi = conversation.getMode() == Conversation.MODE_MULTI;
         if (conversation.getCorrectingMessage() != null) {
             this.binding.textInputHint.setVisibility(View.GONE);
@@ -3383,15 +3387,24 @@ public class ConversationFragment extends XmppFragment
                             R.string.send_private_message_to,
                             conversation.getNextCounterpart().getResource())); */
             this.binding.textInputHint.setVisibility(View.GONE);
-            this.binding.textinput.setHint(UIHelper.getMessageHint(getActivity(), conversation));
+            this.binding.textinput.setHint(UIHelper.getMessageHint(activity, conversation));
             getActivity().invalidateOptionsMenu();
         } else if (multi && !conversation.getMucOptions().participating()) {
             this.binding.textInputHint.setVisibility(View.GONE);
             this.binding.textinput.setHint(R.string.muc_read_only_short);
         } else {
             this.binding.textInputHint.setVisibility(View.GONE);
-            this.binding.textinput.setHint(UIHelper.getMessageHint(getActivity(), conversation));
-            getActivity().invalidateOptionsMenu();
+            if (conversation.getMode() == Conversation.MODE_SINGLE && !conversation.withSelf()
+                    && conversation.getNextEncryption() == Message.ENCRYPTION_AXOLOTL) {
+                resolveOmemoTrustChatState(conversation);
+                omemoComposerOwner = conversation;
+                omemoComposerX509 = currentComposerX509(conversation);
+                this.binding.textinput.setHint(omemoComposerX509
+                        ? R.string.send_omemo_x509_message : R.string.send_omemo_message);
+            } else {
+                this.binding.textinput.setHint(UIHelper.getMessageHint(activity, conversation));
+            }
+            activity.invalidateOptionsMenu();
         }
             } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
@@ -3946,6 +3959,7 @@ public class ConversationFragment extends XmppFragment
     @Override
     public void onDetach() {
         omemoUiForeground = false;
+        omemoComposerOwner = null;
         omemoUiViewOwner = null;
         releaseOmemoUiTrustTarget();
         super.onDetach();
@@ -4568,6 +4582,7 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onDestroyView() {
+        omemoComposerOwner = null;
         omemoUiViewOwner = null;
         omemoUiForeground = false;
         releaseOmemoUiTrustTarget();
@@ -8470,6 +8485,7 @@ public class ConversationFragment extends XmppFragment
             if (omemoUiTrustTarget != null)
                 omemoUiTrustResolver.release(omemoUiTrustTarget.contact, omemoUiTrustTarget.lease);
         }
+        clearComposerX509();
         omemoUiTrustTarget = null;
         omemoUiTrustSnapshot = null;
         omemoUiTrustResolver = null;
@@ -8512,6 +8528,37 @@ public class ConversationFragment extends XmppFragment
                         || (state == OmemoTrustChatState.CHECKING && !hasOmemoUiWarning()))
                     && !target.getAccount().isOnlineAndConnected())) state = OmemoTrustChatState.HIDDEN;
         presentOmemoTrustBanner(state);
+        publishComposerX509(target);
+    }
+
+    private boolean currentComposerX509(Conversation target) {
+        return omemoUiTrustSnapshot != null
+                && omemoUiTrustSnapshot.hint == OmemoTrustUiResolver.X509.YES
+                && omemoUiTrustSnapshot.status == OmemoTrustUiResolver.Status.READY
+                && !voiceRecordingActive && binding.composerBlockingState.getVisibility() != View.VISIBLE
+                && target.getMode() == Conversation.MODE_SINGLE && !target.withSelf()
+                && target.getAttribute(Conversation.ATTRIBUTE_CORRECTING_MESSAGE) == null
+                && omemoUiTargetMayPublish(target)
+                && omemoUiTrustTarget.contact.equals(target.getJid().asBareJid().toString())
+                && omemoUiTrustResolver.isCurrent(omemoUiTrustSnapshot, omemoUiTrustTarget.contact, omemoUiTrustTarget.lease);
+    }
+
+    private void clearComposerX509() {
+        if (binding != null && omemoComposerX509) {
+            omemoComposerX509 = false;
+            binding.textinput.setHint(R.string.send_omemo_message);
+        }
+    }
+
+    private void publishComposerX509(Conversation target) {
+        if (target == omemoComposerOwner && currentComposerX509(target)) {
+            if (!omemoComposerX509) {
+                omemoComposerX509 = true;
+                binding.textinput.setHint(R.string.send_omemo_x509_message);
+            }
+        } else {
+            clearComposerX509();
+        }
     }
 
     private boolean hasOmemoUiWarning() {

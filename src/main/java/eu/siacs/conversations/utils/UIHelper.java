@@ -29,7 +29,6 @@ import java.util.Locale;
 
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.R;
-import eu.siacs.conversations.crypto.axolotl.AxolotlService;
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.entities.Contact;
 import eu.siacs.conversations.entities.Conversation;
@@ -652,12 +651,7 @@ public class UIHelper {
             case Message.ENCRYPTION_OTR:
                 return context.getString(R.string.send_otr_message);
             case Message.ENCRYPTION_AXOLOTL:
-                AxolotlService axolotlService = conversation.getAccount().getAxolotlService();
-                if (axolotlService != null && axolotlService.trustedSessionVerified(conversation)) {
-                    return context.getString(R.string.send_omemo_x509_message);
-                } else {
-                    return context.getString(R.string.send_omemo_message);
-                }
+                return context.getString(R.string.send_omemo_message);
             case Message.ENCRYPTION_PGP:
                 return context.getString(R.string.encryption);
             default:

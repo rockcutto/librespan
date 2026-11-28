@@ -5075,6 +5075,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return values;
     }
 
+    /** Use the actual UPDATE predicate. With duplicate fingerprint rows, require every
+     * candidate for the status lookup to be covered before ignoring a blind-trusted session. */
+    @Override
+    public boolean wouldNormalizeUiFingerprint(Account account, String name, String fingerprint) {
+        String[] policy = verifiedContactNormalizationArgs(account, name);
+        String[] args = java.util.Arrays.copyOf(policy, policy.length + 2);
+        args[policy.length] = account.getUuid();
+        args[policy.length + 1] = fingerprint;
+        String sql = "SELECT MIN(CASE WHEN " + verifiedContactNormalizationSelection(true)
+                + " THEN 1 ELSE 0 END) FROM identities WHERE account=? AND fingerprint=?";
+        try (Cursor cursor = diagnosticReadable().rawQuery(sql, args)) {
+            return cursor.moveToFirst() && cursor.getInt(0) == 1;
+        }
+    }
+
     @Override
     public int normalizeVerifiedContactTrust(Account account, String name) {
         return normalizeVerifiedContactTrust(diagnosticWritable(), account, name);

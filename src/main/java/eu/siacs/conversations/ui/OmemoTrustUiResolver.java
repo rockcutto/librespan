@@ -57,6 +57,16 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
 
     public enum Status { PENDING, READY, ERROR }
     public interface Loader { OmemoTrustChatState load(String contact) throws Exception; }
+    public enum X509 { UNKNOWN, NO, YES }
+    public static final class Presentation {
+        public final OmemoTrustChatState banner;
+        public final X509 hint;
+        public Presentation(OmemoTrustChatState banner, X509 hint) {
+            this.banner = banner;
+            this.hint = hint;
+        }
+    }
+    public interface PresentationLoader { Presentation load(String contact) throws Exception; }
     public interface Listener { void onOmemoUiTrustChanged(); }
     public interface Trace {
         long begin(int kind);
@@ -75,10 +85,11 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
         public final long generation;
         public final Status status;
         public final OmemoTrustChatState state;
+        public final X509 hint;
         private Snapshot(OmemoTrustUiResolver owner, String contact, Object lease,
-                         long generation, Status status, OmemoTrustChatState state) {
+                         long generation, Status status, Presentation result) {
             this.owner = owner; this.contact = contact; this.lease = lease;
-            this.generation = generation; this.status = status; this.state = state;
+            this.generation = generation; this.status = status; this.state = result.banner; this.hint = result.hint;
         }
     }
     /** Main-owned UI identities; only its separate plain lease ever enters background work. */
@@ -121,7 +132,7 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
 
     private final Object lock = new Object();
     private final Executor worker, main;
-    private final Loader loader;
+    private final PresentationLoader loader;
     private final Trace trace;
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>(CAPACITY, .75f, true);
     @SuppressWarnings("unchecked")
@@ -139,6 +150,12 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
         this(worker, main, loader, trace, new Revision());
     }
     public OmemoTrustUiResolver(Executor worker, Executor main, Loader loader, Trace trace, Revision revision) {
+        this(revision, worker, main, contact -> {
+            OmemoTrustChatState state = loader.load(contact);
+            return state == null ? null : new Presentation(state, X509.UNKNOWN);
+        }, trace);
+    }
+    public OmemoTrustUiResolver(Revision revision, Executor worker, Executor main, PresentationLoader loader, Trace trace) {
         this.worker = worker; this.main = main; this.loader = loader; this.trace = trace;
         this.revision = revision; this.generation = revision.generation; this.writers = revision.writers;
     }
@@ -163,7 +180,7 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
                 e.snapshot = snapshot(contact, lease, version, Status.PENDING, OmemoTrustChatState.CHECKING);
                 e.pending = true;
             } else if (!sameLease) {
-                e.snapshot = snapshot(contact, lease, version, e.snapshot.status, e.snapshot.state);
+                e.snapshot = snapshot(contact, lease, version, e.snapshot.status, new Presentation(e.snapshot.state, e.snapshot.hint));
                 if (e.snapshot.status == Status.PENDING) e.pending = true;
             }
             e.lease = lease;
@@ -249,7 +266,10 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
     int cachedTargets() { synchronized (lock) { return entries.size(); } }
 
     private Snapshot snapshot(String contact, Object lease, long version, Status status, OmemoTrustChatState state) {
-        return new Snapshot(this, contact, lease, version, status, state);
+        return snapshot(contact, lease, version, status, new Presentation(state, X509.UNKNOWN));
+    }
+    private Snapshot snapshot(String contact, Object lease, long version, Status status, Presentation result) {
+        return new Snapshot(this, contact, lease, version, status, result);
     }
     private Work reserveLocked() {
         if (closed || active != null || writers.get() != 0) return null;
@@ -272,7 +292,7 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
         synchronized (lock) { valid = ownsLocked(work) && writers.get() == 0 && work.generation == generation.get(); }
         if (!valid) { finish(work, null, false); return; }
         long started = trace.begin(OMEMO_UI_WORK);
-        OmemoTrustChatState state = null; boolean failed = false;
+        Presentation state = null; boolean failed = false;
         try {
             state = loader.load(work.entry.contact);
             if (state == null) failed = true;
@@ -284,7 +304,7 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
         return !closed && active == work && entries.get(work.entry.contact) == work.entry
                 && work.entry.lease == work.lease;
     }
-    private void finish(Work work, OmemoTrustChatState state, boolean failed) {
+    private void finish(Work work, Presentation state, boolean failed) {
         final Work next; boolean stale;
         synchronized (lock) {
             if (active != work) return;
@@ -295,7 +315,7 @@ public final class OmemoTrustUiResolver implements UiPerformanceSchema {
                 if (!stale) {
                     if (failed) e.attempts++; else e.attempts = 0;
                     e.snapshot = snapshot(e.contact, e.lease, work.generation,
-                            failed ? Status.ERROR : Status.READY, failed ? OmemoTrustChatState.UNAVAILABLE : state);
+                            failed ? Status.ERROR : Status.READY, failed ? new Presentation(OmemoTrustChatState.UNAVAILABLE, X509.UNKNOWN) : state);
                     e.pending = false;
                 } else {
                     long now = generation.get();
