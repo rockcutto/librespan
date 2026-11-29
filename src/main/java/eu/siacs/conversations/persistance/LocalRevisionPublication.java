@@ -109,7 +109,8 @@ final class LocalRevisionPublication {
                 mode.put("mode", "pending");
                 mode.put("updated_at", p.getCreatedAt());
                 db.insertOrThrow(MODE, null, mode);
-            } else if (!predecessor(db, a, m, p.getPreviousContentId(), conv, room, author)) {
+            } else if (!predecessor(db, a, m, p.getPreviousContentId(), conv, room, author)
+                    || previouslyPublished(db, a, m, p.getContentId())) {
                 return false;
             }
             if (!currentOwner(db, a, m, conv, room, original ? "pending" : "protected")) return false;
@@ -138,6 +139,13 @@ final class LocalRevisionPublication {
                 + " AND e.message_uuid=r.message_uuid AND e.content_id=r.content_id AND e.conversation_uuid=?"
                 + " AND e.counterpart=? AND e.target_id=r.message_uuid AND e.author_kind='local'"
                 + " AND e.author_id=?)))", a, m, prev, encode(conv, room, author, true), conv, room, author);
+    }
+
+    private static boolean previouslyPublished(SQLiteDatabase db, String account, String message,
+                                               String candidate) {
+        // The original appears as the predecessor of E1. Every accepted edit has its own receipt.
+        return exists(db, "SELECT 1 FROM " + RECEIPT + " WHERE " + OWNER
+                + " AND (content_id=? OR previous_content_id=?)", account, message, candidate, candidate);
     }
 
     /** Called inside the same transaction and after the same terminal Store check as archived edits. */
@@ -182,7 +190,8 @@ final class LocalRevisionPublication {
             mode.put("updated_at", now);
             if (db.update(MODE, mode, OWNER + " AND mode='pending'", new String[]{a, m}) != 1) return false;
         } else {
-            if (!predecessor(db, a, m, prev, conv, room, author) || !retainTarget(db, m)
+            if (!predecessor(db, a, m, prev, conv, room, author)
+                    || previouslyPublished(db, a, m, next) || !retainTarget(db, m)
                     || exists(db, "SELECT 1 FROM " + RECEIPT + " WHERE " + OWNER + " AND wire_id=?", a, m, id))
                 return false;
             if (db.update(REFERENCE, link, OWNER + " AND content_id=?",
@@ -236,24 +245,6 @@ final class LocalRevisionPublication {
         }
     }
 
-    /** Identify a committed local revision, including a superseded one, without mutating its receipt. */
-    static String identifyEcho(SQLiteDatabase db, String account, String conv, String room,
-                               String author, String target, String wire, String archive) {
-        String sql = "SELECT e.content_id FROM " + RECEIPT + " e JOIN messages m ON m.uuid=e.message_uuid"
-                + " JOIN conversations c ON c.uuid=m.conversationUuid WHERE " + ROOM
-                + " AND e.account_uuid=c.accountUuid AND e.conversation_uuid=c.uuid AND m.uuid=?" + LOCAL
-                + " AND e.target_id=m.uuid AND e.counterpart=m.counterpart AND e.author_kind='local'"
-                + " AND e.author_id=? AND e.author_id=(SELECT username || '@' || server FROM accounts WHERE uuid=c.accountUuid) AND e.wire_id=? AND (e.archive_id IS NULL OR e.archive_id=?)"
-                + " AND NOT EXISTS (SELECT 1 FROM " + RECEIPT + " x WHERE x.account_uuid=e.account_uuid"
-                + " AND x.conversation_uuid=c.uuid AND x.archive_id=? AND x.content_id<>e.content_id)";
-        try (Cursor c = db.rawQuery(sql, new String[]{account, conv, room, room, target, room,
-                author, wire, archive, archive})) {
-            if (!c.moveToFirst()) return null;
-            String id = c.getString(0);
-            return c.moveToNext() ? null : id;
-        }
-    }
-
     /** Exact committed revision only. This is also the ID for a retry after process death. */
     static String currentWire(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv, String room, String author) {
         String sql = "SELECT e.wire_id FROM " + RECEIPT + " e JOIN " + REFERENCE
@@ -273,22 +264,64 @@ final class LocalRevisionPublication {
         }
     }
 
-    static boolean bindEcho(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv,
-                            String room, String author, String wire, String archive) {
-        if (wire == null || archive == null || archive.isBlank() || archive.length() > 1024) return false;
+    /**
+     * Classify from one SQLite snapshot. With no verified object this call is read-only, including
+     * for duplicate and superseded receipts. The worker must verify the exact body before binding.
+     */
+    static LocalRevisionReplay.Result inspectEcho(SQLiteDatabase db, String account, String conv, String room,
+                                           String author, String target, String wire, String archive,
+                                           SecureMessagePayloadReference verified) {
         if (db.inTransaction()) throw new IllegalStateException("Reflection owns its transaction");
         db.beginTransaction();
         try {
-            if (!wire.equals(currentWire(db, ref, conv, room, author))) return false;
-            String[] ids = {ref.getAccountUuid(), ref.getMessageUuid(), ref.getContentId(), wire, archive};
-            if (exists(db, "SELECT 1 FROM " + RECEIPT + " WHERE account_uuid=? AND conversation_uuid=?"
-                    + " AND archive_id=? AND content_id<>?", ids[0], conv, archive, ids[2])) return false;
+            if (!activeAuthor(db, account, author) || !currentOwner(db, account, target, conv, room, "protected")) {
+                return LocalRevisionReplay.INELIGIBLE.result();
+            }
+            String sql = "SELECT content_id,message_uuid,wire_id,archive_id,author_kind,author_id,target_id,counterpart"
+                    + " FROM " + RECEIPT + " WHERE account_uuid=? AND conversation_uuid=?"
+                    + " AND (archive_id=? OR (wire_id=? AND author_kind='local' AND author_id=?))";
+            String content;
+            String boundArchive;
+            try (Cursor c = db.rawQuery(sql, new String[]{account, conv, archive, wire, author})) {
+                if (!c.moveToFirst()) return LocalRevisionReplay.UNKNOWN.result();
+                content = c.getString(0);
+                boundArchive = c.getString(3);
+                if (!target.equals(c.getString(1)) || !wire.equals(c.getString(2))
+                        || (boundArchive != null && !archive.equals(boundArchive))
+                        || !"local".equals(c.getString(4)) || !author.equals(c.getString(5))
+                        || !target.equals(c.getString(6)) || !room.equals(c.getString(7)) || c.moveToNext()) {
+                    return LocalRevisionReplay.CONFLICT.result();
+                }
+            }
+            try (Cursor current = db.rawQuery("SELECT content_id,edit_basis FROM " + REFERENCE
+                    + " WHERE " + OWNER, new String[]{account, target})) {
+                if (!current.moveToFirst() || !"edit".equals(current.getString(1))) {
+                    return LocalRevisionReplay.UNAVAILABLE.result();
+                }
+                String head = current.getString(0);
+                if (!content.equals(head)) {
+                    return predecessor(db, account, target, head, conv, room, author)
+                            ? LocalRevisionReplay.STALE.result() : LocalRevisionReplay.UNAVAILABLE.result();
+                }
+            }
+            var reference = new SecureMessagePayloadReference(account, target, content,
+                    SecureMessagePayloadContext.NAMESPACE);
+            if (!wire.equals(currentWire(db, reference, conv, room, author))) {
+                return LocalRevisionReplay.UNAVAILABLE.result();
+            }
+            if (verified == null) {
+                return new LocalRevisionReplay.Result(LocalRevisionReplay.VERIFY, reference);
+            }
+            if (!reference.equals(verified)) return LocalRevisionReplay.CONFLICT.result();
+            if (boundArchive != null) return LocalRevisionReplay.DUPLICATE.result();
             ContentValues values = new ContentValues();
             values.put("archive_id", archive);
-            if (db.update(RECEIPT, values, OWNER + " AND content_id=? AND wire_id=?"
-                    + " AND (archive_id IS NULL OR archive_id=?)", ids) != 1) return false;
+            if (db.update(RECEIPT, values, OWNER + " AND content_id=? AND archive_id IS NULL",
+                    new String[]{account, target, content}) != 1) return LocalRevisionReplay.CONFLICT.result();
             db.setTransactionSuccessful();
-            return true;
-        } finally { db.endTransaction(); }
+            return LocalRevisionReplay.BOUND.result();
+        } finally {
+            db.endTransaction();
+        }
     }
 }

@@ -11,6 +11,7 @@ import im.conversations.android.xmpp.model.stanza.Message as Packet
 import im.conversations.android.xmpp.model.unique.OriginId
 import eu.siacs.conversations.Config
 import eu.siacs.conversations.persistance.FirstArchivedEdit
+import eu.siacs.conversations.persistance.LocalRevisionReplay
 import eu.siacs.conversations.persistance.DatabaseBackend
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -191,7 +192,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         if (origins.size > 1 || body.count != 1 || body.content.isNullOrEmpty()) return false
         val author = OwnEditOpening.authorKey(room.account)
         val wire = databaseBackend.currentLocalWireId(ref, room.uuid, bare.toString(), author) ?: return false
-        if (!matchesLocalBody(ref, body.content) ||
+        if (matchesLocalBody(ref, body.content) != true ||
             wire != databaseBackend.currentLocalWireId(ref, room.uuid, bare.toString(), author)) return false
         packet.id = wire
         origins.singleOrNull()?.setAttribute("id", wire)
@@ -199,25 +200,38 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     }
 
     /** For an authenticated direct groupchat delivery on this account. No MAM outcome is emitted. */
-    internal fun bindOwnReflection(account: Account, room: Conversation,
-        packet: Packet): Boolean {
+    internal fun bindOwnReflection(account: Account, room: Conversation, packet: Packet): LocalRevisionReplay {
         requireLocalWorker()
-        val echo = LocalRevisionEcho.from(account, room, packet) ?: return false
+        val echo = LocalRevisionEcho.from(account, room, packet) ?: return LocalRevisionReplay.INELIGIBLE
         val roomJid = room.jid.asBareJid().toString()
         val author = OwnEditOpening.authorKey(account)
-        val id = databaseBackend.identifyLocalEcho(account.uuid, room.uuid, roomJid, author,
-            echo.target, echo.wire, echo.archive) ?: return false
-        val ref = SecureMessagePayloadReference(account.uuid, echo.target, id)
-        if (databaseBackend.currentLocalWireId(ref, room.uuid, roomJid, author) != echo.wire) return false
-        if (!matchesLocalBody(ref, echo.body)) return false
-        return databaseBackend.bindLocalEcho(ref, room.uuid, roomJid, author, echo.wire, echo.archive)
+        val initial = databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
+            echo.target, echo.wire, echo.archive, null)
+        if (initial.outcome() != LocalRevisionReplay.VERIFY) return initial.outcome()
+        val ref = requireNotNull(initial.reference())
+        val matches = try {
+            matchesLocalBody(ref, echo.body)
+        } catch (_: SecureTextPayloadTooLargeException) {
+            false
+        } catch (_: IOException) {
+            null
+        }
+        if (matches != true) {
+            // The head or retirement may have changed while opening the Store object.
+            val current = databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
+                echo.target, echo.wire, echo.archive, null).outcome()
+            if (current != LocalRevisionReplay.VERIFY) return current
+            return if (matches == null) LocalRevisionReplay.UNAVAILABLE else LocalRevisionReplay.CONFLICT
+        }
+        return databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
+            echo.target, echo.wire, echo.archive, ref).outcome()
     }
 
-    private fun matchesLocalBody(ref: SecureMessagePayloadReference, text: String): Boolean {
-        val snapshot = store.find(ref.accountUuid, ref.contentId) ?: return false
+    private fun matchesLocalBody(ref: SecureMessagePayloadReference, text: String): Boolean? {
+        val snapshot = store.find(ref.accountUuid, ref.contentId) ?: return null
         if (snapshot.accountUuid != ref.accountUuid || snapshot.contentId != ref.contentId ||
             snapshot.messageUuid != ref.messageUuid || snapshot.namespace != ref.namespace ||
-            snapshot.state != SecureContentState.COMMITTED) return false
+            snapshot.state != SecureContentState.COMMITTED) return null
         val expected = SecureTextPayload.encodeUtf8(text)
         try {
             return verifyEditObject(snapshot, expected)
@@ -744,6 +758,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             val buffer = ByteArray(8192)
             try {
                 var total = 0
+                var matches = true
                 session.openPlaintextInputStream().use { input ->
                     while (true) {
                         val count = input.read(buffer)
@@ -751,15 +766,19 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                         if (count == 0 || count > MAXIMUM_TEXT_BYTES - total) {
                             throw IOException("Invalid protected edit payload")
                         }
-                        if (expected != null && (count > expected.size - total ||
-                                (0 until count).any { buffer[it] != expected[total + it] })) return false
+                        if (matches && expected != null && (count > expected.size - total ||
+                                (0 until count).any { buffer[it] != expected[total + it] })) {
+                            matches = false
+                        }
                         total += count
                     }
                 }
                 val terminal = session.verifyTerminal()
-                check(terminal.handle == snapshot.handle && terminal.messageUuid == snapshot.messageUuid &&
-                    terminal.namespace == snapshot.namespace && terminal.state == SecureContentState.COMMITTED)
-                return expected == null || expected.size == total
+                if (terminal.handle != snapshot.handle || terminal.messageUuid != snapshot.messageUuid ||
+                    terminal.namespace != snapshot.namespace || terminal.state != SecureContentState.COMMITTED) {
+                    throw IOException("Protected edit terminal identity changed")
+                }
+                return expected == null || (matches && expected.size == total)
             } finally {
                 buffer.fill(0)
             }

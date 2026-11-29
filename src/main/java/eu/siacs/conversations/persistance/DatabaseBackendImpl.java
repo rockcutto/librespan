@@ -6898,20 +6898,17 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 record, conversation, room, author, fresh);
     }
 
-    @Override public String identifyLocalEcho(String account, String conversation, String room, String author, String target,
-            String wire, String archive) {
-        return managedEditWrites ? LocalRevisionPublication.identifyEcho(getReadableDatabase(), account,
-                conversation, room, author, target, wire, archive) : null;
-    }
-
     @Override public String currentLocalWireId(SecureMessagePayloadReference ref, String conversation, String room, String author) {
         return managedEditWrites ? LocalRevisionPublication.currentWire(getReadableDatabase(), ref, conversation, room, author) : null;
     }
 
-    @Override public boolean bindLocalEcho(SecureMessagePayloadReference ref, String conversation,
-            String room, String author, String wire, String archive) {
-        return managedEditWrites && LocalRevisionPublication.bindEcho(getWritableDatabase(), ref,
-                conversation, room, author, wire, archive);
+    @Override
+    public LocalRevisionReplay.Result inspectLocalEcho(
+            String account, String conversation, String room, String author, String target,
+            String wire, String archive, SecureMessagePayloadReference verified) {
+        return managedEditWrites ? LocalRevisionPublication.inspectEcho(getWritableDatabase(), account,
+                conversation, room, author, target, wire, archive, verified)
+                : LocalRevisionReplay.INELIGIBLE.result();
     }
 
     @Override

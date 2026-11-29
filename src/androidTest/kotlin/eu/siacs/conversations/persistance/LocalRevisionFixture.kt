@@ -101,18 +101,18 @@ internal object LocalRevisionFixture {
         val sid = echo.addExtension(StanzaId())
         sid.setAttribute("by", room.jid.asBareJid())
         sid.setAttribute("id", "archive-one")
-        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(LocalRevisionReplay.INELIGIBLE, restarted.bindOwnReflection(room.account, room, echo))
         occupant.setAttribute("id", "own-occupant")
         echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("different")
-        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(LocalRevisionReplay.CONFLICT, restarted.bindOwnReflection(room.account, room, echo))
         echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("edit one")
         echo.from = Jid.of("other@example/nick")
-        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(LocalRevisionReplay.INELIGIBLE, restarted.bindOwnReflection(room.account, room, echo))
         echo.from = options.self.fullJid
-        assertTrue(restarted.bindOwnReflection(room.account, room, echo))
-        assertTrue(restarted.bindOwnReflection(room.account, room, echo)) // Identical resumed delivery.
+        assertEquals(LocalRevisionReplay.BOUND, restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(LocalRevisionReplay.DUPLICATE, restarted.bindOwnReflection(room.account, room, echo)) // Identical resumed delivery.
         sid.setAttribute("id", "conflicting-archive-id")
-        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(LocalRevisionReplay.CONFLICT, restarted.bindOwnReflection(room.account, room, echo))
         sid.setAttribute("id", "archive-one")
 
         val updatedRepo = SecureMessageTextRepository(restarted, restartedBackend, 8, true)
@@ -123,13 +123,47 @@ internal object LocalRevisionFixture {
         second.openPlaintextOutputStream().use { it.write("edit two".toByteArray()) }
         val e2 = second.commitAndPublish()
         assertNotEquals(wire, restartedBackend.currentLocalWireId(e2, "room", "r@example", "a@example.org"))
-        assertEquals(e1.contentId, restartedBackend.identifyLocalEcho("a", "room", "r@example", "a@example.org",
-            m, wire, "archive-one"))
-        assertNull(restartedBackend.identifyLocalEcho("a", "room", "r@example", "a@example.org", m, wire, "other"))
-        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
-        assertEquals(e2, restartedBackend.findSecureMessagePayloadReference("a", m))
+        val e2Wire = requireNotNull(restartedBackend.currentLocalWireId(e2, "room", "r@example", "a@example.org"))
+        val e2Inspection = restartedBackend.inspectLocalEcho("a", "room", "r@example", "a@example.org",
+            m, e2Wire, "archive-two", null)
+        assertEquals(LocalRevisionReplay.VERIFY, e2Inspection.outcome())
+        assertEquals(e2, e2Inspection.reference())
+        assertTrue(updatedRepo.hydrate(row))
+        val third = restarted.beginOwnRevision(requireNotNull(row.openOwnEdit()).base())
+        third.openPlaintextOutputStream().use { it.write("edit three".toByteArray()) }
+        val e3 = third.commitAndPublish()
+        for (old in listOf(original, e1, e2)) {
+            val retry = SecureMessagePayloadPublicationRecord("reuse-" + old.contentId, "a", m,
+                old.contentId, old.namespace, SecureMessagePayloadPublicationPhase.PREPARED, 1, 1,
+                e3.contentId, true)
+            assertFalse(restartedBackend.prepareLocalRevision(retry, "room", "r@example", "a@example.org", null))
+        }
+        assertEquals(LocalRevisionReplay.STALE, restartedBackend.inspectLocalEcho(
+            "a", "room", "r@example", "a@example.org", m, e2Wire, "archive-two", e2).outcome())
+        assertEquals(LocalRevisionReplay.STALE, restarted.bindOwnReflection(room.account, room, echo))
+        sid.setAttribute("id", "other")
+        assertEquals(LocalRevisionReplay.CONFLICT, restarted.bindOwnReflection(room.account, room, echo))
+        echo.getOnlyExtension(OriginId::class.java).setAttribute("id", "unknown-wire")
+        assertEquals(LocalRevisionReplay.UNKNOWN, restarted.bindOwnReflection(room.account, room, echo))
+        assertThrows(IllegalStateException::class.java) { restarted.finishCommittedEdit(pending) }
+        val finalBackend = reopen.get()
+        val finalCoordinator = DatabaseSecureMessagePayloadCoordinator(
+            RuntimeSecureContentStore(context, registry), finalBackend)
+        assertEquals(e3, finalBackend.findSecureMessagePayloadReference("a", m))
+        val finalRepo = SecureMessageTextRepository(finalCoordinator, finalBackend, 8, true)
+        assertTrue(finalRepo.hydrate(row))
+        assertEquals("edit three", row.body)
+        val e3Wire = requireNotNull(finalBackend.currentLocalWireId(e3, "room", "r@example", "a@example.org"))
+        assertNotEquals(e2Wire, e3Wire)
+        echo.getOnlyExtension(OriginId::class.java).setAttribute("id", e3Wire)
+        echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("edit three")
+        sid.setAttribute("id", "archive-three")
+        assertEquals(LocalRevisionReplay.BOUND, finalCoordinator.bindOwnReflection(room.account, room, echo))
+        val reopenedCoordinator = DatabaseSecureMessagePayloadCoordinator(
+            RuntimeSecureContentStore(context, registry), reopen.get())
+        assertEquals(LocalRevisionReplay.DUPLICATE, reopenedCoordinator.bindOwnReflection(room.account, room, echo))
         row.clearVerifiedProtectedBody()
         assertNull(row.openOwnEdit())
-        store.delete("a", e2.contentId)
+        store.delete("a", e3.contentId)
     }
 }
