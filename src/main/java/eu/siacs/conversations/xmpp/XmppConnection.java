@@ -168,7 +168,14 @@ public class XmppConnection implements Runnable {
     // All three fields are guarded by mStanzaQueue.
     private final java.util.Set<Stanza> managedEditStanzas =
             java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
-    private final java.util.Map<String, String> submittedManagedEdits = new java.util.HashMap<>();
+    private record DurableEditAttempt(String wire, int count, long queuedAt) {}
+    private final java.util.Map<String, DurableEditAttempt> submittedManagedEdits = new java.util.HashMap<>();
+    public static final long DURABLE_EDIT_REFLECTION_TIMEOUT_MS = 30_000L;
+
+    static boolean mayQueueDurableEdit(String wire, String previousWire, int previousCount, long elapsed) {
+        return !wire.equals(previousWire)
+                || (previousCount == 1 && elapsed >= DURABLE_EDIT_REFLECTION_TIMEOUT_MS);
+    }
     private long managedEditAttempt = -1;
     private volatile long managedEditReadyAttempt = -1;
     private final Hashtable<String, Pair<Iq, Pair<Consumer<Iq>, ScheduledFuture>>> packetCallbacks =
@@ -3076,8 +3083,14 @@ public class XmppConnection implements Runnable {
                 submittedManagedEdits.clear();
                 managedEditAttempt = attempt;
             }
-            if (packet.getId().equals(submittedManagedEdits.get(target))) return false;
-            submittedManagedEdits.put(target, packet.getId());
+            final var previous = submittedManagedEdits.get(target);
+            final long now = SystemClock.elapsedRealtime();
+            final String wire = packet.getId();
+            if (previous != null && !mayQueueDurableEdit(wire, previous.wire(), previous.count(), now - previous.queuedAt())) {
+                return false;
+            }
+            final int count = previous != null && wire.equals(previous.wire()) ? previous.count() + 1 : 1;
+            submittedManagedEdits.put(target, new DurableEditAttempt(wire, count, now));
             // SM needs the count, not a retained copy of the protected body.
             final var counted = new im.conversations.android.xmpp.model.stanza.Message();
             counted.setId(packet.getId());
@@ -3094,9 +3107,24 @@ public class XmppConnection implements Runnable {
         }
     }
 
+    /** Non-blocking check for the asynchronous stanza writer, which owns no connection locks. */
+    public boolean ownsDurableEditTransport(long attempt) {
+        return account.getXmppConnection() == this && !connectionAttemptTerminated
+                && managedEditReadyAttempt == attempt && connectionAttemptGeneration == attempt;
+    }
+
+    public boolean shouldRetryDurableEdit(String target, String wire, long attempt) {
+        synchronized (mStanzaQueue) {
+            final var pending = submittedManagedEdits.get(target);
+            return managedEditReadyAttempt == attempt && managedEditAttempt == attempt
+                    && pending != null && pending.wire().equals(wire) && pending.count() == 1;
+        }
+    }
+
     public void acknowledgeDurableEdit(String target, String wire) {
         synchronized (mStanzaQueue) {
-            submittedManagedEdits.remove(target, wire);
+            submittedManagedEdits.computeIfPresent(target, (key, pending) ->
+                    pending.wire().equals(wire) ? null : pending);
         }
     }
 

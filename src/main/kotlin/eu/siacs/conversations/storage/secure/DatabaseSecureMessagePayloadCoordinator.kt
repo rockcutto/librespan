@@ -168,10 +168,15 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     }
 
     /** Birth and PREPARED are inserted together. No caller supplies an existing Message UUID. */
-    internal fun beginOwnOriginal(room: Conversation): SecureMessagePayloadWriteSession {
+    internal fun beginOwnOriginal(room: Conversation): SecureMessagePayloadWriteSession =
+        beginOwnOriginal(Message(room, "", Message.ENCRYPTION_NONE))
+
+    private fun beginOwnOriginal(fresh: Message): SecureMessagePayloadWriteSession {
         requireLocalWorker()
+        val room = fresh.conversation as Conversation
         require(room.mode == Conversation.MODE_MULTI && room.accountUuid == room.account.uuid)
-        val fresh = Message(room, "", Message.ENCRYPTION_NONE)
+        require(!fresh.hasProtectedTextPayload() && !fresh.edited() &&
+            fresh.wireUuid == fresh.uuid && fresh.remoteMsgId == null)
         val context = SecureMessagePayloadContext(room.accountUuid, fresh.uuid)
         return beginWriteInternal(context, true, null, creatingLocalRow = true) { publication ->
             databaseBackend.prepareLocalRevision(publication, room.uuid, room.jid.asBareJid().toString(), OwnEditOpening.authorKey(room.account), fresh)
@@ -193,10 +198,17 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         IOException("Accepted SCS edit awaits finalization", cause)
 
     @Throws(IOException::class)
-    fun publishOwnRevision(base: OwnEditOpening.Base, body: String): SecureMessagePayloadReference {
+    fun publishOwnOriginal(message: Message): SecureMessagePayloadReference =
+        publishOwnText(message.bodyForSecurePublication) { beginOwnOriginal(message) }
+
+    @Throws(IOException::class)
+    fun publishOwnRevision(base: OwnEditOpening.Base, body: String): SecureMessagePayloadReference =
+        publishOwnText(body) { beginOwnRevision(base) }
+
+    private fun publishOwnText(body: String, begin: () -> SecureMessagePayloadWriteSession): SecureMessagePayloadReference {
         val bytes = SecureTextPayload.encodeUtf8(body)
         try {
-            val writer = beginOwnRevision(base)
+            val writer = begin()
             try {
                 writer.openPlaintextOutputStream().use { it.write(bytes) }
             } catch (failure: Exception) {
@@ -286,21 +298,31 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     }
 
     /** For an authenticated direct groupchat delivery on this account. No MAM outcome is emitted. */
-    fun bindOwnReflection(account: Account, room: Conversation, packet: Packet): LocalRevisionReplay {
+    @JvmOverloads
+    fun bindOwnReflection(account: Account, room: Conversation, packet: Packet, mamArchiveId: String? = null): LocalRevisionReplay {
         requireLocalWorker()
         val generation = privacyGeneration()
         if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
             return LocalRevisionReplay.UNAVAILABLE
         }
-        val echo = LocalRevisionEcho.from(account, room, packet) ?: return LocalRevisionReplay.INELIGIBLE
+        val echo = LocalRevisionEcho.from(account, room, packet, mamArchiveId) ?: return LocalRevisionReplay.INELIGIBLE
         val roomJid = room.jid.asBareJid().toString()
         val author = OwnEditOpening.authorKey(account)
         val initial = databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
             echo.target, echo.wire, echo.archive, null)
-        if (initial.outcome() != LocalRevisionReplay.VERIFY) return initial.outcome()
+        val verifyStale = initial.outcome() == LocalRevisionReplay.VERIFY_STALE
+        if (verifyStale && mamArchiveId == null) return LocalRevisionReplay.STALE
+        if (!verifyStale && initial.outcome() != LocalRevisionReplay.VERIFY) return initial.outcome()
         val ref = requireNotNull(initial.reference())
         val matches = try {
-            matchesLocalBody(ref, echo.body)
+            if (verifyStale) {
+                val head = store.find(ref.accountUuid, ref.contentId)
+                if (head == null || head.messageUuid != ref.messageUuid || head.namespace != ref.namespace ||
+                    head.accountUuid != ref.accountUuid || head.contentId != ref.contentId ||
+                    head.state != SecureContentState.COMMITTED) null else verifyEditObject(head)
+            } else {
+                matchesLocalBody(ref, echo.body)
+            }
         } catch (_: SecureTextPayloadTooLargeException) {
             false
         } catch (_: IOException) {
@@ -310,7 +332,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             // The head or retirement may have changed while opening the Store object.
             val current = databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
                 echo.target, echo.wire, echo.archive, null).outcome()
-            if (current != LocalRevisionReplay.VERIFY) return current
+            if (current != LocalRevisionReplay.VERIFY && current != LocalRevisionReplay.VERIFY_STALE) return current
             return if (matches == null) LocalRevisionReplay.UNAVAILABLE else LocalRevisionReplay.CONFLICT
         }
         if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {

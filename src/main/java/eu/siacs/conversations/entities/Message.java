@@ -848,6 +848,20 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         this.carbon = carbon;
     }
 
+    /** A detached, owned database row supplies metadata for the verified managed body. */
+    public synchronized boolean adoptManagedEditPresentation(Message persisted, String text,
+            SecureMessagePayloadReference reference, long generation) {
+        if (!uuid.equals(persisted.uuid) || !conversationUuid.equals(persisted.conversationUuid)
+                || moderated || retracted || deleted || persisted.moderated || persisted.retracted || persisted.deleted
+                || secureMessagePayloadMode != SecureMessagePayloadMode.PROTECTED
+                || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) return false;
+        setVerifiedEditPresentation(text, reference, generation);
+        if (verifiedEditReference != reference || verifiedEditGeneration != generation) return false;
+        edits = new ArrayList<>(persisted.edits);
+        serverMsgId = persisted.serverMsgId;
+        return true;
+    }
+
     public void putEdited(String edited, String serverMsgId) {
         final Edit edit = new Edit(edited, serverMsgId);
         if (this.edits.size() < 128 && !this.edits.contains(edit)) {

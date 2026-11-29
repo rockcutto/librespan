@@ -6909,6 +6909,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
     }
 
+    @Override
+    public boolean updateManagedOriginalDelivery(String account, String conversation, String message,
+            int status, String serverId, String roomId) {
+        return managedEditWrites && LocalRevisionPublication.updateOriginalDelivery(
+                getWritableDatabase(), account, conversation, message, status, serverId, roomId);
+    }
+
     @Override public boolean supportsLocalRevisions() { return managedEditWrites; }
 
     @Override public boolean prepareLocalRevision(SecureMessagePayloadPublicationRecord record,

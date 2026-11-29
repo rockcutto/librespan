@@ -1189,8 +1189,17 @@ public class MessageParser extends AbstractParser
 
             if (isTypeGroupChat) {
                 final var mucOptions = conversation.getMucOptions();
+                if (query != null && query.muc() && replace != null && replace.getId() != null) {
+                    final Boolean persisted = mXmppConnectionService.persistOwnArchivedEdit(
+                            account, conversation, packet, replace.getId(),
+                            query.getConversation() == conversation ? serverMsgId : null);
+                    if (persisted != null) {
+                        mamOutcome(mamResult, persisted);
+                        return;
+                    }
+                }
                 final boolean currentSelf = mucOptions.isSelf(counterpart);
-                if (currentSelf && query == null && !isForwarded && replace != null
+                if (query == null && !isForwarded && replace != null
                         && replace.getId() != null && mXmppConnectionService.consumeOwnMucEditReflection(
                             account, conversation, packet, replace.getId())) {
                     return;

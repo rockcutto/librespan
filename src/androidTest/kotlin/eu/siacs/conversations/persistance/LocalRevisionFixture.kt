@@ -45,11 +45,13 @@ internal object LocalRevisionFixture {
         assertFalse(initial.hasMessageForAccount("a", deletedId))
         assertFalse(initial.secureMessagePayloadPublications.any { it.publicationId == deletedAttempt.publicationId })
 
-        val birth = first.beginOwnOriginal(room)
-        val m = birth.context.messageUuid
-        birth.openPlaintextOutputStream().use { it.write("original".toByteArray()) }
+        val newMessage = Message(room, "original", Message.ENCRYPTION_NONE)
+        val m = newMessage.uuid
+        val original = first.publishOwnOriginal(newMessage)
+        assertEquals(m, original.messageUuid)
+        assertEquals(m, newMessage.wireUuid)
         assertFalse(initial.linkSecureMessagePayloadReference(SecureMessagePayloadReference("a", m, "alien")))
-        val original = birth.commitAndPublish()
+        assertTrue(initial.updateManagedOriginalDelivery("a", "room", m, Message.STATUS_SEND, "initial", "room-initial"))
         assertTrue(initial.isManagedEditTarget("a", "room", m))
         assertFalse(initial.allowsHistoricEdit("a", "room", m))
         assertFalse(initial.isManagedEditTarget("foreign", "room", m))
@@ -215,6 +217,9 @@ internal object LocalRevisionFixture {
         assertEquals(LocalRevisionReplay.STALE, restartedBackend.inspectLocalEcho(
             "a", "room", "r@example", "a@example.org", m, e2Wire, "archive-two", e2).outcome())
         assertEquals(LocalRevisionReplay.STALE, restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(LocalRevisionReplay.STALE_CONFIRMED,
+            restarted.bindOwnReflection(room.account, room, echo, "archive-one"))
+        assertEquals(e3, restartedBackend.findSecureMessagePayloadReference("a", m))
         sid.setAttribute("id", "other")
         assertEquals(LocalRevisionReplay.CONFLICT, restarted.bindOwnReflection(room.account, room, echo))
         echo.getOnlyExtension(OriginId::class.java).setAttribute("id", "unknown-wire")
@@ -248,12 +253,18 @@ internal object LocalRevisionFixture {
         assertTrue(finalBackend.getPendingLocalEdits("wrong", "room", "").isEmpty())
         assertTrue(finalBackend.getPendingLocalEdits("a", "room", m).isEmpty())
         assertNull(finalCoordinator.readPendingOwnRevision(room, e2, generation))
-        assertEquals("edit three", finalCoordinator.readPendingOwnRevision(room, e3, generation))
+        val currentText = requireNotNull(finalCoordinator.readPendingOwnRevision(room, e3, generation))
+        assertEquals("edit three", currentText)
+        val persistedEdit = finalBackend.getMessagesByLocalUuids(room, listOf(m)).single()
+        assertTrue(row.adoptManagedEditPresentation(persistedEdit, currentText, e3, generation))
+        assertTrue(row.edited())
+        assertEquals(e3, requireNotNull(row.openOwnEdit()).base().previous())
         privacy.invalidatePresentationForPrivacy()
         try {
             assertThrows(java.io.IOException::class.java) {
                 finalCoordinator.readPendingOwnRevision(room, e3, generation)
             }
+            assertFalse(row.adoptManagedEditPresentation(persistedEdit, currentText, e3, generation))
         } finally {
             privacy.onPublicationPrivacyRestored()
         }
@@ -269,8 +280,12 @@ internal object LocalRevisionFixture {
         assertEquals(e3, finalBackend.findSecureMessagePayloadReference("a", m))
         echo.getOnlyExtension(OriginId::class.java).setAttribute("id", e3Wire)
         echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("edit three")
+        echo.getChildren().remove(sid)
+        assertEquals(LocalRevisionReplay.BOUND,
+            finalCoordinator.bindOwnReflection(room.account, room, echo, "archive-three"))
+        assertTrue(finalBackend.getPendingLocalEdits("a", "room", "").isEmpty())
+        echo.addExtension(sid)
         sid.setAttribute("id", "archive-three")
-        assertEquals(LocalRevisionReplay.BOUND, finalCoordinator.bindOwnReflection(room.account, room, echo))
         val reopenedCoordinator = DatabaseSecureMessagePayloadCoordinator(
             RuntimeSecureContentStore(context, registry), reopen.get())
         assertEquals(LocalRevisionReplay.DUPLICATE, reopenedCoordinator.bindOwnReflection(room.account, room, echo))

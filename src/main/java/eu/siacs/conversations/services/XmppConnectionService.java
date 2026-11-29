@@ -482,7 +482,7 @@ public class XmppConnectionService extends Service {
                             if (message != null) {
                                 message.setStatus(Message.STATUS_SEND);
                                 message.setErrorMessage(null);
-                                databaseBackend.updateMessage(message, false);
+                                if (!persistManagedOriginalDelivery(message)) databaseBackend.updateMessage(message, false);
                                 markTimelineChanged(message);
                                 return true;
                             }
@@ -1108,6 +1108,25 @@ public class XmppConnectionService extends Service {
                         || message.getType() == Message.TYPE_PRIVATE);
     }
 
+    private static boolean shouldPublishManagedOriginal(Message message, boolean resend) {
+        return Config.SCS_OWN_MUC_EDIT_WRITER && !resend && !message.edited()
+                && !message.hasProtectedTextPayload() && !message.isCarbon()
+                && message.getEncryption() == Message.ENCRYPTION_NONE && message.getType() == Message.TYPE_TEXT
+                && message.getPayloads().isEmpty() && message.getRemoteMsgId() == null
+                && message.getUuid().equals(message.getWireUuid())
+                && message.getConversation() instanceof Conversation room && isRootMucConversation(room)
+                && room.getJid().asBareJid().equals(message.getCounterpart());
+    }
+
+    private boolean persistManagedOriginalDelivery(Message message) {
+        if (!Config.SCS_OWN_MUC_EDIT_WRITER || !message.hasProtectedTextPayload()
+                || !(message.getConversation() instanceof Conversation room)
+                || !isRootMucConversation(room) || message.edited()
+                || android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return false;
+        return databaseBackend.updateManagedOriginalDelivery(room.getAccount().getUuid(), room.getUuid(),
+                message.getUuid(), message.getStatus(), message.getServerMsgId(), message.getRoomStanzaId());
+    }
+
     private boolean prepareProtectedTextForSend(final Message message, final boolean resend) {
         if (!isProtectedTextCandidate(message)) {
             return true;
@@ -1139,7 +1158,25 @@ public class XmppConnectionService extends Service {
                         publishedInThisCall = true;
                     }
                 } else if (!resend) {
-                    repository.publishInitial(message);
+                    if (shouldPublishManagedOriginal(message, false)) {
+                        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                                || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator managed)) {
+                            return false;
+                        }
+                        try {
+                            managed.publishOwnOriginal(message);
+                        } catch (IOException | RuntimeException failure) {
+                            final var mode = databaseBackend.getSecureMessagePayloadMode(
+                                    message.getConversation().getAccount().getUuid(), message.getUuid());
+                            message.setSecureMessagePayloadMode(
+                                    mode == null ? SecureMessagePayloadMode.UNAVAILABLE : mode);
+                            throw failure;
+                        }
+                        message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                        if (!repository.hydrate(message)) return false;
+                    } else {
+                        repository.publishInitial(message);
+                    }
                     publishedInThisCall = true;
                 } else {
                     // Historical unclassified messages retain their legacy retry semantics.
@@ -1170,11 +1207,16 @@ public class XmppConnectionService extends Service {
     }
 
     private static final class QueuedOwnEdit {
+        final Conversation room;
         final XmppConnection connection;
         final long attempt;
-        QueuedOwnEdit(XmppConnection connection, long attempt) {
+        final String wire;
+
+        QueuedOwnEdit(Conversation room, XmppConnection connection, long attempt, String wire) {
+            this.room = room;
             this.connection = connection;
             this.attempt = attempt;
+            this.wire = wire;
         }
     }
 
@@ -1194,17 +1236,49 @@ public class XmppConnectionService extends Service {
         final var packet = mMessageGenerator.generateChat(transport);
         return coordinator.submitOwnTransmission(room, reference, packet, generation, () -> {
             if (!canSendOwnMucEdit(room, connection, generation)) return false;
-            final var token = new QueuedOwnEdit(connection, attempt);
+            final String wire = packet.getId();
+            final var token = new QueuedOwnEdit(room, connection, attempt, wire);
             final var owner = queuedOwnEdits.compute(target, (key, previous) ->
                     previous != null && previous.connection == connection && previous.attempt == attempt
                             ? previous : token);
             if (owner != token) return false;
             final boolean submitted = connection.sendDurableEdit(packet, target, attempt,
-                    () -> queuedOwnEdits.remove(target, token)
-                            && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation));
+                    () -> admitQueuedOwnEdit(token, reference, generation));
             if (!submitted) queuedOwnEdits.remove(target, token);
             return submitted;
         });
+    }
+
+    /** TagWriter worker. Recheck durable ownership after the stanza has waited in memory. */
+    private boolean admitQueuedOwnEdit(QueuedOwnEdit token, SecureMessagePayloadReference reference,
+                                       long generation) {
+        final Conversation room = token.room;
+        final String target = reference.getMessageUuid();
+        try {
+            if (queuedOwnEdits.get(target) != token || !canSendOwnMucEdit(room, token.connection, generation)
+                    || !token.connection.ownsDurableEditTransport(token.attempt)
+                    || !token.wire.equals(databaseBackend.pendingLocalEditWireId(reference, room.getUuid(),
+                            room.getJid().asBareJid().toString(), OwnEditOpening.authorKey(room.getAccount())))
+                    || !canSendOwnMucEdit(room, token.connection, generation)
+                    || !token.connection.ownsDurableEditTransport(token.attempt)) return false;
+            if (token.connection.shouldRetryDurableEdit(target, token.wire, token.attempt)) {
+                internalPingExecutor.schedule(() -> {
+                    if (canSendOwnMucEdit(room, token.connection, generation)
+                            && token.connection.ownsDurableEditTransport(token.attempt)
+                            && token.connection.shouldRetryDurableEdit(target, token.wire, token.attempt)) {
+                        scheduleOwnEditDelivery(room);
+                    }
+                }, XmppConnection.DURABLE_EDIT_REFLECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            }
+            return token.connection.ownsDurableEditTransport(token.attempt)
+                    && canSendOwnMucEdit(room, token.connection, generation)
+                    && queuedOwnEdits.remove(target, token)
+                    && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation);
+        } catch (RuntimeException unavailable) {
+            return false;
+        } finally {
+            queuedOwnEdits.remove(target, token);
+        }
     }
 
     public void scheduleOwnEditDeliveryAfterResume(final Account account) {
@@ -1242,6 +1316,7 @@ public class XmppConnectionService extends Service {
                             || !canSendOwnMucEdit(room, connection, generation)) return;
                     after = reference.getMessageUuid();
                     try {
+                        refreshOwnManagedEdit(coordinator, room, reference, generation);
                         sendAcceptedOwnEdit(coordinator, room, reference, connection, generation);
                     } catch (IOException | RuntimeException unavailable) {
                         // Keep the receipt pending. One unavailable object must not block its room.
@@ -1287,19 +1362,12 @@ public class XmppConnectionService extends Service {
             queuedOwnEdits.remove(displayed.getUuid());
             final var reference = coordinator.publishOwnRevision(base, text);
             accepted = true;
+            refreshOwnManagedEdit(coordinator, room, reference, generation);
             if (!sendAcceptedOwnEdit(coordinator, room, reference, connection, generation)) {
                 scheduleOwnEditDelivery(room);
                 return OwnEditOutcome.ACCEPTED_PENDING;
             }
             submitted = true;
-            final var repository = getSecureMessageTextRepository();
-            if (repository != null && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
-                    && displayed == room.findMessageWithUuid(displayed.getUuid()) && repository.hydrate(displayed)) {
-                displayed.putEdited(displayed.getUuid(), displayed.getServerMsgId());
-                displayed.setServerMsgId(null);
-                markTimelineChanged(displayed);
-                updateConversationUi();
-            }
             return OwnEditOutcome.SUBMITTED;
         } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization ex) {
             scheduleOwnEditDelivery(room);
@@ -1313,7 +1381,9 @@ public class XmppConnectionService extends Service {
 
     private boolean canSendOwnMucEdit(final Conversation room, final XmppConnection connection, final long generation) {
         final Account account = room.getAccount();
-        return connection != null && account.getXmppConnection() == connection && account.isOnlineAndConnected()
+        return !destroyed && connection != null && account.getXmppConnection() == connection
+                && account.isConnectionEnabled() && account.isOnlineAndConnected()
+                && !hasPendingOwnEditRoomLeave(account, room)
                 && isSecureContentAccountAvailableForMutation(account)
                 && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
                 && room.getStatus() == Conversation.STATUS_AVAILABLE
@@ -1322,25 +1392,86 @@ public class XmppConnectionService extends Service {
                 && room.getMucOptions().occupantId() && room.getMucOptions().hasFeature(Namespace.STANZA_IDS);
     }
 
-    /** Invoked only for a direct own groupchat reflection on the XMPP parser worker. */
+    private static boolean hasPendingOwnEditRoomLeave(Account account, Conversation room) {
+        synchronized (account.pendingConferenceLeaves) {
+            return account.pendingConferenceLeaves.contains(room);
+        }
+    }
+
+    private void refreshOwnManagedEdit(DatabaseSecureMessagePayloadCoordinator coordinator, Conversation room,
+            SecureMessagePayloadReference reference, long generation) {
+        final String target = reference.getMessageUuid();
+        final Message resident = room.findMessageWithUuid(target);
+        if (resident == null || resident.isDeleted()
+                || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) return;
+        try {
+            final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(target));
+            if (rows.size() != 1) return;
+            final String body = coordinator.readPendingOwnRevision(room, reference, generation);
+            if (body != null && room.findMessageWithUuid(target) == resident
+                    && reference.equals(databaseBackend.findSecureMessagePayloadReference(reference.getAccountUuid(), target))
+                    && resident.adoptManagedEditPresentation(rows.get(0), body, reference, generation)) {
+                markTimelineChanged(resident);
+                updateConversationUi();
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            // A later recovery or regular history load can restore the accepted row.
+        }
+    }
+
+    /** Null delegates to historical MAM. Managed outcomes are synchronous on the parser worker. */
+    @Nullable
+    public Boolean persistOwnArchivedEdit(final Account account, final Conversation room,
+            final im.conversations.android.xmpp.model.stanza.Message packet, final String target,
+            final String archiveId) {
+        if (!Config.SCS_OWN_MUC_EDIT_WRITER || !isRootMucConversation(room)) return null;
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return false;
+        try {
+            if (!databaseBackend.isManagedEditTarget(account.getUuid(), room.getUuid(), target)) return null;
+            if (archiveId == null || archiveId.isBlank()
+                    || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator managed)) {
+                return false;
+            }
+            final var outcome = managed.bindOwnReflection(account, room, packet, archiveId);
+            if (outcome == LocalRevisionReplay.BOUND || outcome == LocalRevisionReplay.DUPLICATE) {
+                completeOwnEditReflection(account, room, packet, target);
+                return true;
+            }
+            return outcome == LocalRevisionReplay.STALE_CONFIRMED;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    /** Intercept a direct correction targeting a managed row before legacy body mutation. */
     public boolean consumeOwnMucEditReflection(final Account account, final Conversation room,
             final im.conversations.android.xmpp.model.stanza.Message packet, final String target) {
         if (!Config.SCS_OWN_MUC_EDIT_WRITER || !isRootMucConversation(room)) return false;
         if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return true;
         try {
+            if (!databaseBackend.isManagedEditTarget(account.getUuid(), room.getUuid(), target)) return false;
             final var coordinator = getSecureMessagePayloadCoordinator();
-            final var outcome = coordinator instanceof DatabaseSecureMessagePayloadCoordinator managed
-                    ? managed.bindOwnReflection(account, room, packet) : LocalRevisionReplay.UNAVAILABLE;
-            if (outcome == LocalRevisionReplay.BOUND || outcome == LocalRevisionReplay.DUPLICATE) {
-                final var origin = packet.getOnlyExtension(OriginId.class);
-                final String wire = origin == null ? packet.getId() : origin.getId();
-                final var connection = account.getXmppConnection();
-                if (wire != null && connection != null) connection.acknowledgeDurableEdit(target, wire);
+            if (coordinator instanceof DatabaseSecureMessagePayloadCoordinator managed) {
+                final var outcome = managed.bindOwnReflection(account, room, packet);
+                if (outcome == LocalRevisionReplay.BOUND || outcome == LocalRevisionReplay.DUPLICATE) {
+                    completeOwnEditReflection(account, room, packet, target);
+                }
             }
-            if (outcome != LocalRevisionReplay.UNKNOWN && outcome != LocalRevisionReplay.INELIGIBLE) return true;
-            return databaseBackend.isManagedEditTarget(account.getUuid(), room.getUuid(), target);
+            return true;
         } catch (RuntimeException unavailable) {
             return true;
+        }
+    }
+
+    private void completeOwnEditReflection(Account account, Conversation room,
+            im.conversations.android.xmpp.model.stanza.Message packet, String target) {
+        final var origin = packet.getOnlyExtension(OriginId.class);
+        final String wire = origin == null ? packet.getId() : origin.getId();
+        final var connection = account.getXmppConnection();
+        if (wire != null && connection != null) {
+            queuedOwnEdits.computeIfPresent(target, (key, pending) ->
+                    pending.room == room && pending.wire.equals(wire) ? null : pending);
+            connection.acknowledgeDurableEdit(target, wire);
         }
     }
 
@@ -3725,6 +3856,11 @@ public class XmppConnectionService extends Service {
             final boolean delay,
             final boolean forceP2P,
             final boolean holdForMediaTransport) {
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                && shouldPublishManagedOriginal(message, resend) && isProtectedTextCandidate(message)) {
+            secureTextSendExecutor.execute(() -> sendMessage(message, resend, delay, forceP2P, holdForMediaTransport));
+            return;
+        }
         final Account account = message.getConversation().getAccount();
         if (account.setShowErrorNotification(true)) {
             databaseBackend.updateAccount(account);
@@ -3943,6 +4079,8 @@ public class XmppConnectionService extends Service {
         if (mucMessage) {
             message.setCounterpart(conversation.getMucOptions().getSelf().getFullJid());
         }
+
+        if (!resend && packet != null) persistManagedOriginalDelivery(message);
 
         if (resend) {
             if (packet != null && addToConversation) {
@@ -8996,6 +9134,7 @@ public class XmppConnectionService extends Service {
                 continue;
             }
             targets.add(message);
+            if (Config.SCS_OWN_MUC_EDIT_WRITER) queuedOwnEdits.remove(message.getUuid());
             releasedDeferredMediaCaptions.remove(message.getUuid());
         }
         if (targets.isEmpty()) {
@@ -9391,6 +9530,9 @@ public class XmppConnectionService extends Service {
     }
 
     private void leaveMuc(Conversation conversation, boolean now) {
+        if (Config.SCS_OWN_MUC_EDIT_WRITER) {
+            queuedOwnEdits.entrySet().removeIf(entry -> entry.getValue().room == conversation);
+        }
         synchronized (conversation) {
             synchronized (pendingMucCatchups) {
                 PendingMucCatchup pending = pendingMucCatchups.remove(conversation);
@@ -11012,6 +11154,15 @@ public class XmppConnectionService extends Service {
             final Message message = conversation.findSentMessageWithUuid(uuid);
 
             if (message != null) {
+                if (Config.SCS_OWN_MUC_EDIT_WRITER && isRootMucConversation(conversation)
+                        && message.hasProtectedTextPayload()
+                        && databaseBackend.isManagedEditTarget(conversation.getAccount().getUuid(),
+                                conversation.getUuid(), message.getUuid())) {
+                    if (message.edited()) return true;
+                    if (message.getServerMsgId() == null) message.setServerMsgId(serverMessageId);
+                    markMessage(message, status);
+                    return true;
+                }
                 if (message.getServerMsgId() == null) {
                     message.setServerMsgId(serverMessageId);
                 }
@@ -11068,7 +11219,7 @@ public class XmppConnectionService extends Service {
             releasedDeferredMediaCaptions.remove(message.getUuid());
         }
         final long __uiSql = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGE_SQL_UPDATE);
-        try { databaseBackend.updateMessage(message, includeBody); }
+        try { if (!persistManagedOriginalDelivery(message)) databaseBackend.updateMessage(message, includeBody); }
         finally { UiPerformanceDiagnostics.end(__uiSql); }
         markTimelineChanged(message);
         updateConversationUi();

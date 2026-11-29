@@ -121,6 +121,7 @@ final class LocalRevisionPublication {
                     return false;
                 ContentValues row = fresh.getContentValues();
                 row.put(Message.BODY, "");
+                row.put(Message.STATUS, Message.STATUS_WAITING);
                 db.insertOrThrow(Message.TABLENAME, null, row);
                 ContentValues mode = new ContentValues();
                 mode.put("account_uuid", a);
@@ -282,6 +283,23 @@ final class LocalRevisionPublication {
         return result;
     }
 
+    /** Keep the original's delivery state without writing a resident body or edit snapshot. */
+    static boolean updateOriginalDelivery(SQLiteDatabase db, String account, String conversation, String uuid,
+                                          int status, String serverId, String roomId) {
+        if (status <= Message.STATUS_RECEIVED) return false;
+        ContentValues values = new ContentValues();
+        values.put(Message.STATUS, status);
+        if (serverId != null) values.put(Message.SERVER_MSG_ID, serverId);
+        if (roomId != null) values.put(Message.ROOM_STANZA_ID, roomId);
+        return db.update(Message.TABLENAME, values, "uuid=? AND conversationUuid=? AND retracted=0 AND moderated=0"
+                + " AND coalesce(deleted,0)=0 AND EXISTS (SELECT 1 FROM secure_message_payload_reference r"
+                + " JOIN conversations c ON c.accountUuid=r.account_uuid WHERE c.uuid=messages.conversationUuid"
+                + " AND r.account_uuid=? AND r.message_uuid=messages.uuid AND substr(r.edit_basis,1,?)=?)"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement t"
+                + " WHERE t.account_uuid=? AND t.message_uuid=messages.uuid)",
+                new String[]{uuid, conversation, account, Integer.toString(PREFIX.length()), PREFIX, account}) == 1;
+    }
+
     /** Exact committed revision only. This is also the ID for a retry after process death. */
     static String currentWire(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv, String room, String author,
                               boolean pendingOnly) {
@@ -338,8 +356,20 @@ final class LocalRevisionPublication {
                 }
                 String head = current.getString(0);
                 if (!content.equals(head)) {
-                    return predecessor(db, account, target, head, conv, room, author)
-                            ? LocalRevisionReplay.STALE.result() : LocalRevisionReplay.UNAVAILABLE.result();
+                    if (!predecessor(db, account, target, head, conv, room, author)) {
+                        return LocalRevisionReplay.UNAVAILABLE.result();
+                    }
+                    if (boundArchive == null) return LocalRevisionReplay.STALE.result();
+                    var currentReference = new SecureMessagePayloadReference(account, target, head,
+                            SecureMessagePayloadContext.NAMESPACE);
+                    if (currentWire(db, currentReference, conv, room, author, false) == null) {
+                        return LocalRevisionReplay.UNAVAILABLE.result();
+                    }
+                    if (verified == null) {
+                        return new LocalRevisionReplay.Result(LocalRevisionReplay.VERIFY_STALE, currentReference);
+                    }
+                    return verified.equals(currentReference) ? LocalRevisionReplay.STALE_CONFIRMED.result()
+                            : LocalRevisionReplay.STALE.result();
                 }
             }
             var reference = new SecureMessagePayloadReference(account, target, content,
