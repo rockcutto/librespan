@@ -6917,8 +6917,22 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 record, conversation, room, author, fresh);
     }
 
+    @Override
+    public List<SecureMessagePayloadReference> getPendingLocalEdits(
+            String account, String conversation, String afterMessage) {
+        return managedEditWrites ? LocalRevisionPublication.pending(
+                getReadableDatabase(), account, conversation, afterMessage) : List.of();
+    }
+
+    @Override
+    public String pendingLocalEditWireId(SecureMessagePayloadReference ref, String conversation,
+                                        String room, String author) {
+        return managedEditWrites ? LocalRevisionPublication.currentWire(
+                getReadableDatabase(), ref, conversation, room, author, true) : null;
+    }
+
     @Override public String currentLocalWireId(SecureMessagePayloadReference ref, String conversation, String room, String author) {
-        return managedEditWrites ? LocalRevisionPublication.currentWire(getReadableDatabase(), ref, conversation, room, author) : null;
+        return managedEditWrites ? LocalRevisionPublication.currentWire(getReadableDatabase(), ref, conversation, room, author, false) : null;
     }
 
     @Override

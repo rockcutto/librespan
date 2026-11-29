@@ -264,8 +264,27 @@ final class LocalRevisionPublication {
         }
     }
 
+    /** Accepted current revisions awaiting confirmed room reflection. The queue stores no body. */
+    static java.util.List<SecureMessagePayloadReference> pending(
+            SQLiteDatabase db, String account, String conversation, String afterMessage) {
+        String sql = "SELECT e.message_uuid,e.content_id FROM " + RECEIPT + " e JOIN " + REFERENCE
+                + " r ON r.account_uuid=e.account_uuid AND r.message_uuid=e.message_uuid AND r.content_id=e.content_id"
+                + " WHERE e.account_uuid=? AND e.conversation_uuid=? AND e.message_uuid>?"
+                + " AND r.edit_basis='edit' AND e.author_kind='local' AND e.archive_id IS NULL"
+                + " ORDER BY e.message_uuid LIMIT 32";
+        var result = new java.util.ArrayList<SecureMessagePayloadReference>();
+        try (Cursor c = db.rawQuery(sql, new String[]{account, conversation, afterMessage})) {
+            while (c.moveToNext()) {
+                result.add(new SecureMessagePayloadReference(account, c.getString(0), c.getString(1),
+                        SecureMessagePayloadContext.NAMESPACE));
+            }
+        }
+        return result;
+    }
+
     /** Exact committed revision only. This is also the ID for a retry after process death. */
-    static String currentWire(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv, String room, String author) {
+    static String currentWire(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv, String room, String author,
+                              boolean pendingOnly) {
         String sql = "SELECT e.wire_id FROM " + RECEIPT + " e JOIN " + REFERENCE
                 + " r ON e.account_uuid=r.account_uuid AND e.message_uuid=r.message_uuid AND e.content_id=r.content_id"
                 + " JOIN messages m ON m.uuid=r.message_uuid JOIN conversations c ON c.uuid=m.conversationUuid"
@@ -277,7 +296,7 @@ final class LocalRevisionPublication {
                 + " p WHERE p.account_uuid=e.account_uuid AND p.message_uuid=m.uuid)"
                 + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement t"
                 + " WHERE t.account_uuid=e.account_uuid AND t.message_uuid=m.uuid)";
-        try (Cursor c = db.rawQuery(sql, new String[]{ref.getAccountUuid(), conv, room, room,
+        try (Cursor c = db.rawQuery(sql + (pendingOnly ? " AND e.archive_id IS NULL" : ""), new String[]{ref.getAccountUuid(), conv, room, room,
                 ref.getMessageUuid(), room, ref.getContentId(), author})) {
             return c.moveToFirst() ? c.getString(0) : null;
         }
@@ -325,7 +344,7 @@ final class LocalRevisionPublication {
             }
             var reference = new SecureMessagePayloadReference(account, target, content,
                     SecureMessagePayloadContext.NAMESPACE);
-            if (!wire.equals(currentWire(db, reference, conv, room, author))) {
+            if (!wire.equals(currentWire(db, reference, conv, room, author, false))) {
                 return LocalRevisionReplay.UNAVAILABLE.result();
             }
             if (verified == null) {

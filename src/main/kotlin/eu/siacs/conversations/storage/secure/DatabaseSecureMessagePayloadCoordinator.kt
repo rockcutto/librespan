@@ -213,8 +213,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
-    /** Assign the durable wire ID to an exclusively owned, generated packet before transport.
-     * Called again on reconstruction; SM resume itself keeps the already-built stanza. */
+    /** Assign the durable wire ID to an exclusively owned, generated packet. */
     fun prepareOwnTransmission(room: Conversation, ref: SecureMessagePayloadReference,
         packet: Packet): Boolean {
         requireLocalWorker()
@@ -228,12 +227,49 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         val body = packet.body ?: return false
         if (origins.size > 1 || body.count != 1 || body.content.isNullOrEmpty()) return false
         val author = OwnEditOpening.authorKey(room.account)
-        val wire = databaseBackend.currentLocalWireId(ref, room.uuid, bare.toString(), author) ?: return false
+        val wire = databaseBackend.pendingLocalEditWireId(ref, room.uuid, bare.toString(), author) ?: return false
         if (matchesLocalBody(ref, body.content) != true ||
-            wire != databaseBackend.currentLocalWireId(ref, room.uuid, bare.toString(), author)) return false
+            wire != databaseBackend.pendingLocalEditWireId(ref, room.uuid, bare.toString(), author)) return false
         packet.id = wire
         origins.singleOrNull()?.setAttribute("id", wire)
         return true
+    }
+
+    /** Rebuild a correction exclusively from its accepted SCS object on the send worker. */
+    @Throws(IOException::class)
+    fun readPendingOwnRevision(room: Conversation, ref: SecureMessagePayloadReference, generation: Long): String? {
+        requireLocalWorker()
+        requireEditAccess(generation)
+        val author = OwnEditOpening.authorKey(room.account)
+        if (databaseBackend.pendingLocalEditWireId(ref, room.uuid, room.jid.asBareJid().toString(), author) == null) {
+            return null
+        }
+        return open(ref).use { session ->
+            val bytes = ByteArray(MAXIMUM_TEXT_BYTES + 1)
+            try {
+                val count = session.openPlaintextInputStream().use { input ->
+                    var read = 0
+                    while (read < bytes.size) {
+                        requireEditAccess(generation)
+                        val next = input.read(bytes, read, bytes.size - read)
+                        if (next < 0) break
+                        if (next == 0) throw IOException("Protected edit read did not progress")
+                        read += next
+                    }
+                    read
+                }
+                if (count > MAXIMUM_TEXT_BYTES) throw IOException("Protected edit exceeds limit")
+                val verified = session.verifyTerminal()
+                if (verified.accountUuid != ref.accountUuid || verified.messageUuid != ref.messageUuid ||
+                    verified.contentId != ref.contentId || verified.namespace != ref.namespace ||
+                    verified.state != SecureContentState.COMMITTED) return null
+                requireEditAccess(generation)
+                StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes, 0, count)).toString()
+            } finally {
+                bytes.fill(0)
+            }
+        }
     }
 
     /** Admit the exact current revision on the worker before handing it to transport. */

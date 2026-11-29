@@ -164,6 +164,13 @@ public class XmppConnection implements Runnable {
     private final HashMap<Jid, ServiceDiscoveryResult> disco = new HashMap<>();
     private final HashMap<String, Jid> commands = new HashMap<>();
     private final SparseArray<Stanza> mStanzaQueue = new SparseArray<>();
+    // Managed corrections participate in SM counts, but their retry source is the SCS receipt.
+    // All three fields are guarded by mStanzaQueue.
+    private final java.util.Set<Stanza> managedEditStanzas =
+            java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>());
+    private final java.util.Map<String, String> submittedManagedEdits = new java.util.HashMap<>();
+    private long managedEditAttempt = -1;
+    private volatile long managedEditReadyAttempt = -1;
     private final Hashtable<String, Pair<Iq, Pair<Consumer<Iq>, ScheduledFuture>>> packetCallbacks =
             new Hashtable<>();
     private final Set<OnAdvancedStreamFeaturesLoaded> advancedStreamFeaturesLoadedListeners =
@@ -1353,6 +1360,7 @@ public class XmppConnection implements Runnable {
             resetStreamId();
             throw new StateChangingException(Account.State.INCOMPATIBLE_SERVER);
         }
+        managedEditReadyAttempt = -1;
         this.inSmacksSession = true;
         this.isBound = true;
         lastPacketReceived = SystemClock.elapsedRealtime();
@@ -1379,9 +1387,11 @@ public class XmppConnection implements Runnable {
             }
             acknowledgedMessages = acknowledgeStanzaUpTo(serverCount);
             for (int i = 0; i < this.mStanzaQueue.size(); ++i) {
-                failedStanzas.add(mStanzaQueue.valueAt(i));
+                final Stanza stanza = mStanzaQueue.valueAt(i);
+                if (!managedEditStanzas.contains(stanza)) failedStanzas.add(stanza);
             }
             mStanzaQueue.clear();
+            submittedManagedEdits.clear();
         }
         if (acknowledgedMessages) {
             mXmppConnectionService.updateConversationUi();
@@ -1414,6 +1424,7 @@ public class XmppConnection implements Runnable {
         } else {
             changeStatusToOnline();
         }
+        mXmppConnectionService.scheduleOwnEditDeliveryAfterResume(account);
     }
 
     private void changeStatusToOnline() {
@@ -1431,6 +1442,7 @@ public class XmppConnection implements Runnable {
                 return;
             }
             generation = connectionAttemptGeneration;
+            managedEditReadyAttempt = generation;
             notifyOnline = account.getStatus() != Account.State.ONLINE;
             if (notifyOnline) {
                 attempt = 0;
@@ -1496,7 +1508,7 @@ public class XmppConnection implements Runnable {
                 }
                 final Stanza stanza = mStanzaQueue.valueAt(i);
                 if (stanza instanceof im.conversations.android.xmpp.model.stanza.Message packet
-                        && acknowledgedListener != null) {
+                        && acknowledgedListener != null && !managedEditStanzas.contains(stanza)) {
                     final String id = packet.getId();
                     final Jid to = packet.getTo();
                     if (id != null && to != null) {
@@ -2931,7 +2943,8 @@ public class XmppConnection implements Runnable {
         synchronized (this.mStanzaQueue) {
             for (int i = 0; i < mStanzaQueue.size(); ++i) {
                 final Stanza stanza = mStanzaQueue.valueAt(i);
-                if (stanza instanceof im.conversations.android.xmpp.model.stanza.Message packet) {
+                if (stanza instanceof im.conversations.android.xmpp.model.stanza.Message packet
+                        && !managedEditStanzas.contains(stanza)) {
                     final String id = packet.getId();
                     final Jid to = packet.getTo();
                     mXmppConnectionService.markMessage(
@@ -3052,6 +3065,41 @@ public class XmppConnection implements Runnable {
         this.sendPacket(packet);
     }
 
+    public synchronized boolean sendDurableEdit(
+            im.conversations.android.xmpp.model.stanza.Message packet, String target,
+            long attempt, java.util.function.BooleanSupplier admit) {
+        if (!isBound || account.getXmppConnection() != this || !account.isOnlineAndConnected()
+                || !isCurrentTransportAlive() || attempt != managedEditReadyAttempt || attempt != connectionAttemptGeneration
+                || stanzasSent == Integer.MAX_VALUE) return false;
+        synchronized (mStanzaQueue) {
+            if (managedEditAttempt != attempt) {
+                submittedManagedEdits.clear();
+                managedEditAttempt = attempt;
+            }
+            if (packet.getId().equals(submittedManagedEdits.get(target))) return false;
+            submittedManagedEdits.put(target, packet.getId());
+            // SM needs the count, not a retained copy of the protected body.
+            final var counted = new im.conversations.android.xmpp.model.stanza.Message();
+            counted.setId(packet.getId());
+            managedEditStanzas.add(counted);
+            final Socket streamSocket = socket;
+            sendPacket(packet, false, counted, admit, () -> {
+                try {
+                    streamSocket.close();
+                } catch (IOException ignored) {
+                    // The disconnected stream will be recovered by the normal XMPP lifecycle.
+                }
+            });
+            return true;
+        }
+    }
+
+    public void acknowledgeDurableEdit(String target, String wire) {
+        synchronized (mStanzaQueue) {
+            submittedManagedEdits.remove(target, wire);
+        }
+    }
+
     public void sendPresencePacket(final Presence packet) {
         this.sendPacket(packet);
     }
@@ -3061,6 +3109,11 @@ public class XmppConnection implements Runnable {
     }
 
     private synchronized void sendPacket(final StreamElement packet, final boolean force) {
+        sendPacket(packet, force, packet instanceof Stanza stanza ? stanza : null, null, null);
+    }
+
+    private void sendPacket(final StreamElement packet, final boolean force, final Stanza counted,
+            java.util.function.BooleanSupplier admit, Runnable closeStream) {
         if (stanzasSent == Integer.MAX_VALUE) {
             resetStreamId();
             disconnect(true);
@@ -3068,7 +3121,8 @@ public class XmppConnection implements Runnable {
         }
         synchronized (this.mStanzaQueue) {
             if (force || isBound) {
-                tagWriter.writeStanzaAsync(packet);
+                if (admit == null) tagWriter.writeStanzaAsync(packet);
+                else tagWriter.writeStanzaAsync(packet, admit, closeStream);
             } else {
                 Log.d(
                         Config.LOGTAG,
@@ -3076,7 +3130,7 @@ public class XmppConnection implements Runnable {
                                 + " do not write stanza to unbound stream "
                                 + eu.siacs.conversations.xml.SecretStanzaLog.forLog(packet));
             }
-            if (packet instanceof Stanza stanza) {
+            if (counted != null) {
                 if (this.mStanzaQueue.size() != 0) {
                     int currentHighestKey = this.mStanzaQueue.keyAt(this.mStanzaQueue.size() - 1);
                     if (currentHighestKey != stanzasSent) {
@@ -3094,9 +3148,9 @@ public class XmppConnection implements Runnable {
                                     + " as #"
                                     + stanzasSent);
                 }
-                this.mStanzaQueue.append(stanzasSent, stanza);
-                if (stanza instanceof im.conversations.android.xmpp.model.stanza.Message
-                        && stanza.getId() != null
+                this.mStanzaQueue.append(stanzasSent, counted);
+                if (counted instanceof im.conversations.android.xmpp.model.stanza.Message
+                        && counted.getId() != null
                         && inSmacksSession) {
                     if (Config.EXTENDED_SM_LOGGING) {
                         Log.d(

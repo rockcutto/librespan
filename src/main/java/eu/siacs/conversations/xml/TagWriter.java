@@ -17,10 +17,12 @@ import im.conversations.android.xmpp.model.StreamElement;
 public class TagWriter {
 
     private OutputStreamWriter outputStream;
-    private boolean finished = false;
+    private volatile boolean finished = false;
 
-    private final LinkedBlockingQueue<StreamElement> writeQueue = new LinkedBlockingQueue<>();
-    private CountDownLatch stanzaWriterCountDownLatch = null;
+    private record QueuedStanza(StreamElement stanza, java.util.function.BooleanSupplier admit,
+                                Runnable closeStream) {}
+    private final LinkedBlockingQueue<QueuedStanza> writeQueue = new LinkedBlockingQueue<>();
+    private volatile CountDownLatch stanzaWriterCountDownLatch = null;
 
     private final Thread asyncStanzaWriter = new Thread() {
 
@@ -33,7 +35,13 @@ public class TagWriter {
                 }
                 try {
                     final var output = writeQueue.take();
-                    outputStream.write(output.toString());
+                    if (output.admit() != null && !output.admit().getAsBoolean()) {
+                        // On a counted stream a skipped stanza would desynchronize every later h.
+                        finished = true;
+                        output.closeStream().run();
+                        break;
+                    }
+                    outputStream.write(output.stanza().toString());
                     if (writeQueue.isEmpty()) {
                         outputStream.flush();
                     }
@@ -41,6 +49,7 @@ public class TagWriter {
                     break;
                 }
             }
+            writeQueue.clear();
             stanzaWriterCountDownLatch.countDown();
         }
 
@@ -91,6 +100,11 @@ public class TagWriter {
     }
 
     public void writeStanzaAsync(StreamElement stanza) {
+        writeStanzaAsync(stanza, null, null);
+    }
+
+    public void writeStanzaAsync(StreamElement stanza, java.util.function.BooleanSupplier admit,
+                                 Runnable closeStream) {
         if (finished) {
             Log.d(Config.LOGTAG, "attempting to write stanza to finished TagWriter");
         } else {
@@ -101,7 +115,7 @@ public class TagWriter {
                     // already started
                 }
             }
-            writeQueue.add(stanza);
+            writeQueue.add(new QueuedStanza(stanza, admit, closeStream));
         }
     }
 

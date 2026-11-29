@@ -169,6 +169,7 @@ internal object LocalRevisionFixture {
         assertEquals(LocalRevisionReplay.INELIGIBLE, restarted.bindOwnReflection(room.account, room, echo))
         echo.from = options.self.fullJid
         assertEquals(LocalRevisionReplay.BOUND, restarted.bindOwnReflection(room.account, room, echo))
+        assertTrue(restartedBackend.getPendingLocalEdits("a", "room", "").isEmpty())
         assertEquals(LocalRevisionReplay.DUPLICATE, restarted.bindOwnReflection(room.account, room, echo)) // Identical resumed delivery.
         sid.setAttribute("id", "conflicting-archive-id")
         assertEquals(LocalRevisionReplay.CONFLICT, restarted.bindOwnReflection(room.account, room, echo))
@@ -243,6 +244,29 @@ internal object LocalRevisionFixture {
         assertEquals("edit three", row.body)
         val e3Wire = requireNotNull(finalBackend.currentLocalWireId(e3, "room", "r@example", "a@example.org"))
         assertNotEquals(e2Wire, e3Wire)
+        assertEquals(listOf(e3), finalBackend.getPendingLocalEdits("a", "room", ""))
+        assertTrue(finalBackend.getPendingLocalEdits("wrong", "room", "").isEmpty())
+        assertTrue(finalBackend.getPendingLocalEdits("a", "room", m).isEmpty())
+        assertNull(finalCoordinator.readPendingOwnRevision(room, e2, generation))
+        assertEquals("edit three", finalCoordinator.readPendingOwnRevision(room, e3, generation))
+        privacy.invalidatePresentationForPrivacy()
+        try {
+            assertThrows(java.io.IOException::class.java) {
+                finalCoordinator.readPendingOwnRevision(room, e3, generation)
+            }
+        } finally {
+            privacy.onPublicationPrivacyRestored()
+        }
+        val rebuiltGeneration = privacy.presentationGeneration()
+        val rebuilt = Packet(Packet.Type.GROUPCHAT)
+        rebuilt.to = room.jid.asBareJid()
+        rebuilt.from = room.account.jid
+        rebuilt.id = "ephemeral"
+        rebuilt.addExtension(Replace(m))
+        rebuilt.setBody(requireNotNull(finalCoordinator.readPendingOwnRevision(room, e3, rebuiltGeneration)))
+        assertTrue(finalCoordinator.prepareOwnTransmission(room, e3, rebuilt))
+        assertEquals(e3Wire, rebuilt.id)
+        assertEquals(e3, finalBackend.findSecureMessagePayloadReference("a", m))
         echo.getOnlyExtension(OriginId::class.java).setAttribute("id", e3Wire)
         echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("edit three")
         sid.setAttribute("id", "archive-three")

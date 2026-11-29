@@ -416,6 +416,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default boolean supportsLocalRevisions() { return false; }
     default boolean prepareLocalRevision(SecureMessagePayloadPublicationRecord record, String conversation,
                                          String room, String author, Message fresh) { return false; }
+    default List<SecureMessagePayloadReference> getPendingLocalEdits(
+            String account, String conversation, String afterMessage) { return java.util.List.of(); }
+    default String pendingLocalEditWireId(SecureMessagePayloadReference ref, String conversation,
+                                         String room, String author) { return null; }
     default String currentLocalWireId(SecureMessagePayloadReference ref, String conversation,
                                       String room, String author) { return null; }
     default LocalRevisionReplay.Result inspectLocalEcho(
