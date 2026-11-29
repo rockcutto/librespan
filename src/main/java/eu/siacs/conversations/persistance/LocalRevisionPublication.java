@@ -56,10 +56,14 @@ final class LocalRevisionPublication {
     // their admission with birth/acceptance, even before the first reference exists.
     static boolean insertUnmanaged(SQLiteDatabase db, String table, ContentValues values) {
         String[] owner = {values.getAsString("account_uuid"), values.getAsString("message_uuid")};
+        String content = values.getAsString("content_id");
         db.beginTransaction();
         try {
             if (exists(db, "SELECT 1 FROM " + PUBLICATION + " WHERE " + OWNER
                     + " AND edit_intent IS NOT NULL", owner)
+                    || exists(db, "SELECT 1 FROM " + PUBLICATION + " WHERE account_uuid=?"
+                        + " AND edit_intent IS NOT NULL AND (content_id=? OR previous_content_id=?)",
+                        owner[0], content, content)
                     || exists(db, "SELECT 1 FROM " + REFERENCE + " WHERE " + OWNER
                     + " AND edit_basis IS NOT NULL", owner)) return false;
             if (db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_IGNORE) == -1) return false;

@@ -5230,6 +5230,13 @@ public class XmppConnectionService extends Service {
                         return;
                     }
 
+                    if (databaseBackend != null && databaseBackend.supportsLocalRevisions()) {
+                        final var coordinator = getSecureMessagePayloadCoordinator();
+                        if (coordinator instanceof DatabaseSecureMessagePayloadCoordinator databaseCoordinator) {
+                            databaseCoordinator.recoverInterruptedEditPublications();
+                        }
+                    }
+
                     // Keep the same bounded unit as normal history hydration. Combining every
                     // resident conversation into one account batch can exceed the protected-text
                     // read-plan bound and makes one failed batch suppress hydration everywhere.

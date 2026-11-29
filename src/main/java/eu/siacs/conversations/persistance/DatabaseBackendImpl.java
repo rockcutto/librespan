@@ -6998,6 +6998,59 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 == 1;
     }
 
+    private static final String UNCLAIMED_PUBLICATION_OBJECT =
+            "SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM secure_message_payload_reference"
+                    + " WHERE account_uuid=? AND content_id=?)"
+                    + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication"
+                    + " WHERE account_uuid=? AND publication_id<>? AND (content_id=? OR previous_content_id=?))"
+                    + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement"
+                    + " WHERE account_uuid=? AND content_id=?)";
+
+    @Override
+    public boolean canRetirePublicationObject(SecureMessagePayloadPublicationRecord publication, String contentId) {
+        if (!managedEditWrites || !publication.getHasEditIntent()) return false;
+        String account = publication.getAccountUuid();
+        try (Cursor cursor = getReadableDatabase().rawQuery(UNCLAIMED_PUBLICATION_OBJECT,
+                new String[]{account, contentId, account, publication.getPublicationId(), contentId,
+                        contentId, account, contentId})) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    @Override
+    public boolean discardFailedEditPublication(SecureMessagePayloadPublicationRecord publication) {
+        if (!managedEditWrites || !publication.getHasEditIntent()) return false;
+        final SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            String account = publication.getAccountUuid();
+            String message = publication.getMessageUuid();
+            if (!canRetirePublicationObject(publication, publication.getContentId())
+                    || db.delete(SECURE_MESSAGE_PAYLOAD_PUBLICATION_TABLENAME,
+                        "publication_id=? AND account_uuid=? AND message_uuid=? AND content_id=?"
+                            + " AND phase='FAILED' AND edit_intent IS NOT NULL",
+                        new String[]{publication.getPublicationId(), account, message, publication.getContentId()}) != 1) {
+                return false;
+            }
+            if (publication.getPreviousContentId() == null) {
+                ContentValues unavailable = new ContentValues();
+                unavailable.put("mode", "unavailable");
+                unavailable.put("updated_at", System.currentTimeMillis());
+                db.update(SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME, unavailable,
+                        "account_uuid=? AND message_uuid=? AND mode='pending'"
+                            + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication"
+                            + " WHERE account_uuid=? AND message_uuid=?)"
+                            + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_reference"
+                            + " WHERE account_uuid=? AND message_uuid=?)",
+                        new String[]{account, message, account, message, account, message});
+            }
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     @Override
     public boolean deleteSecureMessagePayloadPublication(final String publicationId) {
         return getWritableDatabase()

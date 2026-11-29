@@ -149,6 +149,17 @@ class RuntimeSecureContentStore private constructor(
         return metadataStore.find(accountUuid, contentId)?.let { SecureContentObject(it.metadata) }
     }
 
+    /** A null result proves absence after checking both authenticated metadata and the journal. */
+    @Synchronized
+    internal fun findForPublicationRecovery(accountUuid: String, contentId: String): SecureContentObject? {
+        ensureCryptoReady()
+        requireRegisteredAccount(accountUuid)
+        if (recoveryStore.hasUnresolvedObject(accountUuid, contentId)) {
+            throw IOException("Protected content transaction is unresolved")
+        }
+        return metadataStore.findForRecovery(accountUuid, contentId)?.let { SecureContentObject(it.metadata) }
+    }
+
     override fun findByMessage(
         accountUuid: String,
         messageUuid: String,

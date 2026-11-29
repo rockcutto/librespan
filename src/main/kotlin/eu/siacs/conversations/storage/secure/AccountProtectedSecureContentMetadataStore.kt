@@ -118,6 +118,15 @@ internal class AccountProtectedSecureContentMetadataStore(
         )
     }
 
+    @Synchronized
+    internal fun findForRecovery(accountUuid: String, contentId: String): SecureContentMetadataRecord? {
+        val record = find(accountUuid, contentId)
+        if (record == null && preferences.contains(recordKey(accountUuid, contentId))) {
+            throw java.io.IOException("Protected content metadata is unreadable")
+        }
+        return record
+    }
+
     private fun findInternal(
         accountUuid: String,
         contentId: String,

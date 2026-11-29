@@ -23,6 +23,15 @@ internal object LocalRevisionFixture {
         db.execSQL("UPDATE conversations SET contactJid='r@example/nick' WHERE uuid='room'")
         val registry = SecureContentAccountRegistry().also { it.replaceRegisteredAccountUuids(listOf("a")) }
         val first = DatabaseSecureMessagePayloadCoordinator(RuntimeSecureContentStore(context, registry), initial)
+        val abandoned = first.beginOwnOriginal(room)
+        val abandonedId = abandoned.context.messageUuid
+        first.recoverInterruptedEditPublications()
+        assertTrue(initial.secureMessagePayloadPublications.any { it.messageUuid == abandonedId })
+        abandoned.abort()
+        first.recoverInterruptedEditPublications()
+        assertFalse(initial.secureMessagePayloadPublications.any { it.messageUuid == abandonedId })
+        assertEquals(SecureMessagePayloadMode.UNAVAILABLE, initial.getSecureMessagePayloadMode("a", abandonedId))
+
         val birth = first.beginOwnOriginal(room)
         val m = birth.context.messageUuid
         birth.openPlaintextOutputStream().use { it.write("original".toByteArray()) }
@@ -33,7 +42,12 @@ internal object LocalRevisionFixture {
         assertThrows(RuntimeException::class.java) { birth.commitAndPublish() }
         assertNull(initial.findSecureMessagePayloadReference("a", m))
         db.execSQL("DROP TRIGGER fail_birth")
-        first.finishCommittedEdit(originalIntent)
+        // Persisted PREPARED is possible even if the Store commit already succeeded.
+        db.execSQL("UPDATE secure_message_payload_publication SET phase='PREPARED' WHERE publication_id=?",
+            arrayOf(originalIntent.publicationId))
+        first.recoverInterruptedEditPublications()
+        first.recoverInterruptedEditPublications()
+        assertFalse(initial.secureMessagePayloadPublications.any { it.messageUuid == m })
         val original = requireNotNull(initial.findSecureMessagePayloadReference("a", m))
         assertEquals(SecureMessagePayloadMode.PROTECTED, initial.getSecureMessagePayloadMode("a", m))
         val row = db.rawQuery("SELECT * FROM messages WHERE uuid=?", arrayOf(m)).use {
@@ -62,13 +76,22 @@ internal object LocalRevisionFixture {
         assertEquals(original, initial.findSecureMessagePayloadReference("a", m))
         val pending = initial.secureMessagePayloadPublications.single { it.messageUuid == m }
         db.execSQL("DROP TRIGGER fail_receipt")
+        val e1Intent = db.rawQuery(
+            "SELECT edit_intent FROM secure_message_payload_publication WHERE publication_id=?",
+            arrayOf(pending.publicationId),
+        ).use { cursor ->
+            assertTrue(cursor.moveToFirst())
+            cursor.getString(0)
+        }
 
         val restartedBackend = reopen.get()
         val store = RuntimeSecureContentStore(context, registry)
         val restarted = DatabaseSecureMessagePayloadCoordinator(store, restartedBackend)
         restarted.recoverInterruptedPublications()
         assertEquals(original, restartedBackend.findSecureMessagePayloadReference("a", m))
-        restarted.finishCommittedEdit(pending)
+        restarted.recoverInterruptedEditPublications()
+        restarted.recoverInterruptedEditPublications()
+        assertTrue(restartedBackend.secureMessagePayloadPublications.isEmpty())
         val e1 = requireNotNull(restartedBackend.findSecureMessagePayloadReference("a", m))
         assertNotEquals(original, e1)
         val wire = restartedBackend.currentLocalWireId(e1, "room", "r@example", "a@example.org")
@@ -131,7 +154,19 @@ internal object LocalRevisionFixture {
         assertTrue(updatedRepo.hydrate(row))
         val third = restarted.beginOwnRevision(requireNotNull(row.openOwnEdit()).base())
         third.openPlaintextOutputStream().use { it.write("edit three".toByteArray()) }
-        val e3 = third.commitAndPublish()
+        val liveDb = (restartedBackend as DatabaseBackendImpl).writableDatabase
+        liveDb.execSQL("CREATE TRIGGER fail_finalize BEFORE UPDATE OF phase ON secure_message_payload_publication" +
+            " WHEN NEW.phase='FINALIZED' BEGIN SELECT RAISE(ABORT,'injected'); END")
+        assertThrows(RuntimeException::class.java) { third.commitAndPublish() }
+        val linked = restartedBackend.secureMessagePayloadPublications.single { it.messageUuid == m }
+        assertEquals(SecureMessagePayloadPublicationPhase.MESSAGE_LINKED, linked.phase)
+        liveDb.execSQL("DROP TRIGGER fail_finalize")
+        // A crash can also happen after FINALIZED and before evidence deletion.
+        liveDb.execSQL("UPDATE secure_message_payload_publication SET phase='FINALIZED' WHERE publication_id=?",
+            arrayOf(linked.publicationId))
+        restarted.recoverInterruptedEditPublications()
+        assertTrue(restartedBackend.secureMessagePayloadPublications.isEmpty())
+        val e3 = requireNotNull(restartedBackend.findSecureMessagePayloadReference("a", m))
         for (old in listOf(original, e1, e2)) {
             val retry = SecureMessagePayloadPublicationRecord("reuse-" + old.contentId, "a", m,
                 old.contentId, old.namespace, SecureMessagePayloadPublicationPhase.PREPARED, 1, 1,
@@ -146,6 +181,21 @@ internal object LocalRevisionFixture {
         echo.getOnlyExtension(OriginId::class.java).setAttribute("id", "unknown-wire")
         assertEquals(LocalRevisionReplay.UNKNOWN, restarted.bindOwnReflection(room.account, room, echo))
         assertThrows(IllegalStateException::class.java) { restarted.finishCommittedEdit(pending) }
+        // A late committed candidate based on the original must not replace E3.
+        val orphanId = java.util.UUID.randomUUID().toString()
+        val orphan = store.allocate(SecureContentMetadata(accountUuid = "a", contentId = orphanId,
+            namespace = e3.namespace, messageUuid = m))
+        val orphanWriter = store.beginWrite(orphan)
+        orphanWriter.openPlaintextOutputStream().use { it.write("obsolete".toByteArray()) }
+        orphanWriter.finishAndBeginCommit().commit()
+        liveDb.execSQL("INSERT INTO secure_message_payload_publication (" +
+            "publication_id,account_uuid,message_uuid,content_id,previous_content_id,namespace,phase," +
+            "created_at,updated_at,edit_intent) VALUES(?,?,?,?,?,?,'STORE_COMMITTED',1,1,?)",
+            arrayOf("stale-recovery", "a", m, orphanId, original.contentId, e3.namespace, e1Intent))
+        restarted.recoverInterruptedEditPublications()
+        restarted.recoverInterruptedEditPublications()
+        assertNull(store.find("a", orphanId))
+        assertEquals(e3, restartedBackend.findSecureMessagePayloadReference("a", m))
         val finalBackend = reopen.get()
         val finalCoordinator = DatabaseSecureMessagePayloadCoordinator(
             RuntimeSecureContentStore(context, registry), finalBackend)

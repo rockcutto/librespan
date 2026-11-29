@@ -431,6 +431,11 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     boolean updateSecureMessagePayloadPublication(
             String publicationId,
             eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationPhase phase);
+    default boolean canRetirePublicationObject(SecureMessagePayloadPublicationRecord publication,
+                                               String contentId) { return false; }
+    default boolean discardFailedEditPublication(SecureMessagePayloadPublicationRecord publication) {
+        return false;
+    }
     boolean deleteSecureMessagePayloadPublication(String publicationId);
 
     /** Durable non-plaintext evidence for protected message payload retirement/recovery. */

@@ -76,11 +76,16 @@ internal class AccountProtectedSecureContentRecoveryStore(
      * A damaged record must not be indistinguishable from an absent one. A record with a readable
      * account routing header blocks that account; a malformed header blocks all readers.
      */
-    internal fun hasUnresolved(context: SecureContentCryptoContext): Boolean {
+    internal fun hasUnresolved(context: SecureContentCryptoContext): Boolean =
+        hasUnresolved(context.accountUuid) { it == context }
+
+    internal fun hasUnresolvedObject(accountUuid: String, contentId: String): Boolean =
+        hasUnresolved(accountUuid) { it.contentId == contentId }
+
+    private fun hasUnresolved(accountUuid: String, matches: (SecureContentCryptoContext) -> Boolean): Boolean {
         val scan = scan()
-        return scan.hasUnattributableRecord ||
-            context.accountUuid in scan.unreadableAccountUuids ||
-            scan.records.any { it.context == context }
+        return scan.hasUnattributableRecord || accountUuid in scan.unreadableAccountUuids ||
+            scan.records.any { it.context.accountUuid == accountUuid && matches(it.context) }
     }
 
     private fun scan(): RecoveryScan {
