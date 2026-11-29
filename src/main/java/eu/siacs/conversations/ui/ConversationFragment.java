@@ -120,6 +120,8 @@ import eu.siacs.conversations.entities.Conversational;
 import eu.siacs.conversations.entities.DownloadableFile;
 import eu.siacs.conversations.entities.MediaGalleryPresentation;
 import eu.siacs.conversations.entities.Message;
+import eu.siacs.conversations.entities.OwnEditOpening;
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.entities.MucOptions;
 import eu.siacs.conversations.entities.MucOptions.User;
 import eu.siacs.conversations.entities.Presence;
@@ -3237,6 +3239,12 @@ public class ConversationFragment extends XmppFragment
             @Nullable final Conversation conversation,
             @Nullable final Message replyTo,
             @Nullable final Long timeSent) {
+        sendTextMessage(body, conversation, replyTo, timeSent, false);
+    }
+
+    private void sendTextMessage(
+            final String body, @Nullable final Conversation conversation,
+            @Nullable final Message replyTo, @Nullable final Long timeSent, final boolean historicApproved) {
         if (body.isEmpty() || conversation == null) {
             return;
         }
@@ -3252,6 +3260,12 @@ public class ConversationFragment extends XmppFragment
 
         final Message message;
         final Message correcting = conversation.getCorrectingMessage();
+        if (!historicApproved && correcting != null && XmppConnectionService.routesOwnMucEdit(correcting)) {
+            final boolean plainImmediate = encryption == Message.ENCRYPTION_NONE && timeSent == null
+                    && replyTo == null && MessageMarkup.markupForMode(prepared, wireMode, 0) == null;
+            submitOwnMucCorrection(conversation, correcting, body, outgoingBody, replyTo, timeSent, plainImmediate);
+            return;
+        }
         if (correcting == null) {
             if (replyTo != null) {
                 if (Emoticons.isEmoji(prepared.getPlainBody().replaceAll("\\s", ""))) {
@@ -4583,6 +4597,8 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onDestroyView() {
+        ownEditRequest = null;
+        ownEditBase = null;
         omemoComposerOwner = null;
         omemoUiViewOwner = null;
         omemoUiForeground = false;
@@ -7502,19 +7518,59 @@ public class ConversationFragment extends XmppFragment
         refresh();
     }
 
+    private OwnEditOpening.Base ownEditBase;
+    private Object ownEditRequest;
+
+    private void submitOwnMucCorrection(final Conversation room, final Message message,
+            final String draft, final String outgoing, final Message replyTo, final Long timeSent,
+            final boolean plainImmediate) {
+        if (ownEditRequest != null || activity == null) return;
+        final var owner = activity;
+        final var view = binding;
+        final var base = ownEditBase;
+        final var request = new Object();
+        ownEditRequest = request;
+        final long generation = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+        owner.xmppConnectionService.submitOwnMucEdit(room, message, base, outgoing, plainImmediate, generation,
+                outcome -> owner.runOnUiThread(() -> {
+                    if (ownEditRequest != request) return;
+                    ownEditRequest = null;
+                    if (binding != view || conversation != room || ownEditBase != base
+                            || room.getCorrectingMessage() != message
+                            || !draft.contentEquals(binding.textinput.getText())
+                            || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                        return;
+                    }
+                    switch (outcome) {
+                        case HISTORIC -> sendTextMessage(draft, room, replyTo, timeSent, true);
+                        case REJECTED -> Toast.makeText(owner, R.string.scs_own_edit_rejected, Toast.LENGTH_LONG).show();
+                        case ACCEPTED_PENDING, SUBMITTED -> {
+                            ownEditBase = null;
+                            messageSent(true);
+                            if (outcome == XmppConnectionService.OwnEditOutcome.ACCEPTED_PENDING) {
+                                Toast.makeText(owner, R.string.scs_own_edit_pending, Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    }
+                }));
+    }
+
     private void correctMessage(final Message message) {
         if ((mediaPreviewAdapter != null && mediaPreviewAdapter.hasAttachments())
                 || voiceRecordingActive) {
             showIncompatibleComposerMode();
             return;
         }
+        ownEditRequest = null;
+        final OwnEditOpening opening = XmppConnectionService.routesOwnMucEdit(message) ? message.openOwnEdit() : null;
+        ownEditBase = opening == null ? null : opening.base();
         this.conversation.setCorrectingMessage(message);
         final Editable editable = binding.textinput.getText();
         this.conversation.setDraftMessage(editable.toString());
         this.binding.textinput.setText("");
         final Element markup = message.getMessageMarkup();
         this.binding.textinput.append(
-                markup == null
+                opening != null ? opening.text() : markup == null
                         ? message.getBody()
                         : MessageMarkup.toStylingText(message.getBody(), markup));
     }
@@ -9238,6 +9294,8 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void messageSent(final boolean deferBottomFollowUntilPublished) {
+        ownEditBase = null;
+        ownEditRequest = null;
         final boolean followOwnSend = shouldFollowOwnSend();
         final VisualScrollAnchor preservedScrollAnchor =
                 followOwnSend ? null : captureVisualScrollAnchor();

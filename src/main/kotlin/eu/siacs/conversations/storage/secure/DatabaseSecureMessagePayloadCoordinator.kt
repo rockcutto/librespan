@@ -188,9 +188,34 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
+    /** An accepted edit must not be retried as a fresh write if post-commit work failed. */
+    class AcceptedEditNeedsFinalization(cause: Exception) :
+        IOException("Accepted SCS edit awaits finalization", cause)
+
+    @Throws(IOException::class)
+    fun publishOwnRevision(base: OwnEditOpening.Base, body: String): SecureMessagePayloadReference {
+        val bytes = SecureTextPayload.encodeUtf8(body)
+        try {
+            val writer = beginOwnRevision(base)
+            try {
+                writer.openPlaintextOutputStream().use { it.write(bytes) }
+            } catch (failure: Exception) {
+                try {
+                    writer.abort()
+                } catch (abortFailure: Exception) {
+                    failure.addSuppressed(abortFailure)
+                }
+                throw failure
+            }
+            return writer.commitAndPublish()
+        } finally {
+            bytes.fill(0)
+        }
+    }
+
     /** Assign the durable wire ID to an exclusively owned, generated packet before transport.
      * Called again on reconstruction; SM resume itself keeps the already-built stanza. */
-    internal fun prepareOwnTransmission(room: Conversation, ref: SecureMessagePayloadReference,
+    fun prepareOwnTransmission(room: Conversation, ref: SecureMessagePayloadReference,
         packet: Packet): Boolean {
         requireLocalWorker()
         val bare = room.jid.asBareJid()
@@ -211,9 +236,26 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         return true
     }
 
-    /** For an authenticated direct groupchat delivery on this account. No MAM outcome is emitted. */
-    internal fun bindOwnReflection(account: Account, room: Conversation, packet: Packet): LocalRevisionReplay {
+    /** Admit the exact current revision on the worker before handing it to transport. */
+    @Throws(IOException::class)
+    fun submitOwnTransmission(room: Conversation, ref: SecureMessagePayloadReference, packet: Packet,
+                              generation: Long, submit: java.util.function.BooleanSupplier): Boolean {
         requireLocalWorker()
+        val ready = synchronized(editFinalizationLock) {
+            requireEditAccess(generation)
+            prepareOwnTransmission(room, ref, packet)
+        }
+        return ready && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation) &&
+            submit.asBoolean
+    }
+
+    /** For an authenticated direct groupchat delivery on this account. No MAM outcome is emitted. */
+    fun bindOwnReflection(account: Account, room: Conversation, packet: Packet): LocalRevisionReplay {
+        requireLocalWorker()
+        val generation = privacyGeneration()
+        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            return LocalRevisionReplay.UNAVAILABLE
+        }
         val echo = LocalRevisionEcho.from(account, room, packet) ?: return LocalRevisionReplay.INELIGIBLE
         val roomJid = room.jid.asBareJid().toString()
         val author = OwnEditOpening.authorKey(account)
@@ -234,6 +276,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 echo.target, echo.wire, echo.archive, null).outcome()
             if (current != LocalRevisionReplay.VERIFY) return current
             return if (matches == null) LocalRevisionReplay.UNAVAILABLE else LocalRevisionReplay.CONFLICT
+        }
+        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            return LocalRevisionReplay.UNAVAILABLE
         }
         return databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
             echo.target, echo.wire, echo.archive, ref).outcome()
@@ -807,7 +852,8 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     }
 
     /** Complete one committed typed attempt on the publication worker. */
-    internal fun finishCommittedEdit(publication: SecureMessagePayloadPublicationRecord, generation: Long? = null) {
+    internal fun finishCommittedEdit(publication: SecureMessagePayloadPublicationRecord, generation: Long? = null,
+                                     onAccepted: () -> Unit = {}) {
         require(publication.hasEditIntent)
         check(Looper.myLooper() != Looper.getMainLooper()) { "Edit recovery requires a worker" }
         synchronized(editFinalizationLock) {
@@ -819,7 +865,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 durable.namespace == publication.namespace) { "Edit publication evidence changed" }
             check(generation != null || durable.phase == SecureMessagePayloadPublicationPhase.MESSAGE_LINKED ||
                 durable.phase == SecureMessagePayloadPublicationPhase.FINALIZED)
-            completePublicationRecovery(durable, generation ?: privacyGeneration())
+            completePublicationRecovery(durable, generation ?: privacyGeneration(), onAccepted)
         }
     }
 
@@ -858,6 +904,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     private fun completePublicationRecovery(
         publication: SecureMessagePayloadPublicationRecord,
         generation: Long = privacyGeneration(),
+        onAccepted: () -> Unit = {},
     ) {
         if (publication.hasEditIntent) requireEditAccess(generation)
         check(
@@ -920,6 +967,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             else -> false
         }
         check(linked) { "Secure message publication relation conflicts with recovery evidence" }
+        if (publication.hasEditIntent) onAccepted()
         if (!publication.hasEditIntent) {
             check(
                 databaseBackend.updateSecureMessagePayloadPublication(
@@ -1317,6 +1365,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             val untypedTransaction = if (publication.hasEditIntent) null else storeWriter.finishAndBeginCommit()
             var transaction = untypedTransaction
             var storeCommitted = false
+            var accepted = false
             try {
                 if (publication.hasEditIntent) requireEditAccess(generation)
                 transaction = untypedTransaction ?: storeWriter.finishAndBeginCommit()
@@ -1337,7 +1386,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     namespace = context.namespace,
                 )
                 if (publication.hasEditIntent) {
-                    finishCommittedEdit(publication, generation)
+                    finishCommittedEdit(publication, generation) { accepted = true }
                     terminal = true
                     return reference
                 }
@@ -1393,6 +1442,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 return reference
             } catch (error: Exception) {
                 terminal = true
+                if (accepted) throw AcceptedEditNeedsFinalization(error)
                 if (!storeCommitted) {
                     try {
                         if (transaction == null) storeWriter.abort() else transaction.abort()

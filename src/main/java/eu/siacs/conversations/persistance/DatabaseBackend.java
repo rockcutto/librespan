@@ -410,6 +410,9 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     /** Durable non-plaintext evidence for coordinator publication/recovery. */
     boolean createSecureMessagePayloadPublication(
             SecureMessagePayloadPublicationRecord record);
+    /** Exact owned row on the historical writer path. A missing or reserved row fails closed. */
+    default boolean allowsHistoricEdit(String account, String conversation, String message) { return false; }
+    default boolean isManagedEditTarget(String account, String conversation, String message) { return false; }
     default boolean supportsLocalRevisions() { return false; }
     default boolean prepareLocalRevision(SecureMessagePayloadPublicationRecord record, String conversation,
                                          String room, String author, Message fresh) { return false; }

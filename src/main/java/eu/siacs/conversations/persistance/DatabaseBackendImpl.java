@@ -6897,6 +6897,35 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 != -1;
     }
 
+    private static final String HAS_EDIT_OWNERSHIP =
+            "(EXISTS (SELECT 1 FROM secure_message_payload_reference r"
+                    + " WHERE r.account_uuid=c.accountUuid AND r.message_uuid=m.uuid AND r.edit_basis IS NOT NULL)"
+                    + " OR EXISTS (SELECT 1 FROM secure_message_payload_publication p"
+                    + " WHERE p.account_uuid=c.accountUuid AND p.message_uuid=m.uuid AND p.edit_intent IS NOT NULL))";
+
+    @Override
+    public boolean isManagedEditTarget(String account, String conversation, String message) {
+        return matchesEditTarget(account, conversation, message, HAS_EDIT_OWNERSHIP);
+    }
+
+    @Override
+    public boolean allowsHistoricEdit(String account, String conversation, String message) {
+        return matchesEditTarget(account, conversation, message, "NOT " + HAS_EDIT_OWNERSHIP
+                + " AND m.status>0 AND coalesce(m.carbon,0)=0 AND m.retracted=0 AND m.moderated=0"
+                + " AND coalesce(m.deleted,0)=0"
+                + " AND EXISTS (SELECT 1 FROM secure_message_payload_reference r"
+                + " WHERE r.account_uuid=c.accountUuid AND r.message_uuid=m.uuid AND r.edit_basis IS NULL)");
+    }
+
+    private boolean matchesEditTarget(String account, String conversation, String message, String condition) {
+        if (!managedEditWrites) return false;
+        String sql = "SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
+                + " WHERE c.accountUuid=? AND c.uuid=? AND m.uuid=? AND " + condition;
+        try (Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{account, conversation, message})) {
+            return cursor.moveToFirst();
+        }
+    }
+
     @Override public boolean supportsLocalRevisions() { return managedEditWrites; }
 
     @Override public boolean prepareLocalRevision(SecureMessagePayloadPublicationRecord record,

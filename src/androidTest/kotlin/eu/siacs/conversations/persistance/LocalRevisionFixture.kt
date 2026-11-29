@@ -50,6 +50,9 @@ internal object LocalRevisionFixture {
         birth.openPlaintextOutputStream().use { it.write("original".toByteArray()) }
         assertFalse(initial.linkSecureMessagePayloadReference(SecureMessagePayloadReference("a", m, "alien")))
         val original = birth.commitAndPublish()
+        assertTrue(initial.isManagedEditTarget("a", "room", m))
+        assertFalse(initial.allowsHistoricEdit("a", "room", m))
+        assertFalse(initial.isManagedEditTarget("foreign", "room", m))
         assertEquals(SecureMessagePayloadMode.PROTECTED, initial.getSecureMessagePayloadMode("a", m))
         val row = db.rawQuery("SELECT * FROM messages WHERE uuid=?", arrayOf(m)).use {
             assertTrue(it.moveToFirst())
@@ -115,9 +118,7 @@ internal object LocalRevisionFixture {
         assertEquals(original, restartedBackend.findSecureMessagePayloadReference("a", m))
         val retryRepo = SecureMessageTextRepository(restarted, restartedBackend, 8, true)
         assertTrue(retryRepo.hydrate(row))
-        val retry = restarted.beginOwnRevision(requireNotNull(row.openOwnEdit()).base())
-        retry.openPlaintextOutputStream().use { it.write("edit one".toByteArray()) }
-        val e1 = retry.commitAndPublish()
+        val e1 = restarted.publishOwnRevision(requireNotNull(row.openOwnEdit()).base(), "edit one")
         assertNotEquals(original, e1)
         val wire = restartedBackend.currentLocalWireId(e1, "room", "r@example", "a@example.org")
         assertNotNull(wire)
@@ -141,7 +142,16 @@ internal object LocalRevisionFixture {
         echo.addExtension(OriginId(m))
         echo.addExtension(Replace(m))
         echo.setBody("edit one")
-        assertTrue(restarted.prepareOwnTransmission(room, e1, echo))
+        val generation = privacy.presentationGeneration()
+        var sends = 0
+        assertFalse(restarted.submitOwnTransmission(room, original, echo, generation) { sends++; true })
+        assertEquals(0, sends)
+        assertTrue(restarted.submitOwnTransmission(room, e1, echo, generation) {
+            assertEquals(e1, restartedBackend.findSecureMessagePayloadReference("a", m))
+            sends++
+            true
+        })
+        assertEquals(1, sends)
         assertEquals(wire, echo.id)
         assertEquals(wire, echo.getOnlyExtension(OriginId::class.java).id)
         echo.from = options.self.fullJid
@@ -183,7 +193,9 @@ internal object LocalRevisionFixture {
         val liveDb = (restartedBackend as DatabaseBackendImpl).writableDatabase
         liveDb.execSQL("CREATE TRIGGER fail_finalize BEFORE UPDATE OF phase ON secure_message_payload_publication" +
             " WHEN NEW.phase='FINALIZED' BEGIN SELECT RAISE(ABORT,'injected'); END")
-        assertThrows(RuntimeException::class.java) { third.commitAndPublish() }
+        assertThrows(DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization::class.java) {
+            third.commitAndPublish()
+        }
         val linked = restartedBackend.secureMessagePayloadPublications.single { it.messageUuid == m }
         assertEquals(SecureMessagePayloadPublicationPhase.MESSAGE_LINKED, linked.phase)
         liveDb.execSQL("DROP TRIGGER fail_finalize")

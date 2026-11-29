@@ -81,6 +81,8 @@ import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.entities.Conversational;
 import eu.siacs.conversations.entities.DownloadableFile;
 import eu.siacs.conversations.entities.Message;
+import eu.siacs.conversations.entities.OwnEditOpening;
+import eu.siacs.conversations.persistance.LocalRevisionReplay;
 import eu.siacs.conversations.entities.MucOptions;
 import eu.siacs.conversations.entities.MucOptions.OnRenameListener;
 import eu.siacs.conversations.entities.Presence;
@@ -913,7 +915,7 @@ public class XmppConnectionService extends Service {
         synchronized (this) {
             if (secureMessageTextRepository == null) {
                 secureMessageTextRepository =
-                        new SecureMessageTextRepository(coordinator, databaseBackend);
+                        new SecureMessageTextRepository(coordinator, databaseBackend, Config.SCS_OWN_MUC_EDIT_WRITER);
             }
             return secureMessageTextRepository;
         }
@@ -1110,6 +1112,14 @@ public class XmppConnectionService extends Service {
         if (!isSecureContentAccountAvailableForMutation(message)) {
             return false;
         }
+        if (Config.SCS_OWN_MUC_EDIT_WRITER && message.edited() && message.hasProtectedTextPayload()
+                && message.getConversation() instanceof Conversation room && isRootMucConversation(room)
+                && message.getType() == Message.TYPE_TEXT && message.getStatus() > Message.STATUS_RECEIVED) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return false;
+            final String account = room.getAccount().getUuid();
+            if ((routesOwnMucEdit(message) || databaseBackend.isManagedEditTarget(account, room.getUuid(), message.getUuid()))
+                    && !databaseBackend.allowsHistoricEdit(account, room.getUuid(), message.getUuid())) return false;
+        }
         final SecureMessageTextRepository repository = getSecureMessageTextRepository();
         if (repository == null) {
             return false;
@@ -1142,6 +1152,104 @@ public class XmppConnectionService extends Service {
                 Log.w(Config.LOGTAG, "unable to prepare protected outgoing text", e);
                 return false;
             }
+        }
+    }
+
+    public enum OwnEditOutcome { HISTORIC, REJECTED, ACCEPTED_PENDING, SUBMITTED }
+
+    public static boolean routesOwnMucEdit(final Message message) {
+        return Config.SCS_OWN_MUC_EDIT_WRITER && isProtectedTextCandidate(message)
+                && message.hasProtectedTextPayload()
+                && message.getStatus() > Message.STATUS_RECEIVED
+                && !message.isCarbon()
+                && message.getConversation() instanceof Conversation room && isRootMucConversation(room)
+                && message.getType() == Message.TYPE_TEXT;
+    }
+
+    public void submitOwnMucEdit(final Conversation room, final Message displayed,
+            @Nullable final OwnEditOpening.Base base, final String text, final boolean plainImmediate,
+            final long generation, final java.util.function.Consumer<OwnEditOutcome> callback) {
+        secureTextSendExecutor.execute(() -> callback.accept(
+                submitOwnMucEditOnWorker(room, displayed, base, text, plainImmediate, generation)));
+    }
+
+    private OwnEditOutcome submitOwnMucEditOnWorker(final Conversation room, final Message displayed,
+            @Nullable final OwnEditOpening.Base base, final String text, final boolean plainImmediate,
+            final long generation) {
+        final Account account = room.getAccount();
+        boolean accepted = false;
+        boolean submitted = false;
+        try {
+            if (!routesOwnMucEdit(displayed) || displayed.getConversation() != room
+                    || !isSecureContentAccountAvailableForMutation(account)
+                    || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                return OwnEditOutcome.REJECTED;
+            }
+            if (databaseBackend.allowsHistoricEdit(account.getUuid(), room.getUuid(), displayed.getUuid())) {
+                return OwnEditOutcome.HISTORIC;
+            }
+            final var connection = account.getXmppConnection();
+            if (!plainImmediate || base == null || base.generation() != generation
+                    || !base.previous().getMessageUuid().equals(displayed.getUuid())
+                    || !base.conversation().equals(room.getUuid())
+                    || !canSendOwnMucEdit(room, connection, generation)
+                    || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator coordinator)) {
+                return OwnEditOutcome.REJECTED;
+            }
+            final var reference = coordinator.publishOwnRevision(base, text);
+            accepted = true;
+            if (!canSendOwnMucEdit(room, connection, generation)) return OwnEditOutcome.ACCEPTED_PENDING;
+
+            // Build a detached stanza. The resident Message and the old writer do not own this edit.
+            final Message transport = new Message(room, text, Message.ENCRYPTION_NONE);
+            transport.putEdited(displayed.getUuid(), null);
+            final var packet = mMessageGenerator.generateChat(transport);
+            if (!coordinator.submitOwnTransmission(room, reference, packet, generation, () -> {
+                if (!canSendOwnMucEdit(room, connection, generation)) return false;
+                connection.sendMessagePacket(packet);
+                return true;
+            })) return OwnEditOutcome.ACCEPTED_PENDING;
+            submitted = true;
+            final var repository = getSecureMessageTextRepository();
+            if (repository != null && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
+                    && displayed == room.findMessageWithUuid(displayed.getUuid()) && repository.hydrate(displayed)) {
+                displayed.putEdited(displayed.getUuid(), displayed.getServerMsgId());
+                displayed.setServerMsgId(null);
+                displayed.setWireUuid(packet.getId());
+                markTimelineChanged(displayed);
+                updateConversationUi();
+            }
+            return OwnEditOutcome.SUBMITTED;
+        } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization ex) {
+            return OwnEditOutcome.ACCEPTED_PENDING;
+        } catch (IOException | RuntimeException ex) {
+            return submitted ? OwnEditOutcome.SUBMITTED
+                    : accepted ? OwnEditOutcome.ACCEPTED_PENDING : OwnEditOutcome.REJECTED;
+        }
+    }
+
+    private boolean canSendOwnMucEdit(final Conversation room, final XmppConnection connection, final long generation) {
+        final Account account = room.getAccount();
+        return connection != null && account.getXmppConnection() == connection && account.isOnlineAndConnected()
+                && isSecureContentAccountAvailableForMutation(account)
+                && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
+                && confirmedRootMembership(room.getMucOptions()) && !isJoinInProgress(room)
+                && room.getMucOptions().occupantId() && room.getMucOptions().hasFeature(Namespace.STANZA_IDS);
+    }
+
+    /** Invoked only for a direct own groupchat reflection on the XMPP parser worker. */
+    public boolean consumeOwnMucEditReflection(final Account account, final Conversation room,
+            final im.conversations.android.xmpp.model.stanza.Message packet, final String target) {
+        if (!Config.SCS_OWN_MUC_EDIT_WRITER || !isRootMucConversation(room)) return false;
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return true;
+        try {
+            final var coordinator = getSecureMessagePayloadCoordinator();
+            final var outcome = coordinator instanceof DatabaseSecureMessagePayloadCoordinator managed
+                    ? managed.bindOwnReflection(account, room, packet) : LocalRevisionReplay.UNAVAILABLE;
+            if (outcome != LocalRevisionReplay.UNKNOWN && outcome != LocalRevisionReplay.INELIGIBLE) return true;
+            return databaseBackend.isManagedEditTarget(account.getUuid(), room.getUuid(), target);
+        } catch (RuntimeException unavailable) {
+            return true;
         }
     }
 

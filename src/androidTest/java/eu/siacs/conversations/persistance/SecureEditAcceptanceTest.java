@@ -264,6 +264,20 @@ public class SecureEditAcceptanceTest {
         assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
     }
 
+    @Test public void onlyAnExactUnmanagedProtectedRowAllowsHistoricWriter() {
+        db.execSQL("UPDATE messages SET status=2, carbon=0 WHERE uuid='m'");
+        db.execSQL("UPDATE secure_message_payload_reference SET edit_basis=NULL");
+        assertTrue(backend.isManagedEditTarget("a", "room", "m")); // typed reservation is still present
+        assertFalse(backend.allowsHistoricEdit("a", "room", "m"));
+        db.execSQL("DELETE FROM secure_message_payload_publication");
+        assertFalse(backend.isManagedEditTarget("a", "room", "m"));
+        assertTrue(backend.allowsHistoricEdit("a", "room", "m"));
+        assertFalse(backend.allowsHistoricEdit("a", "other", "m"));
+        assertFalse(backend.allowsHistoricEdit("other", "room", "m"));
+        db.execSQL("DELETE FROM secure_message_payload_reference");
+        assertFalse(backend.allowsHistoricEdit("a", "room", "m"));
+    }
+
     @Test public void deletionOfAccountCascadesThroughTheRealSchema() {
         assertTrue(accept());
         db.execSQL("DELETE FROM accounts WHERE uuid='a'");

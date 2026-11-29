@@ -35,6 +35,10 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private val maximumCachedMessages: Int = DEFAULT_CACHE_SIZE,
     private val trackEditPresentation: Boolean = false,
 ) {
+    constructor(coordinator: SecureMessagePayloadCoordinator, databaseBackend: DatabaseBackend,
+                trackEditPresentation: Boolean) :
+        this(coordinator, databaseBackend, DEFAULT_CACHE_SIZE, trackEditPresentation)
+
     init {
         require(maximumCachedMessages > 0)
     }

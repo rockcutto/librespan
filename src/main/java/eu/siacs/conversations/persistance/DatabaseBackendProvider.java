@@ -1,6 +1,7 @@
 package eu.siacs.conversations.persistance;
 
 import android.content.Context;
+import eu.siacs.conversations.Config;
 
 import java.io.File;
 
@@ -30,7 +31,7 @@ public class DatabaseBackendProvider {
             final DatabaseMasterKeyV1.Record prepared =
                     DatabaseMasterKeyV1.createPrepared(applicationContext);
             final DatabaseBackendImpl backend =
-                    new DatabaseBackendImpl(applicationContext, prepared.passphrase);
+                    new DatabaseBackendImpl(applicationContext, prepared.passphrase, Config.SCS_OWN_MUC_EDIT_WRITER);
             backend.getWritableDatabase();
             if (!DatabaseMasterKeyV1.markCommitted(applicationContext)) {
                 throw new IllegalStateException(
@@ -43,7 +44,7 @@ public class DatabaseBackendProvider {
         }
 
         final DatabaseBackendImpl backend =
-                new DatabaseBackendImpl(applicationContext, managedRecord.passphrase);
+                new DatabaseBackendImpl(applicationContext, managedRecord.passphrase, Config.SCS_OWN_MUC_EDIT_WRITER);
 
         // Always open the real writable backend. This is required for SQLite crash recovery
         // (for example a hot rollback journal) and preserves the original SQLCipher exception

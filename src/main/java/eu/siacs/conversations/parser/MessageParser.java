@@ -1189,6 +1189,11 @@ public class MessageParser extends AbstractParser
             if (isTypeGroupChat) {
                 final var mucOptions = conversation.getMucOptions();
                 final boolean currentSelf = mucOptions.isSelf(counterpart);
+                if (currentSelf && query == null && !isForwarded && replace != null
+                        && replace.getId() != null && mXmppConnectionService.consumeOwnMucEditReflection(
+                            account, conversation, packet, replace.getId())) {
+                    return;
+                }
                 final boolean verifiedRenameEcho = !currentSelf
                         && mucOptions.isVerifiedPendingSelfNickEcho(
                                 counterpart, remoteMsgId,
