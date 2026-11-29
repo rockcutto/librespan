@@ -480,6 +480,8 @@ class DatabaseSecureMessagePayloadCoordinatorRecoveryTest {
             InvocationHandler { proxy, method, args ->
                 val values = args ?: emptyArray<Any?>()
                 when (method.name) {
+                    "supportsLocalRevisions" -> false
+
                     "hasMessageForAccount" ->
                         key(values[0] as String, values[1] as String) in ownedMessages
 

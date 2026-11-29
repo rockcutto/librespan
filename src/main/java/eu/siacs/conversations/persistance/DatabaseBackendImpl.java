@@ -6751,6 +6751,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final ContentValues values = new ContentValues();
         values.put(SECURE_MESSAGE_PAYLOAD_CONTENT_ID, replacement.getContentId());
         values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
+        if (managedEditWrites) {
+            return getWritableDatabase().update(SECURE_MESSAGE_PAYLOAD_REFERENCE_TABLENAME, values,
+                    "account_uuid=? AND message_uuid=? AND content_id=? AND edit_basis IS NULL"
+                        + LocalRevisionPublication.NO_TYPED_REPLACEMENT_RESERVATION,
+                    new String[]{expected.getAccountUuid(), expected.getMessageUuid(), expected.getContentId(),
+                            replacement.getAccountUuid(), replacement.getContentId(), replacement.getContentId()}) == 1;
+        }
         return getWritableDatabase()
                         .update(
                                 SECURE_MESSAGE_PAYLOAD_REFERENCE_TABLENAME,
@@ -6760,7 +6767,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                         + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
                                         + "=? AND "
                                         + SECURE_MESSAGE_PAYLOAD_CONTENT_ID
-                                        + "=?" + (managedEditWrites ? " AND edit_basis IS NULL" : ""),
+                                        + "=?",
                                 new String[] {
                                     expected.getAccountUuid(),
                                     expected.getMessageUuid(),
@@ -6918,7 +6925,24 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public boolean acceptCommittedEdit(String publicationId, SecureMessagePayloadReference verified) {
-        return managedEditWrites && SecureEditAcceptance.accept(getWritableDatabase(), publicationId, verified);
+        return acceptCommittedEdit(publicationId, verified, () -> true);
+    }
+
+    @Override
+    public boolean acceptCommittedEdit(String publicationId, SecureMessagePayloadReference verified,
+                                       java.util.function.BooleanSupplier admission) {
+        return managedEditWrites && SecureEditAcceptance.accept(getWritableDatabase(), publicationId, verified, admission);
+    }
+
+    @Override
+    public void cancelUnlinkedEditPublication(String account, String message) {
+        if (!managedEditWrites) return;
+        ContentValues failed = new ContentValues();
+        failed.put("phase", "FAILED");
+        failed.put("updated_at", System.currentTimeMillis());
+        getWritableDatabase().update(SECURE_MESSAGE_PAYLOAD_PUBLICATION_TABLENAME, failed,
+                "account_uuid=? AND message_uuid=? AND edit_intent IS NOT NULL"
+                    + " AND phase IN ('PREPARED','STORE_COMMITTED')", new String[]{account, message});
     }
 
     @Override
@@ -7076,6 +7100,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         values.put(SECURE_MESSAGE_PAYLOAD_PHASE, record.getPhase().name());
         values.put(SECURE_MESSAGE_PAYLOAD_CREATED_AT, record.getCreatedAt());
         values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, record.getUpdatedAt());
+        if (managedEditWrites) {
+            SQLiteDatabase db = getWritableDatabase();
+            db.beginTransaction();
+            try (Cursor current = db.rawQuery("SELECT 1 FROM secure_message_payload_reference"
+                    + " WHERE account_uuid=? AND message_uuid=? AND content_id=?",
+                    new String[]{record.getAccountUuid(), record.getMessageUuid(), record.getContentId()})) {
+                if (!current.moveToFirst() || db.insert(SECURE_MESSAGE_PAYLOAD_RETIREMENT_TABLENAME, null, values) == -1) {
+                    return false;
+                }
+                db.setTransactionSuccessful();
+                return true;
+            } finally {
+                db.endTransaction();
+            }
+        }
         return getWritableDatabase()
                         .insert(
                                 SECURE_MESSAGE_PAYLOAD_RETIREMENT_TABLENAME,

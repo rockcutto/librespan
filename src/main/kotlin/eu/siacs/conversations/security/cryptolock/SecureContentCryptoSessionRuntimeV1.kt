@@ -166,11 +166,36 @@ object SecureContentCryptoSessionRuntimeV1 {
     @JvmStatic
     fun invalidatePresentationForPrivacy() {
         synchronized(monitor) {
+            publicationPrivacySuspended = true
             invalidatePresentationLocked()
         }
     }
 
+    @Volatile
+    private var publicationPrivacySuspended = false
+
+    internal fun onPublicationPrivacyRestored() {
+        synchronized(monitor) {
+            if (publicationPrivacySuspended) {
+                invalidatePresentationLocked()
+                publicationPrivacySuspended = false
+            }
+        }
+    }
+
+    @JvmStatic
+    fun permitsPublicationGeneration(candidate: Long): Boolean =
+        !publicationPrivacySuspended && presentationGeneration == candidate
+
+    @Volatile
+    private var presentationGeneration = 1L
+
+    /** Memory-only. Publication workers must never hold the crypto monitor across I/O. */
+    @JvmStatic
+    fun presentationGeneration(): Long = presentationGeneration
+
     private fun invalidatePresentationLocked() {
+        presentationGeneration++
         for (listener in presentationInvalidationListeners) {
             try {
                 listener.run()
@@ -452,6 +477,7 @@ object SecureContentCryptoSessionRuntimeV1 {
     fun suspendForPrivacy(context: Context) {
         initialize(context)
         synchronized(monitor) {
+            publicationPrivacySuspended = true
             val previous = state
             retireMasterKeyLocked()
             val record = activeRecordLocked()
@@ -496,6 +522,7 @@ object SecureContentCryptoSessionRuntimeV1 {
             }
             retireMasterKeyLocked()
             activationTransactionId = null
+            publicationPrivacySuspended = false
             state = SecureContentCryptoSessionStateV1.INACTIVE
             return true
         }

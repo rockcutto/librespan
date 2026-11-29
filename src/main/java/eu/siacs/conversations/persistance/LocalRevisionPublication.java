@@ -52,6 +52,20 @@ final class LocalRevisionPublication {
                 && !exists(db, "SELECT 1 FROM secure_message_payload_retirement WHERE " + OWNER, a, m);
     }
 
+    static boolean newCandidateAvailable(SQLiteDatabase db, String account, String content) {
+        return !exists(db, "SELECT 1 FROM " + REFERENCE + " WHERE account_uuid=? AND content_id=?",
+                        account, content)
+                && !exists(db, "SELECT 1 FROM " + PUBLICATION + " WHERE account_uuid=?"
+                        + " AND (content_id=? OR previous_content_id=?)", account, content, content)
+                && !exists(db, "SELECT 1 FROM secure_message_payload_retirement"
+                        + " WHERE account_uuid=? AND content_id=?", account, content);
+    }
+
+    static final String NO_TYPED_REPLACEMENT_RESERVATION =
+            " AND NOT EXISTS (SELECT 1 FROM " + PUBLICATION
+                    + " WHERE account_uuid=? AND edit_intent IS NOT NULL"
+                    + " AND (content_id=? OR previous_content_id=?))";
+
     // The standard writers are still used by other rows in an opt-in database. Serialize
     // their admission with birth/acceptance, even before the first reference exists.
     static boolean insertUnmanaged(SQLiteDatabase db, String table, ContentValues values) {
@@ -94,7 +108,8 @@ final class LocalRevisionPublication {
         if (db.inTransaction()) throw new IllegalStateException("Preparation owns its transaction");
         db.beginTransaction();
         try {
-            if (!activeAuthor(db, a, author) || !uncontested(db, a, m, id) || exists(db, "SELECT 1 FROM " + RECEIPT
+            if (!activeAuthor(db, a, author) || !uncontested(db, a, m, id)
+                    || !newCandidateAvailable(db, a, p.getContentId()) || exists(db, "SELECT 1 FROM " + RECEIPT
                     + " WHERE " + OWNER + " AND wire_id=?", a, m, id)) return false;
             if (original) {
                 // Never adopt a pre-existing Message. Birth of the local row and its evidence

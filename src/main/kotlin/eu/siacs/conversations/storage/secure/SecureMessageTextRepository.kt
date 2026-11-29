@@ -1,6 +1,7 @@
 package eu.siacs.conversations.storage.secure
 
 import android.os.SystemClock
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
 import eu.siacs.conversations.persistance.DatabaseBackend
@@ -47,6 +48,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private data class CacheEntry(
         val text: String,
         val message: WeakReference<Message>,
+        val generation: Long,
     )
 
     private val previewCache: LinkedHashMap<CacheKey, CacheEntry> =
@@ -67,7 +69,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 val message = eldest.value.message.get()
                 if (message != null && isConversationPreview(message)) {
                     previewCache[eldest.key] =
-                        CacheEntry(eldest.value.text, WeakReference(message))
+                        CacheEntry(eldest.value.text, WeakReference(message), eldest.value.generation)
                 }
                 // Cache eviction is not presentation invalidation. A live Message owns its
                 // already-verified transient plaintext until an explicit lifecycle/security
@@ -633,6 +635,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         pinPreview: Boolean = false,
     ): SecureMessagePayloadReference {
         rejectDurablyRetracted(message)
+        val generation = if (trackEditPresentation) SecureContentCryptoSessionRuntimeV1.presentationGeneration() else 0L
         val context = contextOf(message)
         val persistedReference =
             if (readPlan != null) {
@@ -665,11 +668,11 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                     persistedReference.contentId,
                 )
             val cached = cache[key] ?: previewCache[key]
-            if (cached != null) {
+            if (cached != null && cached.generation == generation) {
                 rejectDurablyRetracted(message)
-                applyVerifiedBody(message, cached.text, persistedReference, promoteLegacy)
+                applyVerifiedBody(message, cached.text, persistedReference, promoteLegacy, generation)
                 rejectDurablyRetracted(message)
-                val refreshedEntry = CacheEntry(cached.text, WeakReference(message))
+                val refreshedEntry = CacheEntry(cached.text, WeakReference(message), generation)
                 cache[key] = refreshedEntry
                 if (pinPreview) {
                     previewCache[key] = refreshedEntry
@@ -723,7 +726,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 snapshot.metadata.namespace,
             )
             rejectDurablyRetracted(message)
-            applyVerifiedBody(message, text, reference, promoteLegacy)
+            applyVerifiedBody(message, text, reference, promoteLegacy, generation)
             rejectDurablyRetracted(message)
             if (cacheResult) {
                 val key =
@@ -732,7 +735,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                         reference.messageUuid,
                         reference.contentId,
                     )
-                val entry = CacheEntry(text, WeakReference(message))
+                val entry = CacheEntry(text, WeakReference(message), generation)
                 cache[key] = entry
                 if (pinPreview) {
                     previewCache[key] = entry
@@ -768,7 +771,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             }
         if (cached != null) {
             previewCache[cached.key] =
-                CacheEntry(cached.value.text, WeakReference(message))
+                CacheEntry(cached.value.text, WeakReference(message), cached.value.generation)
         }
     }
 
@@ -777,12 +780,16 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         text: String,
         reference: SecureMessagePayloadReference,
         promoteLegacy: Boolean,
+        generation: Long,
     ) {
         if (message.isModerated || message.isRetracted) return
         if (promoteLegacy) {
             message.promoteLegacyToVerifiedProtectedBody(text)
         } else if (trackEditPresentation) {
-            message.setVerifiedEditPresentation(text, reference)
+            if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                throw IOException("Protected edit presentation was revoked")
+            }
+            message.setVerifiedEditPresentation(text, reference, generation)
         } else {
             message.setVerifiedProtectedBody(text)
         }

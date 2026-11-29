@@ -92,6 +92,7 @@ object InactiveDevicePrivacyRuntimeV1 {
             val now = System.currentTimeMillis()
             InactiveDevicePrivacyStoreV1(context.applicationContext)
                 .write(InactiveDevicePrivacyPolicyV1.active(now))
+            SecureContentCryptoSessionRuntimeV1.onPublicationPrivacyRestored()
         }
     }
 
@@ -104,6 +105,7 @@ object InactiveDevicePrivacyRuntimeV1 {
             val now = System.currentTimeMillis()
             InactiveDevicePrivacyStoreV1(context.applicationContext)
                 .write(InactiveDevicePrivacyPolicyV1.active(now))
+            SecureContentCryptoSessionRuntimeV1.onPublicationPrivacyRestored()
         }
     }
 

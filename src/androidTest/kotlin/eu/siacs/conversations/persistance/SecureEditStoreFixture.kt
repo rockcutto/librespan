@@ -7,6 +7,7 @@ import eu.siacs.conversations.storage.secure.SecureContentAccountRegistry
 import eu.siacs.conversations.storage.secure.SecureContentMetadata
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadContext
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationPhase
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import java.util.UUID
 import org.junit.Assert.*
@@ -43,12 +44,20 @@ internal object SecureEditStoreFixture {
             db.execSQL("DROP TRIGGER stop_edit")
             assertEquals(prev, backend.findSecureMessagePayloadReference(account, message))
             val pending = backend.secureMessagePayloadPublications.single()
+            assertEquals(SecureMessagePayloadPublicationPhase.PREPARED, pending.phase)
+            // The unadmitted candidate cannot resume with a new generation after restart.
             currentStore = RuntimeSecureContentStore(context, registry)
             val restarted = DatabaseSecureMessagePayloadCoordinator(currentStore, backend)
             reader = restarted
             restarted.recoverInterruptedPublications()
             assertEquals(pending, backend.secureMessagePayloadPublications.single())
-            restarted.finishCommittedEdit(pending)
+            restarted.recoverInterruptedEditPublications()
+            assertTrue(backend.secureMessagePayloadPublications.isEmpty())
+            assertEquals(prev, backend.findSecureMessagePayloadReference(account, message))
+            assertNull(currentStore.find(account, pending.contentId))
+            val retry = restarted.beginFirstArchivedEdit(prev, edit)
+            retry.openPlaintextOutputStream().use { it.write("after".toByteArray()) }
+            retry.commitAndPublish()
         } else {
             writer.commitAndPublish()
         }

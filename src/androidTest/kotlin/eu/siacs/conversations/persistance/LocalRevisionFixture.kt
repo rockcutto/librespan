@@ -32,23 +32,24 @@ internal object LocalRevisionFixture {
         assertFalse(initial.secureMessagePayloadPublications.any { it.messageUuid == abandonedId })
         assertEquals(SecureMessagePayloadMode.UNAVAILABLE, initial.getSecureMessagePayloadMode("a", abandonedId))
 
+        val deletedWriter = first.beginOwnOriginal(room)
+        val deletedId = deletedWriter.context.messageUuid
+        deletedWriter.openPlaintextOutputStream().use { it.write("delete me".toByteArray()) }
+        val deletedAttempt = initial.secureMessagePayloadPublications.single { it.messageUuid == deletedId }
+        first.retire("a", deletedId)
+        db.execSQL("DELETE FROM messages WHERE uuid=?", arrayOf(deletedId))
+        first.recoverInterruptedEditPublications()
+        assertTrue(initial.secureMessagePayloadPublications.any { it.publicationId == deletedAttempt.publicationId })
+        assertThrows(IllegalStateException::class.java) { deletedWriter.commitAndPublish() }
+        first.recoverInterruptedEditPublications()
+        assertFalse(initial.hasMessageForAccount("a", deletedId))
+        assertFalse(initial.secureMessagePayloadPublications.any { it.publicationId == deletedAttempt.publicationId })
+
         val birth = first.beginOwnOriginal(room)
         val m = birth.context.messageUuid
         birth.openPlaintextOutputStream().use { it.write("original".toByteArray()) }
-        val originalIntent = initial.secureMessagePayloadPublications.single { it.messageUuid == m }
         assertFalse(initial.linkSecureMessagePayloadReference(SecureMessagePayloadReference("a", m, "alien")))
-        db.execSQL("CREATE TRIGGER fail_birth BEFORE INSERT ON secure_message_payload_reference" +
-            " BEGIN SELECT RAISE(ABORT,'injected'); END")
-        assertThrows(RuntimeException::class.java) { birth.commitAndPublish() }
-        assertNull(initial.findSecureMessagePayloadReference("a", m))
-        db.execSQL("DROP TRIGGER fail_birth")
-        // Persisted PREPARED is possible even if the Store commit already succeeded.
-        db.execSQL("UPDATE secure_message_payload_publication SET phase='PREPARED' WHERE publication_id=?",
-            arrayOf(originalIntent.publicationId))
-        first.recoverInterruptedEditPublications()
-        first.recoverInterruptedEditPublications()
-        assertFalse(initial.secureMessagePayloadPublications.any { it.messageUuid == m })
-        val original = requireNotNull(initial.findSecureMessagePayloadReference("a", m))
+        val original = birth.commitAndPublish()
         assertEquals(SecureMessagePayloadMode.PROTECTED, initial.getSecureMessagePayloadMode("a", m))
         val row = db.rawQuery("SELECT * FROM messages WHERE uuid=?", arrayOf(m)).use {
             assertTrue(it.moveToFirst())
@@ -68,7 +69,23 @@ internal object LocalRevisionFixture {
         assertTrue(repo.hydrate(row)) // Cache hit must couple the original content ID to its text.
         assertEquals(original, requireNotNull(row.openOwnEdit()).base().previous())
         assertEquals("original", requireNotNull(row.openOwnEdit()).text())
-        val writer = first.beginOwnRevision(opened.base())
+        val privacy = eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
+        val revokedWriter = first.beginOwnRevision(opened.base())
+        val stream = revokedWriter.openPlaintextOutputStream()
+        stream.write("part".toByteArray())
+        privacy.invalidatePresentationForPrivacy()
+        try {
+            assertNull(row.openOwnEdit())
+            assertThrows(java.io.IOException::class.java) { stream.write("late".toByteArray()) }
+            assertThrows(java.io.IOException::class.java) { revokedWriter.commitAndPublish() }
+        } finally {
+            privacy.onPublicationPrivacyRestored()
+            first.recoverInterruptedEditPublications()
+        }
+        assertThrows(java.io.IOException::class.java) { first.beginOwnRevision(opened.base()) }
+        assertEquals(original, initial.findSecureMessagePayloadReference("a", m))
+        assertTrue(repo.hydrate(row))
+        val writer = first.beginOwnRevision(requireNotNull(row.openOwnEdit()).base())
         writer.openPlaintextOutputStream().use { it.write("edit one".toByteArray()) }
         db.execSQL("CREATE TRIGGER fail_receipt BEFORE INSERT ON secure_message_edit_receipt" +
             " BEGIN SELECT RAISE(ABORT,'injected'); END")
@@ -84,6 +101,8 @@ internal object LocalRevisionFixture {
             cursor.getString(0)
         }
 
+        db.execSQL("UPDATE secure_message_payload_publication SET phase='STORE_COMMITTED' WHERE publication_id=?",
+            arrayOf(pending.publicationId))
         val restartedBackend = reopen.get()
         val store = RuntimeSecureContentStore(context, registry)
         val restarted = DatabaseSecureMessagePayloadCoordinator(store, restartedBackend)
@@ -92,10 +111,17 @@ internal object LocalRevisionFixture {
         restarted.recoverInterruptedEditPublications()
         restarted.recoverInterruptedEditPublications()
         assertTrue(restartedBackend.secureMessagePayloadPublications.isEmpty())
-        val e1 = requireNotNull(restartedBackend.findSecureMessagePayloadReference("a", m))
+        assertNull(store.find("a", pending.contentId))
+        assertEquals(original, restartedBackend.findSecureMessagePayloadReference("a", m))
+        val retryRepo = SecureMessageTextRepository(restarted, restartedBackend, 8, true)
+        assertTrue(retryRepo.hydrate(row))
+        val retry = restarted.beginOwnRevision(requireNotNull(row.openOwnEdit()).base())
+        retry.openPlaintextOutputStream().use { it.write("edit one".toByteArray()) }
+        val e1 = retry.commitAndPublish()
         assertNotEquals(original, e1)
         val wire = restartedBackend.currentLocalWireId(e1, "room", "r@example", "a@example.org")
-        assertEquals(pending.publicationId, wire)
+        assertNotNull(wire)
+        assertNotEquals(pending.publicationId, wire)
         assertNull(restartedBackend.currentLocalWireId(original, "room", "r@example", "a@example.org"))
         assertNull(restartedBackend.currentLocalWireId(e1, "other", "r@example", "a@example.org"))
         assertThrows(java.io.IOException::class.java) { restarted.beginOwnRevision(opened.base()) }

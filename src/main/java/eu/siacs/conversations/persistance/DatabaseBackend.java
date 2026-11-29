@@ -424,6 +424,11 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default boolean prepareFirstArchivedEdit(SecureMessagePayloadPublicationRecord record, FirstArchivedEdit edit) {
         return false;
     }
+    default boolean acceptCommittedEdit(String publicationId, SecureMessagePayloadReference verified,
+                                        java.util.function.BooleanSupplier admission) {
+        return false;
+    }
+    default void cancelUnlinkedEditPublication(String account, String message) {}
     default boolean acceptCommittedEdit(String publicationId, SecureMessagePayloadReference verified) {
         return false;
     }

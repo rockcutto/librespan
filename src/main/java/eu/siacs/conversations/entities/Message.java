@@ -35,6 +35,7 @@ import eu.siacs.conversations.crypto.axolotl.FingerprintStatus;
 import eu.siacs.conversations.http.URL;
 import eu.siacs.conversations.services.AvatarService;
 import eu.siacs.conversations.storage.secure.MessagePayloadClassification;
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import eu.siacs.conversations.services.XmppConnectionService;
@@ -176,6 +177,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     @Nullable private transient SecureMessagePayloadMode secureMessagePayloadMode;
     @Nullable private transient String verifiedProtectedBody;
     @Nullable private transient SecureMessagePayloadReference verifiedEditReference;
+    private transient long verifiedEditGeneration;
     @Nullable private transient String wireUuid;
     @Nullable private transient String secureMediaMimeType;
     @Nullable private transient String secureMediaFileName;
@@ -1583,11 +1585,14 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     /** Called only with the reference that supplied the verified text (including cache hits). */
-    public synchronized void setVerifiedEditPresentation(String text, SecureMessagePayloadReference ref) {
+    public synchronized void setVerifiedEditPresentation(
+            String text, SecureMessagePayloadReference ref, long generation) {
+        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) return;
         setVerifiedProtectedBody(text);
         if (!moderated && !retracted && text != null && uuid.equals(ref.getMessageUuid())
                 && conversation.getAccount().getUuid().equals(ref.getAccountUuid())) {
             verifiedEditReference = ref;
+            verifiedEditGeneration = generation;
         }
     }
 
@@ -1595,13 +1600,14 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     @Nullable
     public synchronized OwnEditOpening openOwnEdit() {
         final SecureMessagePayloadReference ref = verifiedEditReference;
-        if (ref == null || !hasVerifiedProtectedBody() || !(conversation instanceof Conversation room)
+        if (ref == null || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(verifiedEditGeneration) || !hasVerifiedProtectedBody() || !(conversation instanceof Conversation room)
                 || room.getMode() != Conversation.MODE_MULTI || room.getJid() == null
                 || encryption != ENCRYPTION_NONE || type != TYPE_TEXT || !payloads.isEmpty()
                 || !uuid.equals(ref.getMessageUuid()) || !uuid.equals(getCorrectionTargetId())
                 || !room.getAccount().getUuid().equals(ref.getAccountUuid())) return null;
         return new OwnEditOpening(verifiedProtectedBody, ref, room.getUuid(),
-                room.getJid().asBareJid().toString(), OwnEditOpening.authorKey(room.getAccount()));
+                room.getJid().asBareJid().toString(), OwnEditOpening.authorKey(room.getAccount()),
+                verifiedEditGeneration);
     }
 
     public synchronized void clearVerifiedProtectedBody() {

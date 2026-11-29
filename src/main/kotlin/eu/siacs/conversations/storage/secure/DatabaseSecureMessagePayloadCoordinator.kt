@@ -2,6 +2,7 @@ package eu.siacs.conversations.storage.secure
 
 import android.util.Log
 import android.os.Looper
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
 import eu.siacs.conversations.entities.Account
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
@@ -158,6 +159,14 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         check(Looper.myLooper() != Looper.getMainLooper()) { "Local revision requires a worker" }
     }
 
+    private fun privacyGeneration() = SecureContentCryptoSessionRuntimeV1.presentationGeneration()
+
+    private fun requireEditAccess(generation: Long) {
+        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            throw IOException("Protected edit access was revoked")
+        }
+    }
+
     /** Birth and PREPARED are inserted together. No caller supplies an existing Message UUID. */
     internal fun beginOwnOriginal(room: Conversation): SecureMessagePayloadWriteSession {
         requireLocalWorker()
@@ -171,9 +180,10 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     internal fun beginOwnRevision(base: OwnEditOpening.Base): SecureMessagePayloadWriteSession {
         requireLocalWorker()
+        requireEditAccess(base.generation())
         val prev = base.previous()
         return beginWriteInternal(SecureMessagePayloadContext(prev.accountUuid, prev.messageUuid),
-            true, prev) { publication ->
+            true, prev, generation = base.generation()) { publication ->
             databaseBackend.prepareLocalRevision(publication, base.conversation(), base.room(), base.author(), null)
         }
     }
@@ -248,6 +258,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         previousReference: SecureMessagePayloadReference?,
         edit: FirstArchivedEdit? = null,
         creatingLocalRow: Boolean = false,
+        generation: Long = privacyGeneration(),
         prepareLocal: ((SecureMessagePayloadPublicationRecord) -> Boolean)? = null,
     ): SecureMessagePayloadWriteSession {
         require(creatingLocalRow || databaseBackend.hasMessageForAccount(context.accountUuid, context.messageUuid)) {
@@ -280,10 +291,12 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         val storeWriter: SecureContentWriteSession
         try {
             if (publication.hasEditIntent) {
+                requireEditAccess(generation)
                 val prepared = prepareLocal?.invoke(publication)
                     ?: databaseBackend.prepareFirstArchivedEdit(publication, requireNotNull(edit))
                 if (!prepared) throw IOException("Unable to persist secure edit evidence")
             }
+            if (publication.hasEditIntent) requireEditAccess(generation)
             handle = store.allocate(metadata)
             storeWriter = try {
                 store.beginWrite(handle)
@@ -306,6 +319,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             publication = publication,
             outgoingTextModeTracked = outgoingTextModeTracked,
             previousReference = previousReference,
+            generation = generation,
         )
     }
 
@@ -762,33 +776,23 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     private fun recoverTypedPublication(runtime: RuntimeSecureContentStore,
                                         publication: SecureMessagePayloadPublicationRecord) {
-        val candidate = runtime.findForPublicationRecovery(publication.accountUuid, publication.contentId)
         val current = databaseBackend.findSecureMessagePayloadReference(publication.accountUuid, publication.messageUuid)
-        val phase = publication.phase
-        val linked = phase == SecureMessagePayloadPublicationPhase.MESSAGE_LINKED ||
-            phase == SecureMessagePayloadPublicationPhase.FINALIZED
+        val linked = publication.phase == SecureMessagePayloadPublicationPhase.MESSAGE_LINKED ||
+            publication.phase == SecureMessagePayloadPublicationPhase.FINALIZED
         if (linked && current?.contentId == publication.contentId) {
             completePublicationRecovery(publication)
             return
         }
-        val ownerPresent = databaseBackend.hasMessageForAccount(publication.accountUuid, publication.messageUuid)
-        val superseded = current != null && current.contentId != publication.previousContentId &&
-            current.contentId != publication.contentId
-        val lostBase = current == null && publication.previousContentId != null
-        val incomplete = candidate == null || candidate.state == SecureContentState.FAILED ||
-            candidate.state == SecureContentState.ABORTED
-        if (linked || superseded || lostBase || !ownerPresent || incomplete ||
-            phase == SecureMessagePayloadPublicationPhase.FAILED) {
-            // A FAILED row fences the candidate until Store cleanup and the final SQLite
-            // transaction finish. Never touch the current reference or the previous object here.
-            if (!databaseBackend.canRetirePublicationObject(publication, publication.contentId)) return
-            check(databaseBackend.updateSecureMessagePayloadPublication(publication.publicationId,
-                SecureMessagePayloadPublicationPhase.FAILED))
-            retireTypedObject(runtime, publication, publication.contentId)
-            check(databaseBackend.discardFailedEditPublication(publication))
-        } else if (candidate?.state == SecureContentState.COMMITTED) {
-            completePublicationRecovery(publication)
+        // Store commit alone is not authorization to switch the current relation after restart.
+        // FAILED fences the unlinked candidate across crash/retry until cleanup is durable.
+        if (!databaseBackend.canRetirePublicationObject(publication, publication.contentId)) return
+        if (linked) {
+            publication.previousContentId?.let { retireTypedObject(runtime, publication, it) }
         }
+        check(databaseBackend.updateSecureMessagePayloadPublication(publication.publicationId,
+            SecureMessagePayloadPublicationPhase.FAILED))
+        retireTypedObject(runtime, publication, publication.contentId)
+        check(databaseBackend.discardFailedEditPublication(publication))
     }
 
     private fun retireTypedObject(runtime: RuntimeSecureContentStore,
@@ -803,7 +807,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     }
 
     /** Complete one committed typed attempt on the publication worker. */
-    internal fun finishCommittedEdit(publication: SecureMessagePayloadPublicationRecord) {
+    internal fun finishCommittedEdit(publication: SecureMessagePayloadPublicationRecord, generation: Long? = null) {
         require(publication.hasEditIntent)
         check(Looper.myLooper() != Looper.getMainLooper()) { "Edit recovery requires a worker" }
         synchronized(editFinalizationLock) {
@@ -813,7 +817,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 durable.accountUuid == publication.accountUuid && durable.messageUuid == publication.messageUuid &&
                 durable.contentId == publication.contentId && durable.previousContentId == publication.previousContentId &&
                 durable.namespace == publication.namespace) { "Edit publication evidence changed" }
-            completePublicationRecovery(durable)
+            check(generation != null || durable.phase == SecureMessagePayloadPublicationPhase.MESSAGE_LINKED ||
+                durable.phase == SecureMessagePayloadPublicationPhase.FINALIZED)
+            completePublicationRecovery(durable, generation ?: privacyGeneration())
         }
     }
 
@@ -851,7 +857,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     private fun completePublicationRecovery(
         publication: SecureMessagePayloadPublicationRecord,
+        generation: Long = privacyGeneration(),
     ) {
+        if (publication.hasEditIntent) requireEditAccess(generation)
         check(
             databaseBackend.hasMessageForAccount(
                 publication.accountUuid,
@@ -899,7 +907,10 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     verifyEditObject(old)
                 }
                 verifyEditObject(objectSnapshot)
-                databaseBackend.acceptCommittedEdit(publication.publicationId, newReference)
+                requireEditAccess(generation)
+                databaseBackend.acceptCommittedEdit(publication.publicationId, newReference) {
+                    SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
+                }
             }
             current == newReference -> true
             previous == null && current == null ->
@@ -917,6 +928,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 ),
             )
         }
+        if (publication.hasEditIntent) requireEditAccess(generation)
         indexCommittedPayload(newReference)
         check(promoteOutgoingTextModeIfTracked(publication))
         if (previous != null && publication.hasEditIntent && store is RuntimeSecureContentStore) {
@@ -955,7 +967,17 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         messageUuid: String,
     ) {
         if (accountUuid.isBlank() || messageUuid.isBlank()) return
+        if (databaseBackend.supportsLocalRevisions()) {
+            check(Looper.myLooper() != Looper.getMainLooper()) { "Edit retirement requires a worker" }
+        }
         mediaCoordinator.retire(accountUuid, messageUuid)
+        if (databaseBackend.supportsLocalRevisions()) {
+            synchronized(editFinalizationLock) {
+                databaseBackend.cancelUnlinkedEditPublication(accountUuid, messageUuid)
+                databaseBackend.findSecureMessagePayloadReference(accountUuid, messageUuid)?.let(::retirePayloadReference)
+            }
+            return
+        }
         val reference = databaseBackend.findSecureMessagePayloadReference(accountUuid, messageUuid)
             ?: return
         retire(reference)
@@ -972,9 +994,12 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         conversationUuid: String,
     ) {
         if (accountUuid.isBlank() || conversationUuid.isBlank()) return
-        databaseBackend.getMessageUuidsForConversation(accountUuid, conversationUuid)
-            .distinct()
-            .forEach { messageUuid -> mediaCoordinator.retire(accountUuid, messageUuid) }
+        val messageIds = databaseBackend.getMessageUuidsForConversation(accountUuid, conversationUuid).distinct()
+        if (databaseBackend.supportsLocalRevisions()) {
+            messageIds.forEach { retire(accountUuid, it) }
+            return
+        }
+        messageIds.forEach { messageUuid -> mediaCoordinator.retire(accountUuid, messageUuid) }
         databaseBackend.getSecureMessagePayloadReferencesForConversation(
             accountUuid,
             conversationUuid,
@@ -983,6 +1008,18 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     @Synchronized
     override fun retire(reference: SecureMessagePayloadReference) {
+        if (databaseBackend.supportsLocalRevisions()) {
+            check(Looper.myLooper() != Looper.getMainLooper()) { "Edit retirement requires a worker" }
+            synchronized(editFinalizationLock) {
+                databaseBackend.cancelUnlinkedEditPublication(reference.accountUuid, reference.messageUuid)
+                retirePayloadReference(reference)
+            }
+        } else {
+            retirePayloadReference(reference)
+        }
+    }
+
+    private fun retirePayloadReference(reference: SecureMessagePayloadReference) {
         val persisted = databaseBackend.findSecureMessagePayloadReference(
             reference.accountUuid,
             reference.messageUuid,
@@ -1020,6 +1057,15 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     @Synchronized
     override fun recoverInterruptedRetirements() {
+        if (databaseBackend.supportsLocalRevisions()) {
+            check(Looper.myLooper() != Looper.getMainLooper()) { "Edit retirement recovery requires a worker" }
+            synchronized(editFinalizationLock) { recoverPayloadRetirements() }
+        } else {
+            recoverPayloadRetirements()
+        }
+    }
+
+    private fun recoverPayloadRetirements() {
         databaseBackend.getSecureMessagePayloadRetirements().forEach { retirement ->
             try {
                 completeRetirement(retirement)
@@ -1066,7 +1112,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             contentId = retirement.contentId,
             namespace = retirement.namespace,
         )
-        val objectSnapshot = store.find(retirement.accountUuid, retirement.contentId)
+        val strictStore = (store as? RuntimeSecureContentStore)?.takeIf { databaseBackend.supportsLocalRevisions() }
+        val objectSnapshot = if (strictStore == null) store.find(retirement.accountUuid, retirement.contentId)
+            else strictStore.findForPublicationRecovery(retirement.accountUuid, retirement.contentId)
         if (objectSnapshot != null) {
             if (objectSnapshot.namespace != retirement.namespace ||
                 objectSnapshot.messageUuid != retirement.messageUuid
@@ -1074,7 +1122,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 throw IOException("Secure message retirement evidence conflicts with Store object")
             }
             store.delete(retirement.accountUuid, retirement.contentId)
-            if (store.find(retirement.accountUuid, retirement.contentId) != null) {
+            val remains = if (strictStore == null) store.find(retirement.accountUuid, retirement.contentId)
+                else strictStore.findForPublicationRecovery(retirement.accountUuid, retirement.contentId)
+            if (remains != null) {
                 throw IOException("Secure message payload remains available after retirement")
             }
         }
@@ -1225,12 +1275,29 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         private val publication: SecureMessagePayloadPublicationRecord,
         private val outgoingTextModeTracked: Boolean,
         private val previousReference: SecureMessagePayloadReference?,
+        private val generation: Long,
     ) : SecureMessagePayloadWriteSession {
         private var terminal = false
 
         override fun openPlaintextOutputStream(): OutputStream {
             check(!terminal) { "Secure message payload writer is terminal" }
-            return storeWriter.openPlaintextOutputStream()
+            if (publication.hasEditIntent) {
+                check(Looper.myLooper() != Looper.getMainLooper()) { "Edit publication requires a worker" }
+                requireEditAccess(generation)
+            }
+            val stream = storeWriter.openPlaintextOutputStream()
+            if (!publication.hasEditIntent) return stream
+            return object : java.io.FilterOutputStream(stream) {
+                override fun write(value: Int) {
+                    requireEditAccess(generation)
+                    out.write(value)
+                }
+
+                override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                    requireEditAccess(generation)
+                    out.write(bytes, offset, length)
+                }
+            }
         }
 
         override fun commitAndPublish(): SecureMessagePayloadReference =
@@ -1251,11 +1318,12 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             var transaction = untypedTransaction
             var storeCommitted = false
             try {
+                if (publication.hasEditIntent) requireEditAccess(generation)
                 transaction = untypedTransaction ?: storeWriter.finishAndBeginCommit()
                 transaction.commit()
                 storeCommitted = true
                 check(
-                    databaseBackend.updateSecureMessagePayloadPublication(
+                    publication.hasEditIntent || databaseBackend.updateSecureMessagePayloadPublication(
                         publication.publicationId,
                         SecureMessagePayloadPublicationPhase.STORE_COMMITTED,
                     ),
@@ -1269,7 +1337,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     namespace = context.namespace,
                 )
                 if (publication.hasEditIntent) {
-                    finishCommittedEdit(publication)
+                    finishCommittedEdit(publication, generation)
                     terminal = true
                     return reference
                 }

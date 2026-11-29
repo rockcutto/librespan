@@ -69,7 +69,8 @@ final class SecureEditAcceptance {
         try (Cursor current = db.rawQuery("SELECT 1 FROM " + REFERENCE
                 + " WHERE " + OWNER + " AND content_id=? AND edit_basis='original'",
                 new String[] {owner[0], owner[1], record.getPreviousContentId()})) {
-            if (!current.moveToFirst() || !eligibleOwner(db, owner, record.getPublicationId(), edit)) return false;
+            if (!current.moveToFirst() || !eligibleOwner(db, owner, record.getPublicationId(), edit)
+                    || !LocalRevisionPublication.newCandidateAvailable(db, owner[0], record.getContentId())) return false;
             ContentValues row = new ContentValues();
             row.put("publication_id", record.getPublicationId());
             row.put("account_uuid", owner[0]);
@@ -90,6 +91,12 @@ final class SecureEditAcceptance {
     }
 
     static boolean accept(SQLiteDatabase db, String publicationId, SecureMessagePayloadReference verified) {
+        return accept(db, publicationId, verified, () -> true);
+    }
+
+    static boolean accept(SQLiteDatabase db, String publicationId, SecureMessagePayloadReference verified,
+                          java.util.function.BooleanSupplier admission) {
+        if (!admission.getAsBoolean()) return false;
         if (db.inTransaction()) throw new IllegalStateException("Edit acceptance owns its transaction");
         String[] owner = {verified.getAccountUuid(), verified.getMessageUuid()};
         db.beginTransaction();
@@ -102,6 +109,7 @@ final class SecureEditAcceptance {
             if (LocalRevisionPublication.localIntent(intent)) {
                 if (!LocalRevisionPublication.accept(db, verified, publicationId, pending.getString(0),
                         intent, pending.getString(2))) return false;
+                if (!admission.getAsBoolean()) return false;
                 db.setTransactionSuccessful();
                 return true;
             }
@@ -115,6 +123,7 @@ final class SecureEditAcceptance {
             if ("MESSAGE_LINKED".equals(phase) || "FINALIZED".equals(phase)) {
                 // No UPDATE on re-entry. Read/status/reaction changes may already be durable.
                 if (!exactCommittedState(db, owner, verified.getContentId(), edit, receipt)) return false;
+                if (!admission.getAsBoolean()) return false;
                 db.setTransactionSuccessful();
                 return true;
             }
@@ -138,6 +147,7 @@ final class SecureEditAcceptance {
             linked.put("updated_at", System.currentTimeMillis());
             if (db.update(PUBLICATION, linked, "publication_id=? AND phase=?",
                     new String[] {publicationId, phase}) != 1) return false;
+            if (!admission.getAsBoolean()) return false;
             db.setTransactionSuccessful();
             return true;
         } catch (JSONException | IllegalArgumentException invalid) {

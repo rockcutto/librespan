@@ -249,6 +249,21 @@ public class SecureEditAcceptanceTest {
         assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
     }
 
+    @Test public void revocationAfterSqlMutationsRollsBackBeforeAdmission() {
+        var checks = new java.util.concurrent.atomic.AtomicInteger();
+        assertFalse(backend.acceptCommittedEdit("p", candidate, () -> checks.getAndIncrement() == 0));
+        assertEquals(2, checks.get());
+        assertOld();
+    }
+
+    @Test public void deletionFencePreventsPreparedCandidateFromLinking() {
+        backend.cancelUnlinkedEditPublication("a", "m");
+        assertFalse(backend.acceptCommittedEdit("p", candidate));
+        assertEquals("FAILED", scalar("SELECT phase FROM secure_message_payload_publication"));
+        assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
+        assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+    }
+
     @Test public void deletionOfAccountCascadesThroughTheRealSchema() {
         assertTrue(accept());
         db.execSQL("DELETE FROM accounts WHERE uuid='a'");

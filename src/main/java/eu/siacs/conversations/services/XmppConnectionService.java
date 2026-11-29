@@ -5233,6 +5233,7 @@ public class XmppConnectionService extends Service {
                     if (databaseBackend != null && databaseBackend.supportsLocalRevisions()) {
                         final var coordinator = getSecureMessagePayloadCoordinator();
                         if (coordinator instanceof DatabaseSecureMessagePayloadCoordinator databaseCoordinator) {
+                            databaseCoordinator.recoverInterruptedRetirements();
                             databaseCoordinator.recoverInterruptedEditPublications();
                         }
                     }
