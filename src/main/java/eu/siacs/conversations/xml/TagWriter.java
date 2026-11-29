@@ -33,19 +33,23 @@ public class TagWriter {
                 if (finished && writeQueue.isEmpty()) {
                     break;
                 }
+                QueuedStanza output = null;
                 try {
-                    final var output = writeQueue.take();
+                    output = writeQueue.take();
                     if (output.admit() != null && !output.admit().getAsBoolean()) {
                         // On a counted stream a skipped stanza would desynchronize every later h.
-                        finished = true;
-                        output.closeStream().run();
-                        break;
+                        throw new IOException("Counted stanza admission was revoked");
                     }
                     outputStream.write(output.stanza().toString());
                     if (writeQueue.isEmpty()) {
                         outputStream.flush();
                     }
                 } catch (Exception e) {
+                    if (output != null && output.closeStream() != null) {
+                        // A failed guarded write also leaves the peer's handled count uncertain.
+                        finished = true;
+                        output.closeStream().run();
+                    }
                     break;
                 }
             }

@@ -255,7 +255,7 @@ public class XmppConnection implements Runnable {
         this.appSettings = mXmppConnectionService.getAppSettings();
         this.presenceListener = new PresenceParser(service, account);
         this.unregisteredIqListener = new IqParser(service, account);
-        this.messageListener = new MessageParser(service, account);
+        this.messageListener = new MessageParser(service, account, this::ownsInboundMessage);
         this.bindListener = new BindProcessor(service, account);
     }
 

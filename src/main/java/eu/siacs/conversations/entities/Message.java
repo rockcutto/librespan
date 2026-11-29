@@ -601,7 +601,8 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     public synchronized String getBody() {
         if (moderated || retracted) return "";
         if (secureMessagePayloadMode != null) {
-            return verifiedProtectedBody == null ? "" : verifiedProtectedBody;
+            final String verified = getVerifiedProtectedBodyOrNull();
+            return verified == null ? "" : verified;
         }
         return body;
     }
@@ -1550,13 +1551,14 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public synchronized boolean hasVerifiedProtectedBody() {
-        return !moderated && secureMessagePayloadMode == SecureMessagePayloadMode.PROTECTED
-                && verifiedProtectedBody != null;
+        return getVerifiedProtectedBodyOrNull() != null;
     }
 
     @Nullable
     public synchronized String getVerifiedProtectedBodyOrNull() {
-        return !moderated && secureMessagePayloadMode == SecureMessagePayloadMode.PROTECTED
+        return !moderated && !retracted && secureMessagePayloadMode == SecureMessagePayloadMode.PROTECTED
+                && (verifiedEditReference == null
+                    || SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(verifiedEditGeneration))
                 ? verifiedProtectedBody
                 : null;
     }
@@ -1631,7 +1633,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
 
     public synchronized String getBodyForSecurePublication() {
         if (moderated || retracted) return "";
-        return secureMessagePayloadMode == null ? body : verifiedProtectedBody;
+        return secureMessagePayloadMode == null ? body : getVerifiedProtectedBodyOrNull();
     }
 
     public synchronized void setWireUuid(@Nullable final String wireUuid) {

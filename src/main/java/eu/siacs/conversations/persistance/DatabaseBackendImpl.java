@@ -6945,9 +6945,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public LocalRevisionReplay.Result inspectLocalEcho(
             String account, String conversation, String room, String author, String target,
-            String wire, String archive, SecureMessagePayloadReference verified) {
+            String wire, String archive, SecureMessagePayloadReference verified,
+            boolean fromMam, java.util.function.BooleanSupplier admission) {
         return managedEditWrites ? LocalRevisionPublication.inspectEcho(getWritableDatabase(), account,
-                conversation, room, author, target, wire, archive, verified)
+                conversation, room, author, target, wire, archive, verified, fromMam, admission)
                 : LocalRevisionReplay.INELIGIBLE.result();
     }
 

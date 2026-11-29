@@ -7,6 +7,7 @@ import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadContext;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationRecord;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
+import java.util.function.BooleanSupplier;
 import net.zetetic.database.sqlcipher.SQLiteDatabase;
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -154,7 +155,10 @@ final class LocalRevisionPublication {
     private static boolean predecessor(SQLiteDatabase db, String a, String m, String prev,
                                        String conv, String room, String author) {
         return exists(db, "SELECT 1 FROM " + REFERENCE + " r WHERE r.account_uuid=? AND r.message_uuid=?"
-                + " AND r.content_id=? AND (r.edit_basis=? OR (r.edit_basis='edit' AND EXISTS"
+                + " AND r.content_id=? AND ((r.edit_basis=? AND EXISTS (SELECT 1 FROM messages m"
+                + " WHERE m.uuid=r.message_uuid AND m.roomStanzaId IS NOT NULL AND m.roomStanzaId<>''"
+                + " AND m.status IN (" + Message.STATUS_SEND_RECEIVED + "," + Message.STATUS_SEND_DISPLAYED
+                + "))) OR (r.edit_basis='edit' AND EXISTS"
                 + " (SELECT 1 FROM " + RECEIPT + " e WHERE e.account_uuid=r.account_uuid"
                 + " AND e.message_uuid=r.message_uuid AND e.content_id=r.content_id AND e.conversation_uuid=?"
                 + " AND e.counterpart=? AND e.target_id=r.message_uuid AND e.author_kind='local'"
@@ -243,7 +247,7 @@ final class LocalRevisionPublication {
         }
     }
 
-    // Match outgoing Message.putEdited(originalTarget, previousServerId); receipts keep every wire ID.
+    // Keep the original archive anchor. Receipts carry the correction identities separately.
     private static boolean retainTarget(SQLiteDatabase db, String m) throws JSONException {
         try (Cursor c = db.rawQuery("SELECT edited,serverMsgId FROM messages WHERE uuid=?", new String[]{m})) {
             if (!c.moveToFirst()) return false;
@@ -260,7 +264,6 @@ final class LocalRevisionPublication {
                 edits.put(new JSONObject().put("edited_id", m).put("server_msg_id", server));
             ContentValues values = new ContentValues();
             values.put(Message.EDITED, edits.toString());
-            values.putNull(Message.SERVER_MSG_ID);
             return db.update(Message.TABLENAME, values, "uuid=?", new String[]{m}) == 1;
         }
     }
@@ -291,13 +294,28 @@ final class LocalRevisionPublication {
         values.put(Message.STATUS, status);
         if (serverId != null) values.put(Message.SERVER_MSG_ID, serverId);
         if (roomId != null) values.put(Message.ROOM_STANZA_ID, roomId);
-        return db.update(Message.TABLENAME, values, "uuid=? AND conversationUuid=? AND retracted=0 AND moderated=0"
+        String selection = "uuid=? AND conversationUuid=? AND retracted=0 AND moderated=0"
                 + " AND coalesce(deleted,0)=0 AND EXISTS (SELECT 1 FROM secure_message_payload_reference r"
                 + " JOIN conversations c ON c.accountUuid=r.account_uuid WHERE c.uuid=messages.conversationUuid"
                 + " AND r.account_uuid=? AND r.message_uuid=messages.uuid AND substr(r.edit_basis,1,?)=?)"
                 + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement t"
-                + " WHERE t.account_uuid=? AND t.message_uuid=messages.uuid)",
-                new String[]{uuid, conversation, account, Integer.toString(PREFIX.length()), PREFIX, account}) == 1;
+                + " WHERE t.account_uuid=? AND t.message_uuid=messages.uuid)"
+                + " AND (status NOT IN (" + Message.STATUS_SEND_RECEIVED + "," + Message.STATUS_SEND_DISPLAYED
+                + ") OR status<=?)";
+        var args = new java.util.ArrayList<>(java.util.List.of(uuid, conversation, account,
+                Integer.toString(PREFIX.length()), PREFIX, account, Integer.toString(status)));
+        if (serverId != null) {
+            selection += " AND (serverMsgId IS NULL OR serverMsgId=?)";
+            args.add(serverId);
+        }
+        if (roomId != null) {
+            selection += " AND (roomStanzaId IS NULL OR roomStanzaId=?)"
+                    + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=messages.conversationUuid"
+                    + " AND other.uuid<>messages.uuid AND other.roomStanzaId=?)";
+            args.add(roomId);
+            args.add(roomId);
+        }
+        return db.update(Message.TABLENAME, values, selection, args.toArray(new String[0])) == 1;
     }
 
     /** Exact committed revision only. This is also the ID for a retry after process death. */
@@ -326,7 +344,9 @@ final class LocalRevisionPublication {
      */
     static LocalRevisionReplay.Result inspectEcho(SQLiteDatabase db, String account, String conv, String room,
                                            String author, String target, String wire, String archive,
-                                           SecureMessagePayloadReference verified) {
+                                           SecureMessagePayloadReference verified, boolean fromMam,
+                                           BooleanSupplier admission) {
+        if (!admission.getAsBoolean()) return LocalRevisionReplay.UNAVAILABLE.result();
         if (db.inTransaction()) throw new IllegalStateException("Reflection owns its transaction");
         db.beginTransaction();
         try {
@@ -359,7 +379,7 @@ final class LocalRevisionPublication {
                     if (!predecessor(db, account, target, head, conv, room, author)) {
                         return LocalRevisionReplay.UNAVAILABLE.result();
                     }
-                    if (boundArchive == null) return LocalRevisionReplay.STALE.result();
+                    if (!fromMam) return LocalRevisionReplay.STALE.result();
                     var currentReference = new SecureMessagePayloadReference(account, target, head,
                             SecureMessagePayloadContext.NAMESPACE);
                     if (currentWire(db, currentReference, conv, room, author, false) == null) {
@@ -368,8 +388,15 @@ final class LocalRevisionPublication {
                     if (verified == null) {
                         return new LocalRevisionReplay.Result(LocalRevisionReplay.VERIFY_STALE, currentReference);
                     }
-                    return verified.equals(currentReference) ? LocalRevisionReplay.STALE_CONFIRMED.result()
-                            : LocalRevisionReplay.STALE.result();
+                    if (!verified.equals(currentReference)) return LocalRevisionReplay.STALE.result();
+                    // The retired body cannot be compared. A trusted archive can establish the
+                    // identity of this superseded receipt without modifying the current revision.
+                    if (boundArchive == null && !bindArchive(db, account, target, content, archive)) {
+                        return LocalRevisionReplay.CONFLICT.result();
+                    }
+                    if (!admission.getAsBoolean()) return LocalRevisionReplay.UNAVAILABLE.result();
+                    db.setTransactionSuccessful();
+                    return LocalRevisionReplay.STALE_CONFIRMED.result();
                 }
             }
             var reference = new SecureMessagePayloadReference(account, target, content,
@@ -381,15 +408,22 @@ final class LocalRevisionPublication {
                 return new LocalRevisionReplay.Result(LocalRevisionReplay.VERIFY, reference);
             }
             if (!reference.equals(verified)) return LocalRevisionReplay.CONFLICT.result();
+            if (!admission.getAsBoolean()) return LocalRevisionReplay.UNAVAILABLE.result();
             if (boundArchive != null) return LocalRevisionReplay.DUPLICATE.result();
-            ContentValues values = new ContentValues();
-            values.put("archive_id", archive);
-            if (db.update(RECEIPT, values, OWNER + " AND content_id=? AND archive_id IS NULL",
-                    new String[]{account, target, content}) != 1) return LocalRevisionReplay.CONFLICT.result();
+            if (!bindArchive(db, account, target, content, archive)) return LocalRevisionReplay.CONFLICT.result();
+            if (!admission.getAsBoolean()) return LocalRevisionReplay.UNAVAILABLE.result();
             db.setTransactionSuccessful();
             return LocalRevisionReplay.BOUND.result();
         } finally {
             db.endTransaction();
         }
+    }
+
+    private static boolean bindArchive(SQLiteDatabase db, String account, String target, String content,
+                                       String archive) {
+        ContentValues values = new ContentValues();
+        values.put("archive_id", archive);
+        return db.update(RECEIPT, values, OWNER + " AND content_id=? AND archive_id IS NULL",
+                new String[]{account, target, content}) == 1;
     }
 }

@@ -230,8 +230,9 @@ public class SecureEditAcceptanceTest {
     @Test public void localAcceptanceRechecksCapturedPredecessorAtTheLastTransaction() {
         db.execSQL("DELETE FROM secure_message_payload_publication");
         db.execSQL("UPDATE conversations SET contactJid='r@example' WHERE uuid='room'");
-        db.execSQL("UPDATE messages SET status=2, carbon=0, counterpart='r@example',remoteMsgId=NULL,"
-                + "deleted=0 WHERE uuid='m'");
+        db.execSQL("UPDATE messages SET status=" + Message.STATUS_SEND_RECEIVED
+                + ", carbon=0, counterpart='r@example', remoteMsgId=NULL, roomStanzaId='original-room-id',"
+                + " deleted=0 WHERE uuid='m'");
         String basis = "UPDATE secure_message_payload_reference SET edit_basis=";
         db.execSQL(basis + "NULL");
         var p = new eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationRecord(

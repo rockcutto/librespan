@@ -96,7 +96,15 @@ public class MessageParser extends AbstractParser
             Arrays.asList("accept", "propose", "proceed", "reject", "retract", "ringing", "finish");
 
     public MessageParser(final XmppConnectionService service, final Account account) {
+        this(service, account, () -> true);
+    }
+
+    private final java.util.function.BooleanSupplier ownsInboundStream;
+
+    public MessageParser(final XmppConnectionService service, final Account account,
+            final java.util.function.BooleanSupplier ownsInboundStream) {
         super(service, account);
+        this.ownsInboundStream = ownsInboundStream;
     }
 
     enum RoomStanzaIdentityDisposition {
@@ -1192,7 +1200,8 @@ public class MessageParser extends AbstractParser
                 if (query != null && query.muc() && replace != null && replace.getId() != null) {
                     final Boolean persisted = mXmppConnectionService.persistOwnArchivedEdit(
                             account, conversation, packet, replace.getId(),
-                            query.getConversation() == conversation ? serverMsgId : null);
+                            query.getConversation() == conversation ? result.getAttribute("id") : null,
+                            ownsInboundStream);
                     if (persisted != null) {
                         mamOutcome(mamResult, persisted);
                         return;
@@ -1201,13 +1210,30 @@ public class MessageParser extends AbstractParser
                 final boolean currentSelf = mucOptions.isSelf(counterpart);
                 if (query == null && !isForwarded && replace != null
                         && replace.getId() != null && mXmppConnectionService.consumeOwnMucEditReflection(
-                            account, conversation, packet, replace.getId())) {
+                            account, conversation, packet, replace.getId(), ownsInboundStream)) {
                     return;
                 }
                 final boolean verifiedRenameEcho = !currentSelf
                         && mucOptions.isVerifiedPendingSelfNickEcho(
                                 counterpart, remoteMsgId,
                                 id -> conversation.findSentMessageWithUuid(id) != null);
+                if (Config.SCS_OWN_MUC_EDIT_WRITER && replacementId == null && body != null) {
+                    final boolean currentRoomEcho = !isForwarded && (currentSelf || verifiedRenameEcho);
+                    final String archiveId = query != null && query.muc() && query.getConversation() == conversation
+                            ? result.getAttribute("id") : null;
+                    final boolean ownArchive = archiveId != null && !archiveId.isBlank()
+                            && occupant != null && mucOptions.isSelf(occupant.getId());
+                    if (currentRoomEcho || ownArchive) {
+                        final String roomId = MucModerationProtocol.roomStanzaId(packet, conversation.getJid());
+                        final Boolean persisted = mXmppConnectionService.consumeManagedOriginalReflection(
+                                conversation, remoteMsgId, serverMsgId,
+                                roomId == null ? archiveId : roomId, ownArchive, ownsInboundStream);
+                        if (persisted != null) {
+                            mamOutcome(mamResult, persisted);
+                            return;
+                        }
+                    }
+                }
                 if (currentSelf || verifiedRenameEcho) {
                     status = Message.STATUS_SEND_RECEIVED;
                     isCarbon = true; // not really carbon but received from another resource

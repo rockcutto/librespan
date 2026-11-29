@@ -426,7 +426,8 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
                                       String room, String author) { return null; }
     default LocalRevisionReplay.Result inspectLocalEcho(
             String account, String conversation, String room, String author, String target,
-            String wire, String archive, SecureMessagePayloadReference verified) {
+            String wire, String archive, SecureMessagePayloadReference verified,
+            boolean fromMam, java.util.function.BooleanSupplier admission) {
         return LocalRevisionReplay.INELIGIBLE.result();
     }
 

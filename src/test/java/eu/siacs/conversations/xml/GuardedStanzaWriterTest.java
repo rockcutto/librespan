@@ -5,6 +5,8 @@ import static org.junit.Assert.assertTrue;
 
 import im.conversations.android.xmpp.model.stanza.Message;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -15,6 +17,26 @@ import org.robolectric.RobolectricTestRunner;
 
 @RunWith(RobolectricTestRunner.class)
 public class GuardedStanzaWriterTest {
+    @Test
+    public void guardedWriteFailureClosesTheStream() throws Exception {
+        final TagWriter writer = new TagWriter();
+        final var closed = new CountDownLatch(1);
+        writer.setOutputStream(new OutputStream() {
+            @Override public void write(int value) throws IOException {
+                throw new IOException("injected socket write failure");
+            }
+        });
+        try {
+            final var correction = new Message();
+            correction.setBody("guarded-body");
+            writer.writeStanzaAsync(correction, () -> true, closed::countDown);
+            assertTrue(closed.await(5, TimeUnit.SECONDS));
+            assertTrue(writer.await(5, TimeUnit.SECONDS));
+        } finally {
+            writer.forceClose();
+        }
+    }
+
     @Test
     public void revokedCountedStanzaClosesStreamWithoutWritingItOrLaterStanzas() throws Exception {
         final TagWriter writer = new TagWriter();

@@ -41,7 +41,10 @@ internal class LocalRevisionEcho private constructor(
             val target = packet.getOnlyExtension(Replace::class.java)?.id
             val roomIds = packet.getExtensions(StanzaId::class.java).filter { it.by == bare }
             if (roomIds.size > 1) return null
-            val archive = roomIds.singleOrNull()?.id ?: mamArchiveId
+            val roomId = roomIds.singleOrNull()?.id
+            if (roomIds.isNotEmpty() && (roomId.isNullOrBlank() || (mamArchiveId != null && roomId != mamArchiveId)))
+                return null
+            val archive = mamArchiveId ?: roomId
             val body = packet.body ?: return null
             if (wire.isNullOrBlank() || target.isNullOrBlank() || archive.isNullOrBlank() ||
                 wire.length > 1024 || target.length > 1024 || archive.length > 1024 || body.count != 1 ||

@@ -9339,6 +9339,11 @@ public class ConversationFragment extends XmppFragment
     }
 
     private boolean storeNextMessage(String msg) {
+        final Message correcting = conversation.getCorrectingMessage();
+        if (correcting != null && XmppConnectionService.routesOwnMucEdit(correcting)) {
+            // An edit opening is process-local. Persist only the ordinary draft it displaced.
+            msg = conversation.getDraftMessage();
+        }
         final boolean participating =
                 conversation.getMode() == Conversational.MODE_SINGLE
                         || conversation.getMucOptions().participating();

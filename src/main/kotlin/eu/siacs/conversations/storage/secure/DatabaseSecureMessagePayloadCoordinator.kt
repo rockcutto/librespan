@@ -249,13 +249,23 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     /** Rebuild a correction exclusively from its accepted SCS object on the send worker. */
     @Throws(IOException::class)
-    fun readPendingOwnRevision(room: Conversation, ref: SecureMessagePayloadReference, generation: Long): String? {
+    fun readPendingOwnRevision(room: Conversation, ref: SecureMessagePayloadReference, generation: Long): String? =
+        readOwnRevision(room, ref, generation, pendingOnly = true)
+
+    @Throws(IOException::class)
+    fun readCurrentOwnRevision(room: Conversation, ref: SecureMessagePayloadReference, generation: Long): String? =
+        readOwnRevision(room, ref, generation, pendingOnly = false)
+
+    private fun readOwnRevision(
+        room: Conversation, ref: SecureMessagePayloadReference, generation: Long, pendingOnly: Boolean,
+    ): String? {
         requireLocalWorker()
         requireEditAccess(generation)
         val author = OwnEditOpening.authorKey(room.account)
-        if (databaseBackend.pendingLocalEditWireId(ref, room.uuid, room.jid.asBareJid().toString(), author) == null) {
-            return null
-        }
+        val bare = room.jid.asBareJid().toString()
+        val wire = if (pendingOnly) databaseBackend.pendingLocalEditWireId(ref, room.uuid, bare, author)
+            else databaseBackend.currentLocalWireId(ref, room.uuid, bare, author)
+        if (wire == null) return null
         return open(ref).use { session ->
             val bytes = ByteArray(MAXIMUM_TEXT_BYTES + 1)
             try {
@@ -297,21 +307,22 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             submit.asBoolean
     }
 
-    /** For an authenticated direct groupchat delivery on this account. No MAM outcome is emitted. */
+    /** Match a groupchat delivery admitted by the parser on the current stream. */
     @JvmOverloads
-    fun bindOwnReflection(account: Account, room: Conversation, packet: Packet, mamArchiveId: String? = null): LocalRevisionReplay {
+    fun bindOwnReflection(account: Account, room: Conversation, packet: Packet, mamArchiveId: String? = null,
+                          ownsStream: java.util.function.BooleanSupplier = java.util.function.BooleanSupplier { true }): LocalRevisionReplay {
         requireLocalWorker()
         val generation = privacyGeneration()
-        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
-            return LocalRevisionReplay.UNAVAILABLE
+        val admission = java.util.function.BooleanSupplier {
+            ownsStream.asBoolean && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
         }
+        if (!admission.asBoolean) return LocalRevisionReplay.UNAVAILABLE
         val echo = LocalRevisionEcho.from(account, room, packet, mamArchiveId) ?: return LocalRevisionReplay.INELIGIBLE
         val roomJid = room.jid.asBareJid().toString()
         val author = OwnEditOpening.authorKey(account)
         val initial = databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
-            echo.target, echo.wire, echo.archive, null)
+            echo.target, echo.wire, echo.archive, null, mamArchiveId != null, admission)
         val verifyStale = initial.outcome() == LocalRevisionReplay.VERIFY_STALE
-        if (verifyStale && mamArchiveId == null) return LocalRevisionReplay.STALE
         if (!verifyStale && initial.outcome() != LocalRevisionReplay.VERIFY) return initial.outcome()
         val ref = requireNotNull(initial.reference())
         val matches = try {
@@ -331,15 +342,12 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         if (matches != true) {
             // The head or retirement may have changed while opening the Store object.
             val current = databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
-                echo.target, echo.wire, echo.archive, null).outcome()
+                echo.target, echo.wire, echo.archive, null, mamArchiveId != null, admission).outcome()
             if (current != LocalRevisionReplay.VERIFY && current != LocalRevisionReplay.VERIFY_STALE) return current
             return if (matches == null) LocalRevisionReplay.UNAVAILABLE else LocalRevisionReplay.CONFLICT
         }
-        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
-            return LocalRevisionReplay.UNAVAILABLE
-        }
         return databaseBackend.inspectLocalEcho(account.uuid, room.uuid, roomJid, author,
-            echo.target, echo.wire, echo.archive, ref).outcome()
+            echo.target, echo.wire, echo.archive, ref, mamArchiveId != null, admission).outcome()
     }
 
     private fun matchesLocalBody(ref: SecureMessagePayloadReference, text: String): Boolean? {
