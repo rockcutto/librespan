@@ -7,7 +7,7 @@ package eu.siacs.conversations.storage.secure
  * relation and retire the old object only after the new committed relation is authoritative.
  * The record contains no plaintext, path, URI, blob locator or key material.
  */
-data class SecureMessagePayloadPublicationRecord(
+data class SecureMessagePayloadPublicationRecord @JvmOverloads constructor(
     val publicationId: String,
     val accountUuid: String,
     val messageUuid: String,
@@ -17,6 +17,7 @@ data class SecureMessagePayloadPublicationRecord(
     val createdAt: Long,
     val updatedAt: Long,
     val previousContentId: String? = null,
+    val hasEditIntent: Boolean = false,
 ) {
     init {
         require(publicationId.isNotBlank()) { "publicationId must not be blank" }

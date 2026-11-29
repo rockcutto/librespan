@@ -1,0 +1,257 @@
+package eu.siacs.conversations.persistance;
+
+import static org.junit.Assert.*;
+
+import android.content.Context;
+import android.content.ContextWrapper;
+import android.database.Cursor;
+import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
+import eu.siacs.conversations.entities.Conversation;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
+import java.io.File;
+import java.util.UUID;
+import net.zetetic.database.sqlcipher.SQLiteDatabase;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+
+/** Exercises only the DB half. The fixture supplies an already-verified candidate. */
+@RunWith(AndroidJUnit4.class)
+public class SecureEditAcceptanceTest {
+    private final FirstArchivedEdit edit = new FirstArchivedEdit(
+            "room", "origin", "r@example/nick", "peer@example", "wire", "archive");
+    private final SecureMessagePayloadReference candidate =
+            new SecureMessagePayloadReference("a", "m", "new", "secure-message-payload");
+    private DatabaseBackendImpl backend;
+    private SQLiteDatabase db;
+    private Context isolated;
+    private File file;
+
+    @Before public void setUp() {
+        System.loadLibrary("sqlcipher");
+        // The test APK's private directory is independent of the messenger's history database.
+        Context testApk = InstrumentationRegistry.getInstrumentation().getContext();
+        file = testApk.getDatabasePath("edit-" + UUID.randomUUID());
+        isolated = new ContextWrapper(testApk) {
+            @Override public File getDatabasePath(String name) { return file; }
+            @Override public Context getApplicationContext() { return this; }
+        };
+        open();
+        db.execSQL("INSERT INTO accounts(uuid,username,server,keys) VALUES('a','a','example.org','{}')");
+        db.execSQL("INSERT INTO conversations(uuid,accountUuid,mode) VALUES('room','a',?)",
+                new Object[] {Conversation.MODE_MULTI});
+        db.execSQL("INSERT INTO messages(uuid,conversationUuid,status,type,body,encryption,remoteMsgId,"
+                + "counterpart,trueCounterpart,edited,read,reactions) VALUES"
+                + "('m','room',0,0,'',0,'origin','r@example/nick','peer@example','[]',1,'[]')");
+        db.execSQL("INSERT INTO secure_message_payload_mode(account_uuid,message_uuid,mode,updated_at)"
+                + " VALUES('a','m','protected',1)");
+        db.execSQL("INSERT INTO secure_message_payload_reference(account_uuid,message_uuid,content_id,"
+                + "created_at,updated_at,edit_basis) VALUES('a','m','old',1,1,'original')");
+        db.execSQL("INSERT INTO secure_message_payload_publication(publication_id,account_uuid,message_uuid,"
+                + "content_id,previous_content_id,namespace,phase,created_at,updated_at,edit_intent)"
+                + " VALUES('p','a','m','new','old','secure-message-payload','STORE_COMMITTED',1,1,?)",
+                new Object[] {edit.encode()});
+    }
+
+    private void open() {
+        backend = new DatabaseBackendImpl(isolated, "isolated-edit-test", true);
+        db = backend.getWritableDatabase();
+        assertEquals(file.getAbsolutePath(), db.getPath());
+    }
+
+    @After public void close() {
+        if (backend != null) backend.close();
+        if (file != null) android.database.sqlite.SQLiteDatabase.deleteDatabase(file);
+    }
+
+    private boolean accept() {
+        return SecureEditAcceptance.accept(db, "p", candidate);
+    }
+
+    private String scalar(String sql) {
+        try (Cursor c = db.rawQuery(sql, null)) {
+            assertTrue(c.moveToFirst());
+            return c.getString(0);
+        }
+    }
+
+    private void assertOld() {
+        assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
+        assertEquals("[]", scalar("SELECT edited FROM messages"));
+        assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+        assertEquals("STORE_COMMITTED", scalar("SELECT phase FROM secure_message_payload_publication"));
+    }
+
+    @Test public void acceptsOnceAndRecognizesExactLinkedResultAcrossReopen() throws Exception {
+        assertTrue(accept());
+        backend.close();
+        open();
+        assertEquals("new", scalar("SELECT content_id FROM secure_message_payload_reference"));
+        assertEquals("edit", scalar("SELECT edit_basis FROM secure_message_payload_reference"));
+        assertEquals(edit.editedColumn(), scalar("SELECT edited FROM messages"));
+        assertEquals("MESSAGE_LINKED", scalar("SELECT phase FROM secure_message_payload_publication"));
+        assertEquals("1", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+        db.execSQL("UPDATE messages SET read=0,reactions='updated' WHERE uuid='m'");
+        assertTrue(accept());
+        assertEquals("0", scalar("SELECT read FROM messages"));
+        assertEquals("updated", scalar("SELECT reactions FROM messages"));
+        db.execSQL("UPDATE secure_message_edit_receipt SET author_id='other'");
+        assertFalse(accept());
+    }
+
+    @Test public void helperUpgrades64WithoutClassifyingExistingRows() {
+        // Reconstruct the two v64 tables in the isolated test database, then reopen through
+        // the actual SQLCipher SQLiteOpenHelper upgrade callback.
+        db.execSQL("DROP TABLE secure_message_edit_receipt");
+        db.execSQL("ALTER TABLE secure_message_payload_reference DROP COLUMN edit_basis");
+        db.execSQL("ALTER TABLE secure_message_payload_publication DROP COLUMN edit_intent");
+        db.setVersion(64);
+        backend.close();
+        open();
+        assertEquals(65, db.getVersion());
+        assertNull(scalar("SELECT edit_basis FROM secure_message_payload_reference"));
+        assertNull(scalar("SELECT edit_intent FROM secure_message_payload_publication"));
+        assertOld();
+        assertFalse(backend.getSecureMessagePayloadPublications().get(0).getHasEditIntent());
+    }
+
+    @Test public void typedIntentRemainsVisibleToReadAndRepairExclusion() {
+        assertTrue(backend.getSecureMessagePayloadPublications().get(0).getHasEditIntent());
+    }
+
+    @Test public void historicalEmptyEditedDoesNotEstablishOriginal() {
+        db.execSQL("UPDATE secure_message_payload_reference SET edit_basis=NULL");
+        assertFalse(accept());
+        assertOld();
+    }
+
+    @Test public void rollbackIncludesReferenceMetadataReceiptAndPhase() {
+        db.execSQL("CREATE TRIGGER stop_phase BEFORE UPDATE OF phase ON secure_message_payload_publication"
+                + " BEGIN SELECT RAISE(ABORT,'injected test failure'); END");
+        assertThrows(RuntimeException.class, this::accept);
+        backend.close();
+        open();
+        assertOld();
+    }
+
+    @Test public void mismatchedOwnerUnknownIntentOrAnotherPendingWriterCannotPublish() {
+        assertFalse(SecureEditAcceptance.accept(db, "p",
+                new SecureMessagePayloadReference("b", "m", "new", candidate.getNamespace())));
+        db.execSQL("UPDATE secure_message_payload_publication SET edit_intent='{}'");
+        assertFalse(accept());
+        assertOld();
+        db.execSQL("UPDATE secure_message_payload_publication SET edit_intent=?", new Object[] {edit.encode()});
+        db.execSQL("INSERT INTO secure_message_payload_publication(publication_id,account_uuid,message_uuid,"
+                + "content_id,previous_content_id,namespace,phase,created_at,updated_at) VALUES"
+                + "('q','a','m','another','old','secure-message-payload','PREPARED',2,2)");
+        assertFalse(accept());
+        assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
+    }
+
+    @Test public void zeroRowMessageUpdateRollsBackReference() {
+        db.execSQL("UPDATE messages SET edited='[{}]'");
+        assertFalse(accept());
+        assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
+        assertEquals("[{}]", scalar("SELECT edited FROM messages"));
+        assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+    }
+
+    @Test public void staleFullRowCannotUndoReceiptOrIndependentActions() throws Exception {
+        eu.siacs.conversations.entities.Message stale =
+                backend.getMessageWithRemoteMsgId(roomEntity(), "origin");
+        assertNotNull(stale);
+        assertTrue(accept());
+        assertTrue(SecureEditAcceptance.updateRead(db, "a", "room", "m", false));
+        assertFalse(SecureEditAcceptance.updateRead(db, "wrong", "room", "m", true));
+        var reaction = new eu.siacs.conversations.entities.Reaction(
+                "+1", true, eu.siacs.conversations.xmpp.Jid.of("r@example/nick"), null, null);
+        assertTrue(SecureEditAcceptance.updateReactions(db, "a", "room", "m", java.util.List.of(reaction)));
+        assertFalse(backend.updateMessage(stale, false));
+        assertFalse(backend.updateMessage(stale, "m"));
+        assertEquals(edit.editedColumn(), scalar("SELECT edited FROM messages"));
+        assertEquals("0", scalar("SELECT read FROM messages"));
+        assertTrue(scalar("SELECT reactions FROM messages").contains("+1"));
+        assertTrue(accept());
+    }
+
+    @Test public void independentDeliveryStatusUsesExpectedStateAndKeepsReadAndReactions() {
+        db.execSQL("UPDATE messages SET status=2 WHERE uuid='m'");
+        assertFalse(SecureEditAcceptance.updateSentStatus(db, "a", "room", "m", 1, 7));
+        assertTrue(SecureEditAcceptance.updateSentStatus(db, "a", "room", "m", 2, 7));
+        assertEquals("7", scalar("SELECT status FROM messages"));
+        assertEquals("1", scalar("SELECT read FROM messages"));
+        assertEquals("[]", scalar("SELECT reactions FROM messages"));
+    }
+
+    @Test public void releaseBackendPreservesOrdinaryUpdateAndRefusesTypedAcceptance() {
+        db.execSQL("UPDATE secure_message_payload_reference SET edit_basis=NULL");
+        db.execSQL("DELETE FROM secure_message_payload_publication");
+        backend.close();
+        backend = new DatabaseBackendImpl(isolated, "isolated-edit-test");
+        db = backend.getWritableDatabase();
+        var row = backend.getMessageWithRemoteMsgId(roomEntity(), "origin");
+        row.markUnread();
+        assertTrue(backend.updateMessage(row, false));
+        assertEquals("0", scalar("SELECT read FROM messages"));
+        assertFalse(backend.acceptCommittedEdit("p", candidate));
+        assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
+    }
+
+    private Conversation roomEntity() {
+        eu.siacs.conversations.entities.Account account;
+        try (Cursor c = db.rawQuery("SELECT * FROM accounts WHERE uuid='a'", null)) {
+            assertTrue(c.moveToFirst());
+            account = eu.siacs.conversations.entities.Account.fromCursor(c);
+        }
+        var room = new Conversation("room", "test", null, "a",
+                eu.siacs.conversations.xmpp.Jid.of("r@example"), 1L, 0, Conversation.MODE_MULTI, "{}", null);
+        room.setAccount(account);
+        return room;
+    }
+
+    @Test public void typedStoreCommitUsesTheAtomicDatabaseBoundary() {
+        SecureEditStoreFixture.run(isolated, backend, db, edit, false);
+    }
+
+    @Test public void committedStoreObjectSurvivesImplicitRecoveryAndCanFinishExplicitly() {
+        SecureEditStoreFixture.run(isolated, backend, db, edit, true);
+    }
+
+    @Test public void localOriginalEditEchoAndRestartUseOnePredecessorAndOneWireIdentity() {
+        LocalRevisionFixture.exercise(isolated, roomEntity(), backend, db, () -> {
+            backend.close();
+            open();
+            return backend;
+        });
+    }
+
+    @Test public void localAcceptanceRechecksCapturedPredecessorAtTheLastTransaction() {
+        db.execSQL("DELETE FROM secure_message_payload_publication");
+        db.execSQL("UPDATE conversations SET contactJid='r@example' WHERE uuid='room'");
+        db.execSQL("UPDATE messages SET status=2, carbon=0, counterpart='r@example',remoteMsgId=NULL,"
+                + "deleted=0 WHERE uuid='m'");
+        String basis = "UPDATE secure_message_payload_reference SET edit_basis=";
+        db.execSQL(basis + "NULL");
+        var p = new eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationRecord(
+                "wire", "a", "m", "new", candidate.getNamespace(),
+                eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationPhase.PREPARED,
+                1, 1, "old", true);
+        assertFalse(backend.prepareLocalRevision(p, "room", "r@example", "a@example.org", null));
+        db.execSQL(basis + "?", new Object[] {"local-text-v1:" + new org.json.JSONArray()
+                .put("room").put("r@example").put("a@example.org").put(true)});
+        assertTrue(backend.prepareLocalRevision(p, "room", "r@example", "a@example.org", null));
+        db.execSQL("UPDATE secure_message_payload_reference SET content_id='winner'");
+        assertFalse(backend.acceptCommittedEdit("wire", candidate));
+        assertEquals("winner", scalar("SELECT content_id FROM secure_message_payload_reference"));
+        assertEquals("[]", scalar("SELECT edited FROM messages"));
+        assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+    }
+
+    @Test public void deletionOfAccountCascadesThroughTheRealSchema() {
+        assertTrue(accept());
+        db.execSQL("DELETE FROM accounts WHERE uuid='a'");
+        assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+    }
+}

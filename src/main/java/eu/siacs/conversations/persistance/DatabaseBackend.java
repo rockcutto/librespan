@@ -410,6 +410,21 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     /** Durable non-plaintext evidence for coordinator publication/recovery. */
     boolean createSecureMessagePayloadPublication(
             SecureMessagePayloadPublicationRecord record);
+    default boolean supportsLocalRevisions() { return false; }
+    default boolean prepareLocalRevision(SecureMessagePayloadPublicationRecord record, String conversation,
+                                         String room, String author, Message fresh) { return false; }
+    default String identifyLocalEcho(String account, String conversation, String room, String author, String target,
+                                     String wire, String archive) { return null; }
+    default String currentLocalWireId(SecureMessagePayloadReference ref, String conversation,
+                                      String room, String author) { return null; }
+    default boolean bindLocalEcho(SecureMessagePayloadReference ref, String conversation,
+                                 String room, String author, String wire, String archive) { return false; }
+    default boolean prepareFirstArchivedEdit(SecureMessagePayloadPublicationRecord record, FirstArchivedEdit edit) {
+        return false;
+    }
+    default boolean acceptCommittedEdit(String publicationId, SecureMessagePayloadReference verified) {
+        return false;
+    }
     List<SecureMessagePayloadPublicationRecord> getSecureMessagePayloadPublications();
     boolean updateSecureMessagePayloadPublication(
             String publicationId,

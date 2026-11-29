@@ -1,0 +1,294 @@
+package eu.siacs.conversations.persistance;
+
+import android.content.ContentValues;
+import android.database.Cursor;
+import eu.siacs.conversations.entities.Conversation;
+import eu.siacs.conversations.entities.Message;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadContext;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationRecord;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
+import net.zetetic.database.sqlcipher.SQLiteDatabase;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+/** SQLite operations for locally authored, unformatted groupchat text. No Store I/O here. */
+final class LocalRevisionPublication {
+    private static final String PUBLICATION = "secure_message_payload_publication";
+    private static final String REFERENCE = "secure_message_payload_reference";
+    private static final String RECEIPT = "secure_message_edit_receipt";
+    private static final String MODE = "secure_message_payload_mode";
+    private static final String OWNER = "account_uuid=? AND message_uuid=?";
+    private static final String PREFIX = "local-text-v1:";
+    private static final String ROOM = "c.accountUuid=? AND c.uuid=? AND"
+            + " (c.contactJid=? OR substr(c.contactJid,1,instr(c.contactJid,'/')-1)=?) AND c.mode="
+            + Conversation.MODE_MULTI;
+    private static final String LOCAL = " AND m.status>0 AND m.carbon=0 AND m.type=" + Message.TYPE_TEXT
+            + " AND m.encryption=" + Message.ENCRYPTION_NONE + " AND m.axolotl_fingerprint IS NULL"
+            + " AND m.counterpart=? AND (m.remoteMsgId IS NULL OR m.remoteMsgId=m.uuid)"
+            + " AND m.body='' AND COALESCE(m.payloads,'')='' AND COALESCE(m.oob,0)=0"
+            + " AND m.deleted=0 AND m.retracted=0 AND m.moderated=0";
+
+    private LocalRevisionPublication() {}
+
+    static boolean localIntent(String intent) { return intent != null && intent.startsWith(PREFIX); }
+
+    private static String encode(String conversation, String room, String author, boolean original) {
+        return PREFIX + new JSONArray().put(conversation).put(room).put(author).put(original).toString();
+    }
+
+    private static boolean exists(SQLiteDatabase db, String sql, String... args) {
+        try (Cursor c = db.rawQuery(sql, args)) { return c.moveToFirst(); }
+    }
+
+    private static boolean activeAuthor(SQLiteDatabase db, String account, String author) {
+        return exists(db, "SELECT 1 FROM accounts WHERE uuid=? AND username || '@' || server=?",
+                account, author);
+    }
+
+    private static boolean uncontested(SQLiteDatabase db, String a, String m, String publication) {
+        return !exists(db, "SELECT 1 FROM " + PUBLICATION + " WHERE " + OWNER
+                        + " AND publication_id<>?", a, m, publication)
+                && !exists(db, "SELECT 1 FROM secure_message_payload_retirement WHERE " + OWNER, a, m);
+    }
+
+    // The standard writers are still used by other rows in an opt-in database. Serialize
+    // their admission with birth/acceptance, even before the first reference exists.
+    static boolean insertUnmanaged(SQLiteDatabase db, String table, ContentValues values) {
+        String[] owner = {values.getAsString("account_uuid"), values.getAsString("message_uuid")};
+        db.beginTransaction();
+        try {
+            if (exists(db, "SELECT 1 FROM " + PUBLICATION + " WHERE " + OWNER
+                    + " AND edit_intent IS NOT NULL", owner)
+                    || exists(db, "SELECT 1 FROM " + REFERENCE + " WHERE " + OWNER
+                    + " AND edit_basis IS NOT NULL", owner)) return false;
+            if (db.insertWithOnConflict(table, null, values, SQLiteDatabase.CONFLICT_IGNORE) == -1) return false;
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private static boolean currentOwner(SQLiteDatabase db, String a, String m, String conv, String room,
+                                        String mode) {
+        return exists(db, "SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
+                + " JOIN " + MODE + " s ON s.account_uuid=c.accountUuid AND s.message_uuid=m.uuid"
+                + " WHERE " + ROOM + " AND m.uuid=?" + LOCAL + " AND s.mode=?",
+                a, conv, room, room, m, room, mode);
+    }
+
+    static boolean prepare(SQLiteDatabase db, SecureMessagePayloadPublicationRecord p,
+                           String conv, String room, String author, Message fresh) {
+        String a = p.getAccountUuid(), m = p.getMessageUuid(), id = p.getPublicationId();
+        boolean original = fresh != null;
+        if (conv == null || conv.isBlank() || conv.length() > 1024 || room == null
+                || author == null || author.isBlank() || author.length() > 3071 || room.isBlank() || room.length() > 3071 || !p.getHasEditIntent()
+                || !SecureMessagePayloadContext.NAMESPACE.equals(p.getNamespace())
+                || !"PREPARED".equals(p.getPhase().name())
+                || original != (p.getPreviousContentId() == null)) return false;
+        if (db.inTransaction()) throw new IllegalStateException("Preparation owns its transaction");
+        db.beginTransaction();
+        try {
+            if (!activeAuthor(db, a, author) || !uncontested(db, a, m, id) || exists(db, "SELECT 1 FROM " + RECEIPT
+                    + " WHERE " + OWNER + " AND wire_id=?", a, m, id)) return false;
+            if (original) {
+                // Never adopt a pre-existing Message. Birth of the local row and its evidence
+                // must be one transaction, including in the crash-before-Store-commit window.
+                if (!m.equals(fresh.getUuid()) || !conv.equals(fresh.getConversationUuid())
+                        || !a.equals(fresh.getConversation().getAccount().getUuid())
+                        || fresh.edited() || !m.equals(fresh.getCorrectionTargetId())
+                        || !exists(db, "SELECT 1 FROM conversations c WHERE " + ROOM, a, conv, room, room))
+                    return false;
+                ContentValues row = fresh.getContentValues();
+                row.put(Message.BODY, "");
+                db.insertOrThrow(Message.TABLENAME, null, row);
+                ContentValues mode = new ContentValues();
+                mode.put("account_uuid", a);
+                mode.put("message_uuid", m);
+                mode.put("mode", "pending");
+                mode.put("updated_at", p.getCreatedAt());
+                db.insertOrThrow(MODE, null, mode);
+            } else if (!predecessor(db, a, m, p.getPreviousContentId(), conv, room, author)) {
+                return false;
+            }
+            if (!currentOwner(db, a, m, conv, room, original ? "pending" : "protected")) return false;
+            ContentValues values = new ContentValues();
+            values.put("publication_id", id);
+            values.put("account_uuid", a);
+            values.put("message_uuid", m);
+            values.put("content_id", p.getContentId());
+            values.put("previous_content_id", p.getPreviousContentId());
+            values.put("namespace", p.getNamespace());
+            values.put("phase", p.getPhase().name());
+            values.put("created_at", p.getCreatedAt());
+            values.put("updated_at", p.getUpdatedAt());
+            values.put("edit_intent", encode(conv, room, author, original));
+            db.insertOrThrow(PUBLICATION, null, values);
+            db.setTransactionSuccessful();
+            return true;
+        } finally { db.endTransaction(); }
+    }
+
+    private static boolean predecessor(SQLiteDatabase db, String a, String m, String prev,
+                                       String conv, String room, String author) {
+        return exists(db, "SELECT 1 FROM " + REFERENCE + " r WHERE r.account_uuid=? AND r.message_uuid=?"
+                + " AND r.content_id=? AND (r.edit_basis=? OR (r.edit_basis='edit' AND EXISTS"
+                + " (SELECT 1 FROM " + RECEIPT + " e WHERE e.account_uuid=r.account_uuid"
+                + " AND e.message_uuid=r.message_uuid AND e.content_id=r.content_id AND e.conversation_uuid=?"
+                + " AND e.counterpart=? AND e.target_id=r.message_uuid AND e.author_kind='local'"
+                + " AND e.author_id=?)))", a, m, prev, encode(conv, room, author, true), conv, room, author);
+    }
+
+    /** Called inside the same transaction and after the same terminal Store check as archived edits. */
+    static boolean accept(SQLiteDatabase db, SecureMessagePayloadReference ref, String id, String prev,
+                          String intent, String phase) throws JSONException {
+        if (!db.inTransaction()) throw new IllegalStateException("Acceptance requires transaction");
+        if (intent.length() > 16384) return false;
+        JSONArray fields = new JSONArray(intent.substring(PREFIX.length()));
+        String conv = fields.getString(0), room = fields.getString(1), author = fields.getString(2);
+        boolean original = fields.getBoolean(3);
+        if (!intent.equals(encode(conv, room, author, original)) || original != (prev == null)) return false;
+        String a = ref.getAccountUuid(), m = ref.getMessageUuid(), next = ref.getContentId();
+        if (!activeAuthor(db, a, author) || !uncontested(db, a, m, id)) return false;
+        if ("MESSAGE_LINKED".equals(phase) || "FINALIZED".equals(phase)) {
+            if (!currentOwner(db, a, m, conv, room, "protected")
+                    || !exists(db, "SELECT 1 FROM " + REFERENCE + " WHERE " + OWNER
+                        + " AND content_id=? AND edit_basis=?", a, m, next, original ? intent : "edit"))
+                return false;
+            if (original) return exists(db, "SELECT 1 FROM messages WHERE uuid=?"
+                    + " AND (edited IS NULL OR edited='[]')", m);
+            return exists(db, "SELECT 1 FROM " + RECEIPT + " WHERE " + OWNER
+                    + " AND content_id=? AND previous_content_id=? AND wire_id=? AND conversation_uuid=?"
+                    + " AND counterpart=? AND target_id=? AND author_kind='local' AND author_id=?",
+                    a, m, next, prev, id, conv, room, m, author) && originalTargetIsRetained(db, m);
+        }
+        if (!"PREPARED".equals(phase) && !"STORE_COMMITTED".equals(phase)) return false;
+        if (!currentOwner(db, a, m, conv, room, original ? "pending" : "protected")) return false;
+        long now = System.currentTimeMillis();
+        ContentValues link = new ContentValues();
+        link.put("content_id", next);
+        link.put("edit_basis", original ? intent : "edit");
+        link.put("updated_at", now);
+        if (original) {
+            if (!exists(db, "SELECT 1 FROM messages WHERE uuid=? AND (edited IS NULL OR edited='[]')", m))
+                return false;
+            link.put("account_uuid", a);
+            link.put("message_uuid", m);
+            link.put("created_at", now);
+            db.insertOrThrow(REFERENCE, null, link);
+            ContentValues mode = new ContentValues();
+            mode.put("mode", "protected");
+            mode.put("updated_at", now);
+            if (db.update(MODE, mode, OWNER + " AND mode='pending'", new String[]{a, m}) != 1) return false;
+        } else {
+            if (!predecessor(db, a, m, prev, conv, room, author) || !retainTarget(db, m)
+                    || exists(db, "SELECT 1 FROM " + RECEIPT + " WHERE " + OWNER + " AND wire_id=?", a, m, id))
+                return false;
+            if (db.update(REFERENCE, link, OWNER + " AND content_id=?",
+                    new String[]{a, m, prev}) != 1) return false;
+            ContentValues e = new ContentValues();
+            e.put("account_uuid", a);
+            e.put("conversation_uuid", conv);
+            e.put("message_uuid", m);
+            e.put("previous_content_id", prev);
+            e.put("content_id", next);
+            e.put("target_id", m);
+            e.put("counterpart", room);
+            e.put("author_kind", "local");
+            e.put("author_id", author);
+            e.put("wire_id", id);
+            db.insertOrThrow(RECEIPT, null, e);
+        }
+        ContentValues linked = new ContentValues();
+        linked.put("phase", "MESSAGE_LINKED");
+        linked.put("updated_at", now);
+        return db.update(PUBLICATION, linked, "publication_id=? AND phase=?", new String[]{id, phase}) == 1;
+    }
+
+    private static boolean originalTargetIsRetained(SQLiteDatabase db, String m) throws JSONException {
+        try (Cursor c = db.rawQuery("SELECT edited FROM messages WHERE uuid=?", new String[]{m})) {
+            if (!c.moveToFirst() || c.isNull(0)) return false;
+            JSONArray edits = new JSONArray(c.getString(0));
+            return edits.length() > 0 && m.equals(edits.getJSONObject(0).opt("edited_id"));
+        }
+    }
+
+    // Match outgoing Message.putEdited(originalTarget, previousServerId); receipts keep every wire ID.
+    private static boolean retainTarget(SQLiteDatabase db, String m) throws JSONException {
+        try (Cursor c = db.rawQuery("SELECT edited,serverMsgId FROM messages WHERE uuid=?", new String[]{m})) {
+            if (!c.moveToFirst()) return false;
+            JSONArray edits = c.isNull(0) ? new JSONArray() : new JSONArray(c.getString(0));
+            if (edits.length() > 128) return false;
+            boolean present = false;
+            String server = c.getString(1);
+            for (int i = 0; i < edits.length(); i++) {
+                JSONObject e = edits.getJSONObject(i);
+                if (!m.equals(e.opt("edited_id"))) return false;
+                if (java.util.Objects.equals(server, e.opt("server_msg_id"))) present = true;
+            }
+            if (!present && edits.length() < 128)
+                edits.put(new JSONObject().put("edited_id", m).put("server_msg_id", server));
+            ContentValues values = new ContentValues();
+            values.put(Message.EDITED, edits.toString());
+            values.putNull(Message.SERVER_MSG_ID);
+            return db.update(Message.TABLENAME, values, "uuid=?", new String[]{m}) == 1;
+        }
+    }
+
+    /** Identify a committed local revision, including a superseded one, without mutating its receipt. */
+    static String identifyEcho(SQLiteDatabase db, String account, String conv, String room,
+                               String author, String target, String wire, String archive) {
+        String sql = "SELECT e.content_id FROM " + RECEIPT + " e JOIN messages m ON m.uuid=e.message_uuid"
+                + " JOIN conversations c ON c.uuid=m.conversationUuid WHERE " + ROOM
+                + " AND e.account_uuid=c.accountUuid AND e.conversation_uuid=c.uuid AND m.uuid=?" + LOCAL
+                + " AND e.target_id=m.uuid AND e.counterpart=m.counterpart AND e.author_kind='local'"
+                + " AND e.author_id=? AND e.author_id=(SELECT username || '@' || server FROM accounts WHERE uuid=c.accountUuid) AND e.wire_id=? AND (e.archive_id IS NULL OR e.archive_id=?)"
+                + " AND NOT EXISTS (SELECT 1 FROM " + RECEIPT + " x WHERE x.account_uuid=e.account_uuid"
+                + " AND x.conversation_uuid=c.uuid AND x.archive_id=? AND x.content_id<>e.content_id)";
+        try (Cursor c = db.rawQuery(sql, new String[]{account, conv, room, room, target, room,
+                author, wire, archive, archive})) {
+            if (!c.moveToFirst()) return null;
+            String id = c.getString(0);
+            return c.moveToNext() ? null : id;
+        }
+    }
+
+    /** Exact committed revision only. This is also the ID for a retry after process death. */
+    static String currentWire(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv, String room, String author) {
+        String sql = "SELECT e.wire_id FROM " + RECEIPT + " e JOIN " + REFERENCE
+                + " r ON e.account_uuid=r.account_uuid AND e.message_uuid=r.message_uuid AND e.content_id=r.content_id"
+                + " JOIN messages m ON m.uuid=r.message_uuid JOIN conversations c ON c.uuid=m.conversationUuid"
+                + " JOIN " + MODE + " s ON s.account_uuid=c.accountUuid AND s.message_uuid=m.uuid"
+                + " WHERE " + ROOM + " AND m.uuid=?" + LOCAL + " AND s.mode='protected' AND r.edit_basis='edit'"
+                + " AND e.account_uuid=c.accountUuid AND e.conversation_uuid=c.uuid AND e.content_id=?"
+                + " AND e.target_id=m.uuid AND e.counterpart=m.counterpart AND e.author_kind='local'"
+                + " AND e.author_id=? AND e.author_id=(SELECT username || '@' || server FROM accounts WHERE uuid=c.accountUuid) AND NOT EXISTS (SELECT 1 FROM " + PUBLICATION
+                + " p WHERE p.account_uuid=e.account_uuid AND p.message_uuid=m.uuid)"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement t"
+                + " WHERE t.account_uuid=e.account_uuid AND t.message_uuid=m.uuid)";
+        try (Cursor c = db.rawQuery(sql, new String[]{ref.getAccountUuid(), conv, room, room,
+                ref.getMessageUuid(), room, ref.getContentId(), author})) {
+            return c.moveToFirst() ? c.getString(0) : null;
+        }
+    }
+
+    static boolean bindEcho(SQLiteDatabase db, SecureMessagePayloadReference ref, String conv,
+                            String room, String author, String wire, String archive) {
+        if (wire == null || archive == null || archive.isBlank() || archive.length() > 1024) return false;
+        if (db.inTransaction()) throw new IllegalStateException("Reflection owns its transaction");
+        db.beginTransaction();
+        try {
+            if (!wire.equals(currentWire(db, ref, conv, room, author))) return false;
+            String[] ids = {ref.getAccountUuid(), ref.getMessageUuid(), ref.getContentId(), wire, archive};
+            if (exists(db, "SELECT 1 FROM " + RECEIPT + " WHERE account_uuid=? AND conversation_uuid=?"
+                    + " AND archive_id=? AND content_id<>?", ids[0], conv, archive, ids[2])) return false;
+            ContentValues values = new ContentValues();
+            values.put("archive_id", archive);
+            if (db.update(RECEIPT, values, OWNER + " AND content_id=? AND wire_id=?"
+                    + " AND (archive_id IS NULL OR archive_id=?)", ids) != 1) return false;
+            db.setTransactionSuccessful();
+            return true;
+        } finally { db.endTransaction(); }
+    }
+}

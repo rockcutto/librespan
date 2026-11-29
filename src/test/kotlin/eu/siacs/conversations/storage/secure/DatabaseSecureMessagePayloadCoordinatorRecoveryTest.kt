@@ -15,6 +15,33 @@ import org.junit.Test
 class DatabaseSecureMessagePayloadCoordinatorRecoveryTest {
 
     @Test
+    fun legacyRecoveryLeavesTypedEvidenceIntactAndContinuesWithOtherPublications() {
+        val store = FakeStore()
+        val database = FakeDatabaseState()
+        val coordinator = DatabaseSecureMessagePayloadCoordinator(store, database.backend)
+        val legacy = publication()
+        val typed = legacy.copy(
+            publicationId = "edit",
+            messageUuid = "other-message",
+            contentId = "other-content",
+            previousContentId = "old-content",
+            hasEditIntent = true,
+        )
+        database.publications[typed.publicationId] = typed
+        database.publications[legacy.publicationId] = legacy
+        database.ownedMessages += key(ACCOUNT, MESSAGE)
+        database.ownedMessages += key(ACCOUNT, typed.messageUuid)
+        store.objects[key(ACCOUNT, CONTENT)] = committedObject()
+
+        coordinator.recoverInterruptedPublications()
+
+        assertEquals(typed, database.publications[typed.publicationId])
+        assertNull(database.references[key(ACCOUNT, typed.messageUuid)])
+        assertFalse(legacy.publicationId in database.publications)
+        assertEquals(reference(), database.references[key(ACCOUNT, MESSAGE)])
+    }
+
+    @Test
     fun recoverPublicationPublishesMatchingCommittedObjectAndClearsEvidence() {
         val store = FakeStore()
         val database = FakeDatabaseState()

@@ -36,6 +36,7 @@ import eu.siacs.conversations.http.URL;
 import eu.siacs.conversations.services.AvatarService;
 import eu.siacs.conversations.storage.secure.MessagePayloadClassification;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.ui.util.PresenceSelector;
 import eu.siacs.conversations.ui.util.QuoteHelper;
@@ -174,6 +175,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     private volatile CachedAggregatedReactions aggregatedReactions;
     @Nullable private transient SecureMessagePayloadMode secureMessagePayloadMode;
     @Nullable private transient String verifiedProtectedBody;
+    @Nullable private transient SecureMessagePayloadReference verifiedEditReference;
     @Nullable private transient String wireUuid;
     @Nullable private transient String secureMediaMimeType;
     @Nullable private transient String secureMediaFileName;
@@ -614,6 +616,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         if (secureMessagePayloadMode == null) {
             this.body = body;
         } else {
+            verifiedEditReference = null;
             this.verifiedProtectedBody = body;
             this.body = "";
         }
@@ -628,6 +631,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         if (secureMessagePayloadMode == null) {
             this.body += append;
         } else {
+            verifiedEditReference = null;
             this.verifiedProtectedBody =
                     (this.verifiedProtectedBody == null ? "" : this.verifiedProtectedBody) + append;
             this.body = "";
@@ -727,6 +731,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         retracted = true;
         body = "";
         encryptedBody = null;
+        verifiedEditReference = null;
         verifiedProtectedBody = null;
         payloads.clear();
         relativeFilePath = null;
@@ -759,6 +764,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         moderatedAt = stamp;
         body = "";
         encryptedBody = null;
+        verifiedEditReference = null;
         verifiedProtectedBody = null;
         payloads.clear();
         relativeFilePath = null;
@@ -1496,10 +1502,12 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
 
     public synchronized void setSecureMessagePayloadMode(
             @Nullable final SecureMessagePayloadMode mode) {
+        if (secureMessagePayloadMode != mode) verifiedEditReference = null;
         this.secureMessagePayloadMode = mode;
         if (mode != null) {
             this.body = "";
             if (mode != SecureMessagePayloadMode.PROTECTED) {
+                verifiedEditReference = null;
                 this.verifiedProtectedBody = null;
             }
         }
@@ -1543,6 +1551,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
             throw new IllegalStateException("Protected text is not readable");
         }
         this.body = "";
+        verifiedEditReference = null;
         this.verifiedProtectedBody = text;
         this.isGeoUri = null;
         this.isEmojisOnly = null;
@@ -1565,6 +1574,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         }
         this.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED;
         this.body = "";
+        verifiedEditReference = null;
         this.verifiedProtectedBody = text;
         this.isGeoUri = null;
         this.isEmojisOnly = null;
@@ -1572,7 +1582,30 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         this.fileParams = null;
     }
 
+    /** Called only with the reference that supplied the verified text (including cache hits). */
+    public synchronized void setVerifiedEditPresentation(String text, SecureMessagePayloadReference ref) {
+        setVerifiedProtectedBody(text);
+        if (!moderated && !retracted && text != null && uuid.equals(ref.getMessageUuid())
+                && conversation.getAccount().getUuid().equals(ref.getAccountUuid())) {
+            verifiedEditReference = ref;
+        }
+    }
+
+    /** In-memory editor entry. Reopening, cancelling or losing a draft requires a fresh opening. */
+    @Nullable
+    public synchronized OwnEditOpening openOwnEdit() {
+        final SecureMessagePayloadReference ref = verifiedEditReference;
+        if (ref == null || !hasVerifiedProtectedBody() || !(conversation instanceof Conversation room)
+                || room.getMode() != Conversation.MODE_MULTI || room.getJid() == null
+                || encryption != ENCRYPTION_NONE || type != TYPE_TEXT || !payloads.isEmpty()
+                || !uuid.equals(ref.getMessageUuid()) || !uuid.equals(getCorrectionTargetId())
+                || !room.getAccount().getUuid().equals(ref.getAccountUuid())) return null;
+        return new OwnEditOpening(verifiedProtectedBody, ref, room.getUuid(),
+                room.getJid().asBareJid().toString(), OwnEditOpening.authorKey(room.getAccount()));
+    }
+
     public synchronized void clearVerifiedProtectedBody() {
+        verifiedEditReference = null;
         this.verifiedProtectedBody = null;
     }
 

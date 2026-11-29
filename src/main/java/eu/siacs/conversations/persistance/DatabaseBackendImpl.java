@@ -101,9 +101,10 @@ import org.jxmpp.stringprep.XmppStringprepException;
 class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     private final Context applicationContext;
+    private final boolean managedEditWrites;
 
     private static final String DATABASE_NAME = "history";
-    private static final int DATABASE_VERSION = 64;
+    private static final int DATABASE_VERSION = 65;
     private static final int MAX_LEGACY_PLAINTEXT_MIGRATION_BATCH = 50;
 
     private static final String MODERATION_TABLENAME = "message_moderation";
@@ -631,8 +632,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     };
 
     DatabaseBackendImpl(Context context, String password) {
+        this(context, password, false);
+    }
+
+    // Only isolated integration fixtures opt in until all producers have compatible admission.
+    DatabaseBackendImpl(Context context, String password, boolean managedEditWrites) {
         super(context, DATABASE_NAME, password.getBytes(StandardCharsets.UTF_8), null, DATABASE_VERSION, 0, null, hook, false);
         this.applicationContext = context.getApplicationContext();
+        this.managedEditWrites = managedEditWrites;
     }
 
     private static ContentValues createFingerprintStatusContentValues(
@@ -820,6 +827,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         db.execSQL(CREATE_SECURE_MESSAGE_PAYLOAD_PUBLICATION_STATEMENT);
         db.execSQL(CREATE_SECURE_MESSAGE_PAYLOAD_RETIREMENT_STATEMENT);
         db.execSQL(CREATE_SECURE_MESSAGE_PAYLOAD_MODE_STATEMENT);
+        for (String statement : SecureEditSchema.migrationStatements()) {
+            db.execSQL(statement);
+        }
         db.execSQL(CREATE_CONTATCS_STATEMENT);
         db.execSQL(CREATE_DISCOVERY_RESULTS_STATEMENT);
         db.execSQL(CREATE_SESSIONS_STATEMENT);
@@ -1470,6 +1480,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         if (oldVersion < 64 && newVersion >= 64) {
             for (final String statement :
                     retractionMessageMigrationStatements()) {
+                db.execSQL(statement);
+            }
+        }
+        if (oldVersion < 65 && newVersion >= 65) {
+            for (String statement : SecureEditSchema.migrationStatements()) {
                 db.execSQL(statement);
             }
         }
@@ -3854,6 +3869,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return Message.UUID + "=? AND " + Message.RETRACTED + "=0";
     }
 
+    private String fullMessageUpdateSelection() {
+        String active = activeMessageUpdateSelection();
+        return managedEditWrites ? active + " AND NOT " + SecureEditAcceptance.MANAGED_OWNER
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication p"
+                + " WHERE p.message_uuid=messages.uuid AND p.edit_intent IS NOT NULL"
+                + " AND p.previous_content_id IS NULL)" : active;
+    }
+
     @Override
     public boolean updateMessage(final Message message, final boolean includeBody) {
         applyModerationMarker(message);
@@ -3869,7 +3892,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final int rows = db.update(
                 Message.TABLENAME,
                 contentValues,
-                activeMessageUpdateSelection(),
+                fullMessageUpdateSelection(),
                 args);
         return rows == 1;
     }
@@ -3884,7 +3907,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final int rows = db.update(
                 Message.TABLENAME,
                 contentValues,
-                activeMessageUpdateSelection(),
+                fullMessageUpdateSelection(),
                 args);
         return rows == 1;
     }
@@ -6703,6 +6726,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         values.put(SECURE_MESSAGE_PAYLOAD_CONTENT_ID, reference.getContentId());
         values.put(SECURE_MESSAGE_PAYLOAD_CREATED_AT, now);
         values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, now);
+        if (managedEditWrites) {
+            return LocalRevisionPublication.insertUnmanaged(getWritableDatabase(), SECURE_MESSAGE_PAYLOAD_REFERENCE_TABLENAME, values);
+        }
         return getWritableDatabase()
                         .insertWithOnConflict(
                                 SECURE_MESSAGE_PAYLOAD_REFERENCE_TABLENAME,
@@ -6734,7 +6760,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                         + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
                                         + "=? AND "
                                         + SECURE_MESSAGE_PAYLOAD_CONTENT_ID
-                                        + "=?",
+                                        + "=?" + (managedEditWrites ? " AND edit_basis IS NULL" : ""),
                                 new String[] {
                                     expected.getAccountUuid(),
                                     expected.getMessageUuid(),
@@ -6833,7 +6859,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public boolean createSecureMessagePayloadPublication(
             final SecureMessagePayloadPublicationRecord record) {
-        if (!hasMessageForAccount(record.getAccountUuid(), record.getMessageUuid())) {
+        if (record.getHasEditIntent()
+                || !hasMessageForAccount(record.getAccountUuid(), record.getMessageUuid())) {
             return false;
         }
         final ContentValues values = new ContentValues();
@@ -6852,12 +6879,49 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         values.put(SECURE_MESSAGE_PAYLOAD_PHASE, record.getPhase().name());
         values.put(SECURE_MESSAGE_PAYLOAD_CREATED_AT, record.getCreatedAt());
         values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, record.getUpdatedAt());
+        if (managedEditWrites) {
+            return LocalRevisionPublication.insertUnmanaged(getWritableDatabase(), SECURE_MESSAGE_PAYLOAD_PUBLICATION_TABLENAME, values);
+        }
         return getWritableDatabase()
                         .insert(
                                 SECURE_MESSAGE_PAYLOAD_PUBLICATION_TABLENAME,
                                 null,
                                 values)
                 != -1;
+    }
+
+    @Override public boolean supportsLocalRevisions() { return managedEditWrites; }
+
+    @Override public boolean prepareLocalRevision(SecureMessagePayloadPublicationRecord record,
+            String conversation, String room, String author, Message fresh) {
+        return managedEditWrites && LocalRevisionPublication.prepare(getWritableDatabase(),
+                record, conversation, room, author, fresh);
+    }
+
+    @Override public String identifyLocalEcho(String account, String conversation, String room, String author, String target,
+            String wire, String archive) {
+        return managedEditWrites ? LocalRevisionPublication.identifyEcho(getReadableDatabase(), account,
+                conversation, room, author, target, wire, archive) : null;
+    }
+
+    @Override public String currentLocalWireId(SecureMessagePayloadReference ref, String conversation, String room, String author) {
+        return managedEditWrites ? LocalRevisionPublication.currentWire(getReadableDatabase(), ref, conversation, room, author) : null;
+    }
+
+    @Override public boolean bindLocalEcho(SecureMessagePayloadReference ref, String conversation,
+            String room, String author, String wire, String archive) {
+        return managedEditWrites && LocalRevisionPublication.bindEcho(getWritableDatabase(), ref,
+                conversation, room, author, wire, archive);
+    }
+
+    @Override
+    public boolean prepareFirstArchivedEdit(SecureMessagePayloadPublicationRecord record, FirstArchivedEdit edit) {
+        return managedEditWrites && SecureEditAcceptance.prepare(getWritableDatabase(), record, edit);
+    }
+
+    @Override
+    public boolean acceptCommittedEdit(String publicationId, SecureMessagePayloadReference verified) {
+        return managedEditWrites && SecureEditAcceptance.accept(getWritableDatabase(), publicationId, verified);
     }
 
     @Override
@@ -6867,7 +6931,18 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 getReadableDatabase()
                         .query(
                                 SECURE_MESSAGE_PAYLOAD_PUBLICATION_TABLENAME,
-                                null,
+                                new String[] {
+                                    SECURE_MESSAGE_PAYLOAD_PUBLICATION_ID,
+                                    SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID,
+                                    SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID,
+                                    SECURE_MESSAGE_PAYLOAD_CONTENT_ID,
+                                    SECURE_MESSAGE_PAYLOAD_NAMESPACE,
+                                    SECURE_MESSAGE_PAYLOAD_PHASE,
+                                    SECURE_MESSAGE_PAYLOAD_CREATED_AT,
+                                    SECURE_MESSAGE_PAYLOAD_UPDATED_AT,
+                                    SECURE_MESSAGE_PAYLOAD_PREVIOUS_CONTENT_ID,
+                                    "edit_intent IS NOT NULL AS has_edit_intent"
+                                },
                                 null,
                                 null,
                                 null,
@@ -6903,7 +6978,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                                     SECURE_MESSAGE_PAYLOAD_UPDATED_AT)),
                                     cursor.getString(
                                             cursor.getColumnIndexOrThrow(
-                                                    SECURE_MESSAGE_PAYLOAD_PREVIOUS_CONTENT_ID))));
+                                                    SECURE_MESSAGE_PAYLOAD_PREVIOUS_CONTENT_ID)),
+                                    cursor.getInt(cursor.getColumnIndexOrThrow("has_edit_intent")) != 0));
             }
         }
         return records;

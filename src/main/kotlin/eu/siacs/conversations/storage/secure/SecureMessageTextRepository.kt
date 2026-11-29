@@ -32,6 +32,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private val coordinator: SecureMessagePayloadCoordinator,
     private val databaseBackend: DatabaseBackend,
     private val maximumCachedMessages: Int = DEFAULT_CACHE_SIZE,
+    private val trackEditPresentation: Boolean = false,
 ) {
     init {
         require(maximumCachedMessages > 0)
@@ -666,7 +667,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             val cached = cache[key] ?: previewCache[key]
             if (cached != null) {
                 rejectDurablyRetracted(message)
-                applyVerifiedBody(message, cached.text, promoteLegacy)
+                applyVerifiedBody(message, cached.text, persistedReference, promoteLegacy)
                 rejectDurablyRetracted(message)
                 val refreshedEntry = CacheEntry(cached.text, WeakReference(message))
                 cache[key] = refreshedEntry
@@ -722,7 +723,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 snapshot.metadata.namespace,
             )
             rejectDurablyRetracted(message)
-            applyVerifiedBody(message, text, promoteLegacy)
+            applyVerifiedBody(message, text, reference, promoteLegacy)
             rejectDurablyRetracted(message)
             if (cacheResult) {
                 val key =
@@ -774,11 +775,14 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private fun applyVerifiedBody(
         message: Message,
         text: String,
+        reference: SecureMessagePayloadReference,
         promoteLegacy: Boolean,
     ) {
         if (message.isModerated || message.isRetracted) return
         if (promoteLegacy) {
             message.promoteLegacyToVerifiedProtectedBody(text)
+        } else if (trackEditPresentation) {
+            message.setVerifiedEditPresentation(text, reference)
         } else {
             message.setVerifiedProtectedBody(text)
         }

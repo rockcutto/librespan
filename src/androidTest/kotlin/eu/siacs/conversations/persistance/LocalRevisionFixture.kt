@@ -1,0 +1,135 @@
+package eu.siacs.conversations.persistance
+
+import android.content.Context
+import eu.siacs.conversations.entities.Conversation
+import eu.siacs.conversations.entities.Message
+import eu.siacs.conversations.entities.ServiceDiscoveryResult
+import eu.siacs.conversations.storage.secure.*
+import eu.siacs.conversations.xml.Namespace
+import eu.siacs.conversations.xmpp.Jid
+import im.conversations.android.xmpp.model.correction.Replace
+import im.conversations.android.xmpp.model.occupant.OccupantId
+import im.conversations.android.xmpp.model.stanza.Iq
+import im.conversations.android.xmpp.model.stanza.Message as Packet
+import im.conversations.android.xmpp.model.unique.OriginId
+import im.conversations.android.xmpp.model.unique.StanzaId
+import net.zetetic.database.sqlcipher.SQLiteDatabase
+import org.junit.Assert.*
+
+internal object LocalRevisionFixture {
+    @JvmStatic
+    fun exercise(context: Context, room: Conversation, initial: DatabaseBackend, db: SQLiteDatabase,
+                 reopen: java.util.function.Supplier<DatabaseBackend>) {
+        db.execSQL("UPDATE conversations SET contactJid='r@example/nick' WHERE uuid='room'")
+        val registry = SecureContentAccountRegistry().also { it.replaceRegisteredAccountUuids(listOf("a")) }
+        val first = DatabaseSecureMessagePayloadCoordinator(RuntimeSecureContentStore(context, registry), initial)
+        val birth = first.beginOwnOriginal(room)
+        val m = birth.context.messageUuid
+        birth.openPlaintextOutputStream().use { it.write("original".toByteArray()) }
+        val originalIntent = initial.secureMessagePayloadPublications.single { it.messageUuid == m }
+        assertFalse(initial.linkSecureMessagePayloadReference(SecureMessagePayloadReference("a", m, "alien")))
+        db.execSQL("CREATE TRIGGER fail_birth BEFORE INSERT ON secure_message_payload_reference" +
+            " BEGIN SELECT RAISE(ABORT,'injected'); END")
+        assertThrows(RuntimeException::class.java) { birth.commitAndPublish() }
+        assertNull(initial.findSecureMessagePayloadReference("a", m))
+        db.execSQL("DROP TRIGGER fail_birth")
+        first.finishCommittedEdit(originalIntent)
+        val original = requireNotNull(initial.findSecureMessagePayloadReference("a", m))
+        assertEquals(SecureMessagePayloadMode.PROTECTED, initial.getSecureMessagePayloadMode("a", m))
+        val row = db.rawQuery("SELECT * FROM messages WHERE uuid=?", arrayOf(m)).use {
+            assertTrue(it.moveToFirst())
+            Message.fromCursor(it, room)
+        }
+        row.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+        val ordinary = SecureMessageTextRepository(first, initial)
+        assertTrue(ordinary.hydrate(row))
+        assertNull(row.openOwnEdit())
+        val repo = SecureMessageTextRepository(first, initial, 8, true)
+        assertTrue(repo.hydrate(row))
+        val opened = requireNotNull(row.openOwnEdit())
+        assertEquals("original", opened.text())
+        assertEquals(original, opened.base().previous())
+        row.body = "unsaved"
+        assertNull(row.openOwnEdit())
+        assertTrue(repo.hydrate(row)) // Cache hit must couple the original content ID to its text.
+        assertEquals(original, requireNotNull(row.openOwnEdit()).base().previous())
+        assertEquals("original", requireNotNull(row.openOwnEdit()).text())
+        val writer = first.beginOwnRevision(opened.base())
+        writer.openPlaintextOutputStream().use { it.write("edit one".toByteArray()) }
+        db.execSQL("CREATE TRIGGER fail_receipt BEFORE INSERT ON secure_message_edit_receipt" +
+            " BEGIN SELECT RAISE(ABORT,'injected'); END")
+        assertThrows(RuntimeException::class.java) { writer.commitAndPublish() }
+        assertEquals(original, initial.findSecureMessagePayloadReference("a", m))
+        val pending = initial.secureMessagePayloadPublications.single { it.messageUuid == m }
+        db.execSQL("DROP TRIGGER fail_receipt")
+
+        val restartedBackend = reopen.get()
+        val store = RuntimeSecureContentStore(context, registry)
+        val restarted = DatabaseSecureMessagePayloadCoordinator(store, restartedBackend)
+        restarted.recoverInterruptedPublications()
+        assertEquals(original, restartedBackend.findSecureMessagePayloadReference("a", m))
+        restarted.finishCommittedEdit(pending)
+        val e1 = requireNotNull(restartedBackend.findSecureMessagePayloadReference("a", m))
+        assertNotEquals(original, e1)
+        val wire = restartedBackend.currentLocalWireId(e1, "room", "r@example", "a@example.org")
+        assertEquals(pending.publicationId, wire)
+        assertNull(restartedBackend.currentLocalWireId(original, "room", "r@example", "a@example.org"))
+        assertNull(restartedBackend.currentLocalWireId(e1, "other", "r@example", "a@example.org"))
+        assertThrows(java.io.IOException::class.java) { restarted.beginOwnRevision(opened.base()) }
+
+        val options = room.mucOptions
+        val iq = Iq(Iq.Type.RESULT)
+        val query = iq.addChild("query", Namespace.DISCO_INFO)
+        for (feature in listOf(Namespace.STANZA_IDS, Namespace.OCCUPANT_ID))
+            query.addChild("feature").setAttribute("var", feature)
+        options.updateConfiguration(ServiceDiscoveryResult(iq))
+        options.setOnline()
+        options.self.occupantId = "own-occupant"
+        val echo = Packet(Packet.Type.GROUPCHAT)
+        echo.to = room.jid.asBareJid()
+        echo.from = room.account.jid
+        echo.id = m // What an object reconstructed without transient wireUuid would generate.
+        echo.addExtension(OriginId(m))
+        echo.addExtension(Replace(m))
+        echo.setBody("edit one")
+        assertTrue(restarted.prepareOwnTransmission(room, e1, echo))
+        assertEquals(wire, echo.id)
+        assertEquals(wire, echo.getOnlyExtension(OriginId::class.java).id)
+        echo.from = options.self.fullJid
+        val occupant = echo.addExtension(OccupantId())
+        occupant.setAttribute("id", "foreign")
+        val sid = echo.addExtension(StanzaId())
+        sid.setAttribute("by", room.jid.asBareJid())
+        sid.setAttribute("id", "archive-one")
+        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        occupant.setAttribute("id", "own-occupant")
+        echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("different")
+        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        echo.getOnlyExtension(im.conversations.android.xmpp.model.jabber.Body::class.java).setContent("edit one")
+        echo.from = Jid.of("other@example/nick")
+        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        echo.from = options.self.fullJid
+        assertTrue(restarted.bindOwnReflection(room.account, room, echo))
+        assertTrue(restarted.bindOwnReflection(room.account, room, echo)) // Identical resumed delivery.
+        sid.setAttribute("id", "conflicting-archive-id")
+        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        sid.setAttribute("id", "archive-one")
+
+        val updatedRepo = SecureMessageTextRepository(restarted, restartedBackend, 8, true)
+        assertTrue(updatedRepo.hydrate(row))
+        val updated = requireNotNull(row.openOwnEdit())
+        assertEquals(e1, updated.base().previous())
+        val second = restarted.beginOwnRevision(updated.base())
+        second.openPlaintextOutputStream().use { it.write("edit two".toByteArray()) }
+        val e2 = second.commitAndPublish()
+        assertNotEquals(wire, restartedBackend.currentLocalWireId(e2, "room", "r@example", "a@example.org"))
+        assertEquals(e1.contentId, restartedBackend.identifyLocalEcho("a", "room", "r@example", "a@example.org",
+            m, wire, "archive-one"))
+        assertNull(restartedBackend.identifyLocalEcho("a", "room", "r@example", "a@example.org", m, wire, "other"))
+        assertFalse(restarted.bindOwnReflection(room.account, room, echo))
+        assertEquals(e2, restartedBackend.findSecureMessagePayloadReference("a", m))
+        row.clearVerifiedProtectedBody()
+        assertNull(row.openOwnEdit())
+        store.delete("a", e2.contentId)
+    }
+}

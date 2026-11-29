@@ -1,7 +1,16 @@
 package eu.siacs.conversations.storage.secure
 
 import android.util.Log
+import android.os.Looper
+import eu.siacs.conversations.entities.Account
+import eu.siacs.conversations.entities.Conversation
+import eu.siacs.conversations.entities.Message
+import eu.siacs.conversations.entities.OwnEditOpening
+import im.conversations.android.xmpp.model.correction.Replace
+import im.conversations.android.xmpp.model.stanza.Message as Packet
+import im.conversations.android.xmpp.model.unique.OriginId
 import eu.siacs.conversations.Config
+import eu.siacs.conversations.persistance.FirstArchivedEdit
 import eu.siacs.conversations.persistance.DatabaseBackend
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -23,6 +32,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     private val databaseBackend: DatabaseBackend,
     private val searchCoordinator: SecureMessageSearchCoordinator? = null,
 ) : SecureMessagePayloadCoordinator {
+
+    // Separate from locks used by the public read/cache and privacy paths.
+    private val editFinalizationLock = Any()
 
     private val mediaCoordinator = SecureMessageMediaCoordinator(store)
 
@@ -129,12 +141,100 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         )
     }
 
+    /** Dormant worker entry. The caller must already have admitted this exact MUC event. */
+    internal fun beginFirstArchivedEdit(
+        previous: SecureMessagePayloadReference,
+        edit: FirstArchivedEdit,
+    ): SecureMessagePayloadWriteSession {
+        val context = SecureMessagePayloadContext(previous.accountUuid, previous.messageUuid)
+        return beginWriteInternal(context, outgoingTextModeTracked = true, previousReference = previous, edit = edit)
+    }
+
+    private fun requireLocalWorker() {
+        check(databaseBackend.supportsLocalRevisions()) { "Local revision writer is disabled" }
+        check(Looper.myLooper() != Looper.getMainLooper()) { "Local revision requires a worker" }
+    }
+
+    /** Birth and PREPARED are inserted together. No caller supplies an existing Message UUID. */
+    internal fun beginOwnOriginal(room: Conversation): SecureMessagePayloadWriteSession {
+        requireLocalWorker()
+        require(room.mode == Conversation.MODE_MULTI && room.accountUuid == room.account.uuid)
+        val fresh = Message(room, "", Message.ENCRYPTION_NONE)
+        val context = SecureMessagePayloadContext(room.accountUuid, fresh.uuid)
+        return beginWriteInternal(context, true, null, creatingLocalRow = true) { publication ->
+            databaseBackend.prepareLocalRevision(publication, room.uuid, room.jid.asBareJid().toString(), OwnEditOpening.authorKey(room.account), fresh)
+        }
+    }
+
+    internal fun beginOwnRevision(base: OwnEditOpening.Base): SecureMessagePayloadWriteSession {
+        requireLocalWorker()
+        val prev = base.previous()
+        return beginWriteInternal(SecureMessagePayloadContext(prev.accountUuid, prev.messageUuid),
+            true, prev) { publication ->
+            databaseBackend.prepareLocalRevision(publication, base.conversation(), base.room(), base.author(), null)
+        }
+    }
+
+    /** Assign the durable wire ID to an exclusively owned, generated packet before transport.
+     * Called again on reconstruction; SM resume itself keeps the already-built stanza. */
+    internal fun prepareOwnTransmission(room: Conversation, ref: SecureMessagePayloadReference,
+        packet: Packet): Boolean {
+        requireLocalWorker()
+        val bare = room.jid.asBareJid()
+        if (room.mode != Conversation.MODE_MULTI || room.account.uuid != ref.accountUuid ||
+            packet.type != Packet.Type.GROUPCHAT ||
+            packet.to != bare || packet.from != room.account.jid || !LocalRevisionEcho.plainCorrection(packet) ||
+            packet.getOnlyExtension(Replace::class.java)?.id != ref.messageUuid)
+            return false
+        val origins = packet.getExtensions(OriginId::class.java)
+        val body = packet.body ?: return false
+        if (origins.size > 1 || body.count != 1 || body.content.isNullOrEmpty()) return false
+        val author = OwnEditOpening.authorKey(room.account)
+        val wire = databaseBackend.currentLocalWireId(ref, room.uuid, bare.toString(), author) ?: return false
+        if (!matchesLocalBody(ref, body.content) ||
+            wire != databaseBackend.currentLocalWireId(ref, room.uuid, bare.toString(), author)) return false
+        packet.id = wire
+        origins.singleOrNull()?.setAttribute("id", wire)
+        return true
+    }
+
+    /** For an authenticated direct groupchat delivery on this account. No MAM outcome is emitted. */
+    internal fun bindOwnReflection(account: Account, room: Conversation,
+        packet: Packet): Boolean {
+        requireLocalWorker()
+        val echo = LocalRevisionEcho.from(account, room, packet) ?: return false
+        val roomJid = room.jid.asBareJid().toString()
+        val author = OwnEditOpening.authorKey(account)
+        val id = databaseBackend.identifyLocalEcho(account.uuid, room.uuid, roomJid, author,
+            echo.target, echo.wire, echo.archive) ?: return false
+        val ref = SecureMessagePayloadReference(account.uuid, echo.target, id)
+        if (databaseBackend.currentLocalWireId(ref, room.uuid, roomJid, author) != echo.wire) return false
+        if (!matchesLocalBody(ref, echo.body)) return false
+        return databaseBackend.bindLocalEcho(ref, room.uuid, roomJid, author, echo.wire, echo.archive)
+    }
+
+    private fun matchesLocalBody(ref: SecureMessagePayloadReference, text: String): Boolean {
+        val snapshot = store.find(ref.accountUuid, ref.contentId) ?: return false
+        if (snapshot.accountUuid != ref.accountUuid || snapshot.contentId != ref.contentId ||
+            snapshot.messageUuid != ref.messageUuid || snapshot.namespace != ref.namespace ||
+            snapshot.state != SecureContentState.COMMITTED) return false
+        val expected = SecureTextPayload.encodeUtf8(text)
+        try {
+            return verifyEditObject(snapshot, expected)
+        } finally {
+            expected.fill(0)
+        }
+    }
+
     private fun beginWriteInternal(
         context: SecureMessagePayloadContext,
         outgoingTextModeTracked: Boolean,
         previousReference: SecureMessagePayloadReference?,
+        edit: FirstArchivedEdit? = null,
+        creatingLocalRow: Boolean = false,
+        prepareLocal: ((SecureMessagePayloadPublicationRecord) -> Boolean)? = null,
     ): SecureMessagePayloadWriteSession {
-        require(databaseBackend.hasMessageForAccount(context.accountUuid, context.messageUuid)) {
+        require(creatingLocalRow || databaseBackend.hasMessageForAccount(context.accountUuid, context.messageUuid)) {
             "Secure message payload requires a persisted account-owned message"
         }
         val handle = store.allocate(
@@ -162,8 +262,23 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             createdAt = now,
             updatedAt = now,
             previousContentId = previousReference?.contentId,
+            hasEditIntent = edit != null || prepareLocal != null,
         )
-        if (!databaseBackend.createSecureMessagePayloadPublication(publication)) {
+        val prepared = if (!publication.hasEditIntent) {
+            databaseBackend.createSecureMessagePayloadPublication(publication)
+        } else {
+            try {
+                prepareLocal?.invoke(publication) ?: databaseBackend.prepareFirstArchivedEdit(publication, requireNotNull(edit))
+            } catch (failure: Exception) {
+                try {
+                    storeWriter.abort()
+                } catch (abortFailure: Exception) {
+                    failure.addSuppressed(abortFailure)
+                }
+                throw failure
+            }
+        }
+        if (!prepared) {
             storeWriter.abort()
             throw IOException("Unable to persist secure message publication evidence")
         }
@@ -595,6 +710,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     @Synchronized
     override fun recoverInterruptedPublications() {
         databaseBackend.getSecureMessagePayloadPublications().forEach { publication ->
+            // A typed edit requires atomic acceptance with its message metadata. Leave it
+            // visible to the read/repair exclusion checks until the typed worker is enabled.
+            if (publication.hasEditIntent) return@forEach
             try {
                 completePublicationRecovery(publication)
             } catch (_: Exception) {
@@ -602,6 +720,48 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     publication.publicationId,
                     SecureMessagePayloadPublicationPhase.FAILED,
                 )
+            }
+        }
+    }
+
+    /** Also used by the typed writer after its Store commit. Startup does not enable this path. */
+    internal fun finishCommittedEdit(publication: SecureMessagePayloadPublicationRecord) {
+        require(publication.hasEditIntent)
+        check(Looper.myLooper() != Looper.getMainLooper()) { "Edit recovery requires a worker" }
+        synchronized(editFinalizationLock) {
+            val durable = databaseBackend.getSecureMessagePayloadPublications()
+                .singleOrNull { it.publicationId == publication.publicationId }
+            check(durable != null && durable.hasEditIntent &&
+                durable.accountUuid == publication.accountUuid && durable.messageUuid == publication.messageUuid &&
+                durable.contentId == publication.contentId && durable.previousContentId == publication.previousContentId &&
+                durable.namespace == publication.namespace) { "Edit publication evidence changed" }
+            completePublicationRecovery(durable)
+        }
+    }
+
+    private fun verifyEditObject(snapshot: SecureContentObject, expected: ByteArray? = null): Boolean {
+        store.open(snapshot.handle).use { session ->
+            val buffer = ByteArray(8192)
+            try {
+                var total = 0
+                session.openPlaintextInputStream().use { input ->
+                    while (true) {
+                        val count = input.read(buffer)
+                        if (count < 0) break
+                        if (count == 0 || count > MAXIMUM_TEXT_BYTES - total) {
+                            throw IOException("Invalid protected edit payload")
+                        }
+                        if (expected != null && (count > expected.size - total ||
+                                (0 until count).any { buffer[it] != expected[total + it] })) return false
+                        total += count
+                    }
+                }
+                val terminal = session.verifyTerminal()
+                check(terminal.handle == snapshot.handle && terminal.messageUuid == snapshot.messageUuid &&
+                    terminal.namespace == snapshot.namespace && terminal.state == SecureContentState.COMMITTED)
+                return expected == null || expected.size == total
+            } finally {
+                buffer.fill(0)
             }
         }
     }
@@ -645,6 +805,19 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             )
         }
         val linked = when {
+            publication.hasEditIntent -> {
+                check(current == previous || current == newReference)
+                check(objectSnapshot.accountUuid == publication.accountUuid)
+                if (previous != null && current == previous) {
+                    val old = store.find(previous.accountUuid, previous.contentId)
+                    check(old != null && old.accountUuid == previous.accountUuid &&
+                        old.contentId == previous.contentId && old.messageUuid == previous.messageUuid &&
+                        old.namespace == previous.namespace && old.state == SecureContentState.COMMITTED)
+                    verifyEditObject(old)
+                }
+                verifyEditObject(objectSnapshot)
+                databaseBackend.acceptCommittedEdit(publication.publicationId, newReference)
+            }
             current == newReference -> true
             previous == null && current == null ->
                 databaseBackend.linkSecureMessagePayloadReference(newReference)
@@ -653,12 +826,14 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             else -> false
         }
         check(linked) { "Secure message publication relation conflicts with recovery evidence" }
-        check(
-            databaseBackend.updateSecureMessagePayloadPublication(
-                publication.publicationId,
-                SecureMessagePayloadPublicationPhase.MESSAGE_LINKED,
-            ),
-        )
+        if (!publication.hasEditIntent) {
+            check(
+                databaseBackend.updateSecureMessagePayloadPublication(
+                    publication.publicationId,
+                    SecureMessagePayloadPublicationPhase.MESSAGE_LINKED,
+                ),
+            )
+        }
         indexCommittedPayload(newReference)
         check(promoteOutgoingTextModeIfTracked(publication))
         if (previous != null) {
@@ -1003,6 +1178,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     contentId = handle.contentId,
                     namespace = context.namespace,
                 )
+                if (publication.hasEditIntent) {
+                    finishCommittedEdit(publication)
+                    terminal = true
+                    return reference
+                }
                 val linked = if (previousReference == null) {
                     databaseBackend.linkSecureMessagePayloadReference(reference)
                 } else {
