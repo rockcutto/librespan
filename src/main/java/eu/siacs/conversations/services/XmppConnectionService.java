@@ -749,6 +749,7 @@ public class XmppConnectionService extends Service {
                 }
             };
     private WakeLock wakeLock;
+    private final FossPushWakeBudget fossPushWakeBudget = new FossPushWakeBudget();
     private LruCache<String, Bitmap> mBitmapCache;
     private LruCache<String, Drawable> mDrawableCache;
     private final BroadcastReceiver mInternalEventReceiver = new InternalEventReceiver();
@@ -3188,6 +3189,7 @@ public class XmppConnectionService extends Service {
     @Override
     public void onDestroy() {
         destroyed = true;
+        fossPushWakeBudget.close();
         final List<Account> uiOwners = accounts == null ? Collections.emptyList() : new ArrayList<>(accounts);
         for (Account account : uiOwners) {
             if (account != null && account.getAxolotlService() != null) account.getAxolotlService().closeUiTrustResolver();
@@ -10716,6 +10718,13 @@ public class XmppConnectionService extends Service {
             }
             final boolean hasInternet = hasInternetConnection();
             if (account.isConnectionEnabled() && hasInternet) {
+                // Covers Push timeout, normal ping, network recovery and manual reconnect.
+                // A vault failure must not create a tight OFFLINE/reconnect loop.
+                final long vaultRetryDelay = connection.getOmemoVaultRetryDelayMillis();
+                if (vaultRetryDelay > 0L) {
+                    scheduleWakeUpCall(vaultRetryDelay, account.getUuid().hashCode());
+                    return;
+                }
                 if (existingConnection != null) {
                     disconnect(account, force);
                 }
@@ -10738,6 +10747,83 @@ public class XmppConnectionService extends Service {
                     account.setStatus(Account.State.NO_INTERNET);
                 }
             }
+        }
+    }
+
+    // Called only for an authoritative FOSS record observed under the Push manager monitor.
+    // No account or service monitor is taken by the budget itself.
+    void observeFossPushWake(final Account account, final String owner, final long version,
+            final boolean pending, final boolean ready) {
+        final boolean enabled = account.isConnectionEnabled();
+        final boolean eligible = !destroyed && enabled && pending && ready
+                && hasInternetConnection() && !isNetworkTransitionGraceActive();
+        fossPushWakeBudget.observe(account.getUuid(), owner, version, pending && enabled,
+                eligible, SystemClock.elapsedRealtime(), this::acquireFossPushWakeLease);
+    }
+
+    private FossPushWakeBudget.Lease acquireFossPushWakeLease(final long durationMs) {
+        try {
+            final PowerManager pm = getSystemService(PowerManager.class);
+            if (pm == null) return null;
+            final WakeLock lock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Conversations:FossPushWake");
+            lock.setReferenceCounted(false);
+            lock.acquire(durationMs);
+            return new FossPushWakeBudget.Lease() {
+                @Override public boolean isHeld() { return lock.isHeld(); }
+                @Override public void release() {
+                    // The platform timeout may release the lock concurrently.
+                    if (lock.isHeld()) lock.release();
+                }
+            };
+        } catch (RuntimeException unavailable) {
+            Log.w(Config.LOGTAG, "unable to acquire FOSS wake lease", unavailable);
+            return null;
+        }
+    }
+
+    void finishFossPushWake(final String uuid, final String owner, final long version) {
+        fossPushWakeBudget.finish(uuid, owner, version);
+    }
+
+    /** Execute the expired probe's decision off the IQ callback/Push monitor. */
+    boolean requestFossPushReconnect(final Account account, final XmppConnection connection,
+            final long generation, final long packetAtProbe, final PushDeliveryDiagnostics.WakeTrace trace,
+            final java.util.function.BooleanSupplier stillPending, final Consumer<Boolean> completion) {
+        try {
+            internalPingExecutor.execute(() -> {
+                boolean retry = false;
+                try {
+                    if (destroyed || findAccountByUuid(account.getUuid()) != account
+                            || !stillPending.getAsBoolean()
+                            || !fossPushWakeBudget.active(account.getUuid(), trace.owner, trace.version,
+                                    SystemClock.elapsedRealtime())) return;
+                    synchronized (account) {
+                        if (destroyed || !account.isConnectionEnabled() || !account.isOnlineAndConnected()
+                                || account.getXmppConnection() != connection
+                                || !hasInternetConnection() || isNetworkTransitionGraceActive()
+                                || isSecureConnectivityBlocked()) return;
+                        final var decision = FossPushWakeBudget.decide(generation,
+                                connection.getConnectionAttemptGeneration(), packetAtProbe,
+                                connection.getLastPacketReceived());
+                        if (decision == FossPushWakeBudget.Decision.IGNORE) return;
+                        if (decision == FossPushWakeBudget.Decision.PROBE_AGAIN) {
+                            retry = true; // Traffic proves activity, not this Wake's confirmation.
+                        } else {
+                            PushDeliveryDiagnostics.record(this, PushDeliveryDiagnostics.Event.XMPP_RECONNECT_REQUESTED,
+                                    PushDeliveryDiagnostics.Reason.IQ_TIMEOUT, trace);
+                            reconnectAccount(account, true, false);
+                        }
+                    }
+                } finally {
+                    // The completion may acquire the Push monitor; the account monitor is released.
+                    completion.accept(retry && !destroyed && fossPushWakeBudget.active(
+                            account.getUuid(), trace.owner, trace.version, SystemClock.elapsedRealtime()));
+                }
+            });
+            return true;
+        } catch (RejectedExecutionException ignored) {
+            // Durable pendingWake and WorkManager retain the recovery path.
+            return false;
         }
     }
 

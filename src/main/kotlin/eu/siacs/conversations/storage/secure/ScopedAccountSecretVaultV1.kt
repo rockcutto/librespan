@@ -7,6 +7,10 @@ package eu.siacs.conversations.storage.secure
 import android.content.Context
 import java.nio.charset.StandardCharsets
 
+/** Typed failure; only bounded reason codes are supplied, never identities or secret data. */
+class OmemoSessionVaultException(val reason: String) :
+    IllegalStateException("OMEMO session vault unavailable ($reason)")
+
 object ScopedAccountSecretVaultV1 {
     @JvmStatic
     fun storeString(context: Context, accountUuid: String, type: String, scopeId: String, value: String?): Boolean {
@@ -75,6 +79,67 @@ object ScopedAccountSecretVaultV1 {
                     opened?.fill(0)
                 }
             }
+        }
+    }
+
+    /** Strict Signal read: only an actually absent record becomes null. */
+    @JvmStatic
+    fun readOmemoSession(context: Context, accountUuid: String, scopeId: String): ByteArray? {
+        try {
+            val key = AccountSecretKeyV1(accountUuid, AccountSecretTypeV1.OMEMO_SESSION, scopeId)
+            return when (val result = PersistentAccountSecretVaultV1(context.applicationContext).open(key)) {
+                is AccountSecretVaultResultV1.Failure ->
+                    throw OmemoSessionVaultException("READ_${result.reason.name}")
+                is AccountSecretVaultResultV1.Success ->
+                    result.value?.use { secret -> secret.useBytes { it.copyOf() } }
+            }
+        } catch (failure: OmemoSessionVaultException) {
+            throw failure
+        } catch (_: RuntimeException) {
+            throw OmemoSessionVaultException("READ_EXCEPTION")
+        }
+    }
+
+    /** Check ciphertext persistence and index publication; failures abort this operation only. */
+    @JvmStatic
+    fun storeOmemoSession(context: Context, accountUuid: String, scopeId: String,
+                          value: ByteArray, publishIndex: Runnable) {
+        val mutation = OmemoSessionWriteGuard.mutation(accountUuid)
+        var succeeded = false
+        try {
+            val key = AccountSecretKeyV1(accountUuid, AccountSecretTypeV1.OMEMO_SESSION, scopeId)
+            val vault = PersistentAccountSecretVaultV1(context.applicationContext)
+            vault.beforeRecordWrite = { mutation.beforeWrite() }
+            when (val result = vault.put(key, value)) {
+                is AccountSecretVaultResultV1.Failure ->
+                    throw OmemoSessionVaultException("WRITE_${result.reason.name}")
+                is AccountSecretVaultResultV1.Success -> Unit
+            }
+            when (val opened = vault.open(key)) {
+                is AccountSecretVaultResultV1.Failure ->
+                    throw OmemoSessionVaultException("VERIFY_${opened.reason.name}")
+                is AccountSecretVaultResultV1.Success -> {
+                    val verified = opened.value?.use { secret ->
+                        secret.useBytes { java.security.MessageDigest.isEqual(value, it) }
+                    } ?: false
+                    if (!verified) throw OmemoSessionVaultException("VERIFY_MISMATCH")
+                }
+            }
+            try {
+                publishIndex.run()
+            } catch (failure: OmemoSessionVaultException) {
+                throw failure
+            } catch (_: RuntimeException) {
+                throw OmemoSessionVaultException("INDEX_WRITE_FAILED")
+            }
+            succeeded = true
+        } catch (failure: OmemoSessionVaultException) {
+            throw failure
+        } catch (_: RuntimeException) {
+            throw OmemoSessionVaultException(if (mutation.writeStarted)
+                "WRITE_OUTCOME_UNCERTAIN" else "STORAGE_EXCEPTION")
+        } finally {
+            mutation.finish(succeeded)
         }
     }
 

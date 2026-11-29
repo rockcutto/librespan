@@ -58,7 +58,10 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 
 import javax.net.ssl.KeyManager;
@@ -94,6 +97,9 @@ import eu.siacs.conversations.services.MemorizingTrustManager;
 import eu.siacs.conversations.services.MessageArchiveService;
 import eu.siacs.conversations.services.NotificationService;
 import eu.siacs.conversations.services.XmppConnectionService;
+import eu.siacs.conversations.storage.secure.OmemoSessionVaultException;
+import eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard;
+import eu.siacs.conversations.storage.secure.ScopedAccountSecretVaultV1;
 import eu.siacs.conversations.ui.util.PendingItem;
 import eu.siacs.conversations.utils.AccountUtils;
 import eu.siacs.conversations.utils.CryptoHelper;
@@ -186,12 +192,16 @@ public class XmppConnection implements Runnable {
     private int stanzasReceived = 0;
     private int stanzasSent = 0;
     private int stanzasSentBeforeAuthentication;
-    private long lastPacketReceived = 0;
+    private volatile long lastPacketReceived = 0;
     private long lastPingSent = 0;
     private long lastConnectionStarted = 0;
     private long connectionAttemptStarted = 0;
     private volatile long connectionAttemptGeneration = 0;
     private volatile boolean connectionAttemptTerminated = true;
+    // Only an observed OMEMO vault failure enables this reconnect gate.
+    private static final long OMEMO_VAULT_RETRY_MS = 30_000L;
+    private final AtomicLong omemoVaultRetryAt = new AtomicLong();
+    private final OmemoVaultReadRetry omemoVaultReadRetry = new OmemoVaultReadRetry();
     private Socket connectingSocket;
     private long lastSessionStarted = 0;
     private long lastDiscoStarted = 0;
@@ -722,10 +732,43 @@ public class XmppConnection implements Runnable {
             closeTransport(previous);
             if (ownsCurrentAttempt() && !connectionAttemptTerminated
                     && !Thread.currentThread().isInterrupted()) connect();
+        } catch (final OmemoSessionVaultException unavailable) {
+            // Preserve SM resume state; the failing message was not counted as handled.
+            // Install the retry gate before the normal OFFLINE callback can reconnect.
+            deferOmemoVaultRetry();
+            Log.w(Config.LOGTAG, unavailable.getMessage());
         } finally {
             finishConnectionAttempt();
             mConnectionThread.remove();
         }
+    }
+
+    void deferOmemoVaultRetry() {
+        synchronized (this) {
+            if (ownsCurrentAttempt() && account.getXmppConnection() == this) {
+                omemoVaultRetryAt.set(SystemClock.elapsedRealtime() + OMEMO_VAULT_RETRY_MS);
+            }
+        }
+    }
+
+    public long getOmemoVaultRetryDelayMillis() {
+        return omemoVaultRetryDelayMillis(SystemClock::elapsedRealtime,
+                () -> ScopedAccountSecretVaultV1.isAvailable(
+                        mXmppConnectionService.getApplicationContext(), account.getUuid()));
+    }
+
+    // A healthy account never opens the vault here. After a failure, first wait for the
+    // bounded cooldown, then check write authority before allowing a new connection.
+    long omemoVaultRetryDelayMillis(final LongSupplier clock, final BooleanSupplier available) {
+        final long observed = omemoVaultRetryAt.get();
+        if (observed == 0L) return 0L;
+        final long remaining = observed - clock.getAsLong();
+        if (remaining > 0L) return remaining;
+        final long next = available.getAsBoolean() ? 0L
+                : clock.getAsLong() + OMEMO_VAULT_RETRY_MS;
+        omemoVaultRetryAt.compareAndSet(observed, next);
+        final long current = omemoVaultRetryAt.get();
+        return current == 0L ? 0L : Math.max(1L, current - clock.getAsLong());
     }
 
     private void finishConnectionAttempt() {
@@ -1503,13 +1546,18 @@ public class XmppConnection implements Runnable {
 
     private <S extends Stanza> @NonNull S processPacket(final Tag currentTag, final Class<S> clazz)
             throws IOException {
+        return processPacket(currentTag, clazz, true);
+    }
+
+    private <S extends Stanza> @NonNull S processPacket(final Tag currentTag, final Class<S> clazz,
+            final boolean countImmediately) throws IOException {
         final S stanza = tagReader.readElement(currentTag, clazz);
         if (stanzasReceived == Integer.MAX_VALUE) {
             resetStreamId();
             throw new IOException("time to restart the session. cant handle >2 billion pcks");
         }
         if (inSmacksSession) {
-            ++stanzasReceived;
+            if (countImmediately) ++stanzasReceived;
         } else if (features.sm()) {
             Log.d(
                     Config.LOGTAG,
@@ -1611,7 +1659,7 @@ public class XmppConnection implements Runnable {
 
     private void processMessage(final Tag currentTag) throws IOException {
         final var packet =
-                processPacket(currentTag, im.conversations.android.xmpp.model.stanza.Message.class);
+                processPacket(currentTag, im.conversations.android.xmpp.model.stanza.Message.class, false);
         if (packet.isInvalid()) {
             Log.e(
                     Config.LOGTAG,
@@ -1620,6 +1668,7 @@ public class XmppConnection implements Runnable {
                             + "' to='"
                             + packet.getTo()
                             + "'");
+            markInboundMessageHandled(); // Preserve the existing discard policy for malformed input.
             return;
         }
         if (Thread.currentThread().isInterrupted()) {
@@ -1629,7 +1678,90 @@ public class XmppConnection implements Runnable {
                             + "Not processing message. Thread was interrupted");
             return;
         }
-        this.messageListener.accept(packet);
+        handleOmemoAwareInbound(packet, () -> this.messageListener.accept(packet));
+    }
+
+    void handleOmemoAwareInbound(final im.conversations.android.xmpp.model.stanza.Message packet,
+            final Runnable handler) {
+        try {
+            handleInboundMessage(handler);
+        } catch (OmemoSessionVaultException unavailable) {
+            if (!OmemoVaultReadRetry.isRecordFailure(unavailable.getReason())
+                    || !ownsInboundMessage()) throw unavailable;
+            final String digest = omemoFailureDigest(packet);
+            if (!omemoVaultReadRetry.exhausted(digest, getConnectionAttemptGeneration(),
+                    SystemClock.elapsedRealtime())
+                    || !isOmemoVaultAvailable()
+                    || !ownsInboundMessage()) throw unavailable;
+            // Explicit local failure, not successful decryption/persistence. The parser has
+            // already latched a failed MAM result. Do not let the same bad record stall all
+            // traffic forever. SM will not necessarily replay this stanza again.
+            Log.w(Config.LOGTAG, "OMEMO_RECORD_FAILURE_ISOLATED: " + unavailable.getReason());
+            markInboundMessageHandled();
+        }
+    }
+
+    boolean isOmemoVaultAvailable() {
+        return ScopedAccountSecretVaultV1.isAvailable(
+                mXmppConnectionService.getApplicationContext(), account.getUuid());
+    }
+
+    static String omemoFailureDigest(
+            final im.conversations.android.xmpp.model.stanza.Message original) {
+        Element payload = original;
+        String context = "live";
+        final Element result = MessageArchiveService.Version.findResult(original);
+        if (result != null) {
+            final String archiveId = result.getAttribute("id");
+            if (archiveId == null) return null;
+            final Element forwarded = result.findChild("forwarded", Namespace.FORWARD);
+            payload = forwarded == null ? null : forwarded.findChild("message");
+            context = "mam\0" + archiveId;
+        } else {
+            Element carbon = original.findChild("received", Namespace.CARBONS);
+            if (carbon == null) carbon = original.findChild("sent", Namespace.CARBONS);
+            if (carbon != null) {
+                final Element forwarded = carbon.findChild("forwarded", Namespace.FORWARD);
+                payload = forwarded == null ? null : forwarded.findChild("message");
+                context = "carbon\0" + carbon.getName();
+            }
+        }
+        if (payload == null || !payload.hasChild("encrypted", AxolotlService.PEP_PREFIX)) return null;
+        try {
+            final java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            final String identity = context + "\0" + String.valueOf(original.getFrom())
+                    + "\0" + payload;
+            return CryptoHelper.bytesToHex(digest.digest(identity.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException | RuntimeException unavailable) {
+            return null; // No digest means no local-discard authority.
+        }
+    }
+
+    void handleInboundMessage(final Runnable handler) {
+        // In particular, do not count a message whose Signal session failed to persist.
+        // A thrown failure leaves the pre-message SM counter intact for stream resume.
+        OmemoSessionWriteGuard.beginInbound(account.getUuid(), this::ownsInboundMessage);
+        boolean completed = false;
+        try {
+            handler.run();
+            completed = true;
+        } finally {
+            OmemoSessionWriteGuard.finishInbound(completed && ownsInboundMessage());
+        }
+        markInboundMessageHandled();
+    }
+
+    private boolean ownsInboundMessage() {
+        return ownsCurrentAttempt() && !connectionAttemptTerminated
+                && account.getXmppConnection() == this && !Thread.currentThread().isInterrupted();
+    }
+
+    private synchronized void markInboundMessageHandled() {
+        if (ownsCurrentAttempt() && !connectionAttemptTerminated
+                && account.getXmppConnection() == this
+                && !Thread.currentThread().isInterrupted() && inSmacksSession) {
+            ++stanzasReceived;
+        }
     }
 
     private void processPresence(final Tag currentTag) throws IOException {

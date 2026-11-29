@@ -42,11 +42,19 @@ public final class PushManagementService {
     private final Map<String, String> inFlight = new HashMap<>();
     private static final class WakePing {
         final String generation, owner;
-        final long version, deadline;
+        final long version, deadline, connectionGeneration, lastPacketReceived;
         final eu.siacs.conversations.xmpp.XmppConnection connection;
+        boolean recoveryQueued; // guarded by the PushManagementService monitor
         WakePing(FossPushStore.Record r, eu.siacs.conversations.xmpp.XmppConnection connection) {
             generation = r.generation; owner = r.subscriptionOwner; version = r.lastWake; this.connection = connection;
+            connectionGeneration = connection == null ? -1 : connection.getConnectionAttemptGeneration();
+            lastPacketReceived = connection == null ? 0 : connection.getLastPacketReceived();
             deadline = SystemClock.elapsedRealtime() + IQ_TIMEOUT_SECONDS * 1000L;
+        }
+
+        boolean ownsTransport(Account account) {
+            return account.getXmppConnection() == connection && (connection == null
+                    || connection.getConnectionAttemptGeneration() == connectionGeneration);
         }
     }
     private final Map<String, WakePing> wakePings = new HashMap<>();
@@ -369,6 +377,7 @@ public final class PushManagementService {
         r.token = "";
         r.endpoint = "";
         store.writeLifecycle(r); // Close local channel before asynchronous remote cancellation.
+        service.observeFossPushWake(account, r.subscriptionOwner, r.lastWake, false, false);
         for (final String pending : r.pendingTokens) sendDistributor(r, true, pending);
         if (cancellation != null && cancellation != r) sendDistributor(cancellation, true, token);
         if (account.isOnlineAndConnected()) revoke(account, r);
@@ -696,6 +705,7 @@ public final class PushManagementService {
         if (account == null) return false;
         final FossPushStore.Record r = safeRead(account.getUuid());
         if (!account.isEnabled()) {
+            if (r!=null) service.observeFossPushWake(account, r.subscriptionOwner, r.lastWake, false, false);
             if (r!=null && r.pendingWake) {
                 final FossPushStore.WakeConfirmation result=store.discardWake(r.accountUuid,r.generation,r.lastWake);
                 PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,ACCOUNT_DISABLED,r.subscriptionOwner,r.lastWake);
@@ -704,8 +714,11 @@ public final class PushManagementService {
             }
             return false;
         }
-        return FossPushStore.deliveryReady(r) && r.pendingWake
+        final boolean ready = FossPushStore.deliveryReady(r) && r.pendingWake
                 && !new FossPushEventJournal(service).revoked(r.token);
+        if (r != null) service.observeFossPushWake(account, r.subscriptionOwner, r.lastWake,
+                r.enabled && r.pendingWake, ready);
+        return ready;
     }
 
     /** A reply proves stream liveness, never receipt/persistence of a chat message. */
@@ -715,9 +728,18 @@ public final class PushManagementService {
         if (!FossPushStore.deliveryReady(r) || !r.pendingWake
                 || new FossPushEventJournal(service).revoked(r.token)) return;
         final var connection = account.getXmppConnection();
+        if (connection != null) service.observeFossPushWake(account, r.subscriptionOwner, r.lastWake, true, true);
         final WakePing previous = wakePings.get(r.accountUuid);
         if (previous != null && previous.generation.equals(r.generation)
-                && previous.connection == connection && previous.deadline > SystemClock.elapsedRealtime()) return;
+                && previous.owner.equals(r.subscriptionOwner) && previous.ownsTransport(account)) {
+            if (previous.recoveryQueued || previous.deadline > SystemClock.elapsedRealtime()) return;
+            // A periodic state pass can see the expired deadline before the IQ scheduler does.
+            // Do not replace a real expired probe and thereby discard its recovery decision.
+            if (connection != null) {
+                handleWakeTimeout(account, previous);
+                return;
+            }
+        }
         final WakePing owner = new WakePing(r, connection);
         wakePings.put(r.accountUuid, owner);
         final Iq ping = new Iq(Iq.Type.GET);
@@ -726,24 +748,34 @@ public final class PushManagementService {
         try {
             service.sendIqPacket(account, ping, response -> {
                 synchronized (PushManagementService.this) {
-                    if (!wakePings.remove(r.accountUuid, owner)) {
+                    if (wakePings.get(r.accountUuid) != owner) {
                         PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STALE,OLD_OWNER,owner.owner,owner.version);
                         return;
                     }
-                    if (!account.isEnabled() || account.getXmppConnection() != owner.connection
-                            || response == null || !ping.getId().equals(response.getId())
-                            || (response.getType() != Iq.Type.RESULT && response.getType() != Iq.Type.ERROR)) {
-                        PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,
-                                response!=null && response.getType()==Iq.Type.TIMEOUT ? IQ_TIMEOUT : IQ_ID,
-                                owner.owner,owner.version);
+                    if (!account.isEnabled() || !owner.ownsTransport(account)) {
+                        wakePings.remove(r.accountUuid, owner);
+                        PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STALE,OLD_OWNER,owner.owner,owner.version);
                         return;
                     }
+                    if (response != null && response.getType() == Iq.Type.TIMEOUT) {
+                        handleWakeTimeout(account, owner);
+                        return;
+                    }
+                    if (response == null || !ping.getId().equals(response.getId())
+                            || (response.getType() != Iq.Type.RESULT && response.getType() != Iq.Type.ERROR)) {
+                        // Invalid input must not cancel a recovery decision already queued.
+                        if (!owner.recoveryQueued) wakePings.remove(r.accountUuid, owner);
+                        PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,IQ_ID,owner.owner,owner.version);
+                        return;
+                    }
+                    wakePings.remove(r.accountUuid, owner);
                     final FossPushStore.WakeConfirmation result =
                             store.confirmWake(r.accountUuid, owner.generation, owner.version);
                     if (result == FossPushStore.WakeConfirmation.CONFIRMED
-                            || result == FossPushStore.WakeConfirmation.ALREADY_CONFIRMED)
+                            || result == FossPushStore.WakeConfirmation.ALREADY_CONFIRMED) {
                         PushDeliveryDiagnostics.record(service,XMPP_WAKE_CONFIRMED,NONE,owner.owner,owner.version);
-                    else if (result == FossPushStore.WakeConfirmation.NEWER_WAKE_PENDING) {
+                        service.finishFossPushWake(account.getUuid(), owner.owner, owner.version);
+                    } else if (result == FossPushStore.WakeConfirmation.NEWER_WAKE_PENDING) {
                         PushDeliveryDiagnostics.record(service,WAKE_CONFIRM_STALE,NEWER_WAKE,owner.owner,owner.version);
                         confirmPendingWake(account);
                     } else if (result == FossPushStore.WakeConfirmation.STORAGE_ERROR) {
@@ -756,6 +788,44 @@ public final class PushManagementService {
             PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,SEND_FAILED,owner.owner,owner.version);
             wakePings.remove(r.accountUuid, owner);
             scheduleWakeRecovery(r.accountUuid);
+        }
+    }
+
+    // Called with the manager monitor held. Never reconnect synchronously here.
+    private void handleWakeTimeout(Account account, WakePing owner) {
+        final String uuid = account.getUuid();
+        if (wakePings.get(uuid) != owner || owner.recoveryQueued) return;
+        PushDeliveryDiagnostics.record(service,WAKE_DEFERRED,IQ_TIMEOUT,owner.owner,owner.version);
+        if (owner.connection == null || !owner.ownsTransport(account)
+                || SystemClock.elapsedRealtime() < owner.deadline) {
+            // A disconnect/registry clear may deliver TIMEOUT before the real deadline.
+            wakePings.remove(uuid, owner);
+        } else {
+            owner.recoveryQueued = true;
+            if (!service.requestFossPushReconnect(account, owner.connection, owner.connectionGeneration,
+                    owner.lastPacketReceived, new PushDeliveryDiagnostics.WakeTrace(owner.owner, owner.version),
+                    () -> isCurrentPendingWake(account, owner),
+                    retry -> finishWakeRecovery(account, owner, retry))) {
+                wakePings.remove(uuid, owner);
+            }
+        }
+        scheduleWakeRecovery(uuid);
+    }
+
+    // The service calls this outside its account monitor. Subscription renewal, revocation,
+    // a valid response or a replacement probe can invalidate a queued timeout.
+    private synchronized boolean isCurrentPendingWake(Account account, WakePing owner) {
+        if (wakePings.get(account.getUuid()) != owner || !owner.recoveryQueued
+                || !account.isConnectionEnabled() || !owner.ownsTransport(account)) return false;
+        final FossPushStore.Record latest = safeRead(account.getUuid());
+        return FossPushStore.deliveryReady(latest) && latest.pendingWake
+                && owner.generation.equals(latest.generation) && owner.owner.equals(latest.subscriptionOwner)
+                && latest.lastWake >= owner.version && !new FossPushEventJournal(service).revoked(latest.token);
+    }
+
+    private synchronized void finishWakeRecovery(Account account, WakePing owner, boolean retry) {
+        if (wakePings.remove(account.getUuid(), owner) && retry && owner.ownsTransport(account)) {
+            confirmPendingWake(account);
         }
     }
 

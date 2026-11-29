@@ -268,6 +268,7 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
 
     private static boolean isProtectedOmemoVaultUnavailable(
             final IllegalStateException exception) {
+        if (exception instanceof eu.siacs.conversations.storage.secure.OmemoSessionVaultException) return true;
         final String message = exception.getMessage();
         return "OMEMO identity vault unavailable".equals(message)
                 || "OMEMO signed prekey vault unavailable".equals(message)
@@ -1672,7 +1673,17 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
 
                 try {
                     SessionBuilder builder = new SessionBuilder(axolotlStore, address);
-                    builder.process(preKeyBundle);
+                    try {
+                        builder.process(preKeyBundle);
+                    } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+                        // Local storage failure is not a broken remote device. Permit a later fetch.
+                        Log.w(Config.LOGTAG, unavailable.getMessage());
+                        fetchStatusMap.put(address, FetchStatus.TIMEOUT);
+                        sessionSettableFuture.setException(unavailable);
+                        finishBuildingSessionsFromPEP(address);
+                        if (callback != null) callback.onSessionBuildFailed();
+                        return;
+                    }
                     XmppAxolotlSession session = new XmppAxolotlSession(account, axolotlStore, address, bundle.getIdentityKey());
                     sessions.put(address, session);
                     if (Config.X509_VERIFICATION) {
@@ -1807,7 +1818,14 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
     private boolean createSessionsIfNeededActual(final Conversation conversation) {
         Log.i(Config.LOGTAG, AxolotlService.getLogprefix(account) + "Creating axolotl sessions if needed...");
         boolean newSessions = false;
-        Set<SignalProtocolAddress> addresses = findDevicesWithoutSession(conversation);
+        final Set<SignalProtocolAddress> addresses;
+        try {
+            addresses = findDevicesWithoutSession(conversation);
+        } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+            Log.w(Config.LOGTAG, unavailable.getMessage());
+            mXmppConnectionService.keyStatusUpdated(FetchStatus.ERROR);
+            return true; // Not ready; do not treat unavailable sessions as absent.
+        }
         for (SignalProtocolAddress address : addresses) {
             Log.d(Config.LOGTAG, AxolotlService.getLogprefix(account) + "Processing device: " + address.toString());
             FetchStatus status = fetchStatusMap.get(address);
@@ -1942,7 +1960,14 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         executor.execute(new Runnable() {
             @Override
             public void run() {
-                XmppAxolotlMessage axolotlMessage = encrypt(message);
+                final XmppAxolotlMessage axolotlMessage;
+                try {
+                    axolotlMessage = encrypt(message);
+                } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+                    Log.w(Config.LOGTAG, unavailable.getMessage());
+                    mXmppConnectionService.markMessage(message, Message.STATUS_SEND_FAILED);
+                    return;
+                }
                 if (axolotlMessage == null) {
                     mXmppConnectionService.markMessage(message, Message.STATUS_SEND_FAILED);
                     //mXmppConnectionService.updateConversationUi();
@@ -1998,7 +2023,7 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
             final OmemoVerifiedIceUdpTransportInfo encryptedTransportInfo;
             try {
                 encryptedTransportInfo = encrypt(descriptionTransport.transport, session);
-            } catch (final CryptoFailedException e) {
+            } catch (final CryptoFailedException | eu.siacs.conversations.storage.secure.OmemoSessionVaultException e) {
                 return Futures.immediateFailedFuture(e);
             }
             descriptionTransportBuilder.put(
@@ -2031,7 +2056,7 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
             final OmemoVerifiedPayload<IceUdpTransportInfo> decryptedTransport;
             try {
                 decryptedTransport = decrypt((OmemoVerifiedIceUdpTransportInfo) descriptionTransport.transport, from, pepVerificationFutures);
-            } catch (CryptoFailedException e) {
+            } catch (CryptoFailedException | eu.siacs.conversations.storage.secure.OmemoSessionVaultException e) {
                 return Futures.immediateFailedFuture(e);
             }
             omemoVerification.setOrEnsureEqual(decryptedTransport);
@@ -2276,7 +2301,12 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
 
     private void completeSession(XmppAxolotlSession session) {
         final XmppAxolotlMessage axolotlMessage = new XmppAxolotlMessage(account.getJid().asBareJid(), getOwnDeviceId());
-        axolotlMessage.addDevice(session, true);
+        try {
+            if (!axolotlMessage.addDevice(session, true)) return;
+        } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+            Log.w(Config.LOGTAG, unavailable.getMessage());
+            return;
+        }
         try {
             final Jid jid = Jid.of(session.getRemoteAddress().getName());
             final var packet = mXmppConnectionService.getMessageGenerator().generateKeyTransportMessage(jid, axolotlMessage);
@@ -2460,7 +2490,14 @@ public class AxolotlService implements OnAdvancedStreamFeaturesLoaded {
         private void putDevicesForJid(String bareJid, List<Integer> deviceIds, SQLiteAxolotlStore store) {
             for (Integer deviceId : deviceIds) {
                 SignalProtocolAddress axolotlAddress = new SignalProtocolAddress(bareJid, deviceId);
-                IdentityKey identityKey = store.loadSession(axolotlAddress).getSessionState().getRemoteIdentityKey();
+                final IdentityKey identityKey;
+                try {
+                    identityKey = store.loadSession(axolotlAddress).getSessionState().getRemoteIdentityKey();
+                } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+                    // Startup cache population is not permission to create/replace a session.
+                    Log.w(Config.LOGTAG, unavailable.getMessage());
+                    continue;
+                }
                 if (Config.X509_VERIFICATION) {
                     X509Certificate certificate = store.getFingerprintCertificate(CryptoHelper.bytesToHex(identityKey.getPublicKey().serialize()));
                     if (certificate != null) {

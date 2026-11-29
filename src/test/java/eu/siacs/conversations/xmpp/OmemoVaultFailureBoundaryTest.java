@@ -1,0 +1,183 @@
+package eu.siacs.conversations.xmpp;
+
+import static org.junit.Assert.*;
+
+import android.app.Application;
+import android.os.SystemClock;
+import eu.siacs.conversations.entities.Account;
+import eu.siacs.conversations.services.XmppConnectionService;
+import eu.siacs.conversations.storage.secure.OmemoSessionVaultException;
+import java.lang.reflect.Field;
+import eu.siacs.conversations.xml.Element;
+import eu.siacs.conversations.xml.Namespace;
+import eu.siacs.conversations.crypto.axolotl.AxolotlService;
+import java.util.concurrent.atomic.AtomicLong;
+import org.junit.Before;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(application = Application.class, manifest = Config.NONE, sdk = 28)
+public class OmemoVaultFailureBoundaryTest {
+    static class Service extends XmppConnectionService {
+        Service() { attachBaseContext(RuntimeEnvironment.getApplication()); }
+    }
+
+    private final Account account = new Account(Jid.of("fixture@example.test/device"), "fixture");
+    private boolean vaultAvailable = true;
+    private final XmppConnection connection = new XmppConnection(account, new Service()) {
+        @Override boolean isOmemoVaultAvailable() { return vaultAvailable; }
+    };
+
+    private Field field(String name) throws Exception {
+        Field field = XmppConnection.class.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
+    @SuppressWarnings("unchecked")
+    @Before public void ownAttempt() throws Exception {
+        account.setXmppConnection(connection);
+        field("mThread").set(connection, Thread.currentThread());
+        field("connectionAttemptGeneration").setLong(connection, 7L);
+        ((ThreadLocal<Long>) field("runningAttemptGeneration").get(connection)).set(7L);
+        field("connectionAttemptTerminated").setBoolean(connection, false);
+        field("inSmacksSession").setBoolean(connection, true);
+        field("stanzasReceived").setInt(connection, 3);
+    }
+
+    private int handled() throws Exception { return field("stanzasReceived").getInt(connection); }
+    private long retryAt() throws Exception {
+        return ((AtomicLong) field("omemoVaultRetryAt").get(connection)).get();
+    }
+
+    @Test public void successfulHandlerAdvancesOnlyAfterItReturns() throws Exception {
+        connection.handleInboundMessage(() -> {
+            try { assertEquals(3, handled()); }
+            catch (Exception failure) { throw new AssertionError(failure); }
+        });
+        assertEquals(4, handled());
+    }
+
+    @Test public void sessionWriteFailureLeavesMessageUnacknowledged() throws Exception {
+        OmemoSessionVaultException failure = new OmemoSessionVaultException("WRITE_UNAVAILABLE");
+        try {
+            connection.handleInboundMessage(() -> { throw failure; });
+            fail("must abort processing");
+        } catch (OmemoSessionVaultException observed) { assertSame(failure, observed); }
+        assertEquals(3, handled());
+    }
+
+    @Test public void supersededHandlerCannotAdvanceNewAttemptCounter() throws Exception {
+        connection.handleInboundMessage(() -> {
+            try { field("connectionAttemptGeneration").setLong(connection, 8L); }
+            catch (Exception failure) { throw new AssertionError(failure); }
+        });
+        assertEquals(3, handled());
+        connection.deferOmemoVaultRetry();
+        assertEquals(0L, retryAt());
+    }
+
+    @Test public void noStreamManagementMeansNoCounterAdvance() throws Exception {
+        field("inSmacksSession").setBoolean(connection, false);
+        connection.handleInboundMessage(() -> {});
+        assertEquals(3, handled());
+    }
+
+    @Test public void failedVaultWaitsAndRechecksBeforeReconnecting() throws Exception {
+        connection.deferOmemoVaultRetry();
+        final long deadline = retryAt();
+        assertTrue(deadline > SystemClock.elapsedRealtime());
+        assertEquals(1L, connection.omemoVaultRetryDelayMillis(() -> deadline - 1L,
+                () -> { fail("no vault check before deadline"); return false; }));
+        assertEquals(30_000L, connection.omemoVaultRetryDelayMillis(() -> deadline, () -> false));
+        assertEquals(deadline + 30_000L, retryAt());
+        assertEquals(0L, connection.omemoVaultRetryDelayMillis(() -> deadline + 30_000L, () -> true));
+        assertEquals(0L, retryAt());
+        assertEquals(0L, connection.omemoVaultRetryDelayMillis(() -> deadline + 30_001L,
+                () -> { fail("healthy path must not check the vault"); return false; }));
+    }
+
+    private static im.conversations.android.xmpp.model.stanza.Message encrypted(final String id) {
+        final var packet = new im.conversations.android.xmpp.model.stanza.Message();
+        packet.setFrom(Jid.of("peer@example.test/device"));
+        packet.setId(id);
+        packet.addChild("encrypted", AxolotlService.PEP_PREFIX).setContent("fixture-ciphertext");
+        return packet;
+    }
+
+    private void generation(final long value) throws Exception {
+        field("connectionAttemptGeneration").setLong(connection, value);
+        @SuppressWarnings("unchecked") final ThreadLocal<Long> owner =
+                (ThreadLocal<Long>) field("runningAttemptGeneration").get(connection);
+        owner.set(value);
+    }
+
+    private void hardReadFailure(final im.conversations.android.xmpp.model.stanza.Message packet,
+            final long generation, final boolean isolate) throws Exception {
+        generation(generation);
+        final int before = handled();
+        final OmemoSessionVaultException failure = new OmemoSessionVaultException("READ_ORPHAN_INDEX");
+        try {
+            connection.handleOmemoAwareInbound(packet, () -> { throw failure; });
+            assertTrue("first failures must request normal reconnect", isolate);
+        } catch (OmemoSessionVaultException observed) {
+            assertFalse("repeated known record failure should be isolated", isolate);
+            assertSame(failure, observed);
+        }
+        assertEquals(before + (isolate ? 1 : 0), handled());
+    }
+
+    @Test public void repeatedHardReadFailureCannotTrapExactStanzaForever() throws Exception {
+        final var packet = encrypted("same");
+        hardReadFailure(packet, 7, false);
+        hardReadFailure(packet, 8, false);
+        hardReadFailure(encrypted("another"), 9, false);
+        hardReadFailure(packet, 9, true);
+        connection.handleOmemoAwareInbound(encrypted("healthy"), () -> {});
+        assertEquals(5, handled());
+    }
+
+    @Test public void lockedVaultNeverAuthorizesIsolation() throws Exception {
+        final var packet = encrypted("same");
+        hardReadFailure(packet, 7, false);
+        hardReadFailure(packet, 8, false);
+        vaultAvailable = false;
+        hardReadFailure(packet, 9, false);
+        vaultAvailable = true;
+        hardReadFailure(packet, 10, true);
+    }
+
+    @Test public void uncertainWriteAlwaysRequestsReconnect() throws Exception {
+        final var packet = encrypted("same");
+        for (long generation = 7; generation < 12; ++generation) {
+            generation(generation);
+            try {
+                connection.handleOmemoAwareInbound(packet, () -> {
+                    throw new OmemoSessionVaultException("VERIFY_MISMATCH");
+                });
+                fail("uncertain write cannot be discarded");
+            } catch (OmemoSessionVaultException expected) { }
+        }
+        assertEquals(3, handled());
+    }
+
+    @Test public void mamDigestIgnoresQueryIdButNotArchiveIdentity() {
+        final var outer = new im.conversations.android.xmpp.model.stanza.Message();
+        outer.setFrom(Jid.of("room@example.test"));
+        final Element result = outer.addChild("result", "urn:xmpp:mam:2");
+        result.setAttribute("id", "archive-id").setAttribute("queryid", "query-1");
+        result.addChild("forwarded", Namespace.FORWARD).addChild(encrypted("inner"));
+        final String digest = XmppConnection.omemoFailureDigest(outer);
+        assertNotNull(digest);
+        result.setAttribute("queryid", "query-2");
+        assertEquals(digest, XmppConnection.omemoFailureDigest(outer));
+        result.setAttribute("id", "another-archive-id");
+        assertNotEquals(digest, XmppConnection.omemoFailureDigest(outer));
+        assertNull(XmppConnection.omemoFailureDigest(new im.conversations.android.xmpp.model.stanza.Message()));
+    }
+
+}

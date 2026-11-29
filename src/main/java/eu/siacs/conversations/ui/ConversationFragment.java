@@ -3338,8 +3338,17 @@ public class ConversationFragment extends XmppFragment
                 !axolotlService
                         .getKeysWithTrust(FingerprintStatus.createActiveUndecided(), targets)
                         .isEmpty();
-        final boolean hasPendingKeys =
-                !axolotlService.findDevicesWithoutSession(conversation).isEmpty();
+        final boolean hasPendingKeys;
+        try {
+            hasPendingKeys = !axolotlService.findDevicesWithoutSession(conversation).isEmpty();
+        } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+            Log.w(Config.LOGTAG, unavailable.getMessage());
+            if (getActivity() != null) {
+                android.widget.Toast.makeText(getActivity(), R.string.error_fetching_omemo_key,
+                        android.widget.Toast.LENGTH_LONG).show();
+            }
+            return true; // Stop this send action, retaining the composer and encryption policy.
+        }
         final boolean hasNoTrustedKeys = axolotlService.anyTargetHasNoTrustedKeys(targets);
         final boolean downloadInProgress = axolotlService.hasPendingKeyFetches(targets);
 

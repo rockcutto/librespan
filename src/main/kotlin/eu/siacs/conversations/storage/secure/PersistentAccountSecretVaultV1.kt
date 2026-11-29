@@ -27,6 +27,9 @@ internal class PersistentAccountSecretVaultV1(
     private val preferences =
         applicationContext.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
 
+    // Set only by the strict Signal-session writer; called before preferences can mutate.
+    internal var beforeRecordWrite: (() -> Unit)? = null
+
     private val core =
         AccountSecretVaultV1(
             aeadProvider =
@@ -59,6 +62,7 @@ internal class PersistentAccountSecretVaultV1(
 
                     override fun write(recordId: String, ciphertext: ByteArray): Boolean {
                         val encoded = Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+                        beforeRecordWrite?.invoke()
                         return preferences.edit().putString(recordId, encoded).commit()
                     }
 

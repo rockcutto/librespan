@@ -423,6 +423,7 @@ public class MessageParser extends AbstractParser
                 return new Message(conversation, "", Message.ENCRYPTION_AXOLOTL_FAILED, status);
             }
             if (plaintextMessage != null) {
+                eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.expectPayloadOutcome();
                 Message finishedMessage =
                         new Message(
                                 conversation,
@@ -1641,7 +1642,8 @@ public class MessageParser extends AbstractParser
                                     replacedMessage.clearVerifiedProtectedBody();
                                     notify = false;
                                 }
-                            } else if (mamResult != null) {
+                            } else if (mamResult != null ||
+                                    eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                                 final boolean saved = mXmppConnectionService.updateMamMessage(replacedMessage, uuid);
                                 if (!saved) replacedMessage.setUuid(uuid);
                                 mamOutcome(mamResult, saved);
@@ -1664,7 +1666,8 @@ public class MessageParser extends AbstractParser
                         mXmppConnectionService.getNotificationService().updateNotification();
                         return;
                     } else {
-                        if (mamResult != null) {
+                        if (mamResult != null ||
+                                eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                             final boolean rejectedByIdentity = !fingerprintsMatch
                                     || !(trueCountersMatch || occupantIdMatch || !conversationMultiMode || mucUserMatches);
                             mamOutcome(mamResult, rejectedByIdentity
@@ -1687,6 +1690,9 @@ public class MessageParser extends AbstractParser
                                 + ": ignoring unresolved or invalid message correction");
                 // A proven identity rejection was acknowledged above. An unresolved edit or
                 // an unverified duplicate remains unknown and must not confirm recovery.
+                // Existing parser policy deliberately discards this edit; this does NOT advance MAM.
+                // A preceding checked storage failure remains sticky for this stanza only.
+                eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.noteOutcome(true);
                 return;
             }
 
@@ -1769,7 +1775,8 @@ public class MessageParser extends AbstractParser
                             && message.getRoomStanzaId() != null) {
                         duplicate.setRoomStanzaId(message.getRoomStanzaId());
                         final boolean roomIdSaved = mXmppConnectionService.databaseBackend.updateMessage(duplicate, false);
-                        if (mamResult != null && !roomIdSaved) {
+                        if (!roomIdSaved && (mamResult != null ||
+                                eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation())) {
                             duplicate.setRoomStanzaId(null); // Retry must not trust an unsaved resident mutation.
                             mamOutcome(mamResult, false);
                             return;
@@ -1799,7 +1806,8 @@ public class MessageParser extends AbstractParser
                                     + message.getCounterpart()
                                     + ". serverMsgIdUpdated="
                                     + serverMsgIdUpdated);
-                    if (mamResult != null) {
+                    if (mamResult != null ||
+                            eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                         mamOutcome(mamResult, mXmppConnectionService.isMamMessagePersisted(duplicate));
                     }
                     return;
@@ -1985,6 +1993,8 @@ public class MessageParser extends AbstractParser
                             account.getJid().asBareJid()
                                     + ": omemo key transport message received from "
                                     + origin);
+                } catch (eu.siacs.conversations.storage.secure.OmemoSessionVaultException unavailable) {
+                    throw unavailable;
                 } catch (Exception e) {
                     Log.d(
                             Config.LOGTAG,
@@ -2282,7 +2292,12 @@ public class MessageParser extends AbstractParser
             throw failure;
         } finally {
             // Accounting precedes optional diagnostics, including when its clock/log fails.
-            if (mamResult != null) mamResult.close();
+            if (mamResult != null) {
+                if (eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundFailure()) {
+                    mamResult.complete(false);
+                }
+                mamResult.close();
+            }
             if (query != null) query.diagnostics.parsed(mamParseStarted);
         }
 
@@ -2292,6 +2307,7 @@ public class MessageParser extends AbstractParser
     private static void mamOutcome(
             final eu.siacs.conversations.services.MamPersistenceBarrier.Result result,
             final boolean durableOrPolicySkip) {
+        eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.noteOutcome(durableOrPolicySkip);
         if (result != null) result.complete(durableOrPolicySkip);
     }
 

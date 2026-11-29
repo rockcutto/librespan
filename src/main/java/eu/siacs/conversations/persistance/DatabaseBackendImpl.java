@@ -4242,62 +4242,48 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final String scope =
                 "session|" + contact.getName() + "|" + contact.getDeviceId();
         byte[] serialized = null;
-        try (final Cursor cursor = getCursorForSession(account, contact)) {
-            if (cursor.getCount() == 0) {
-                return null;
-            }
-            cursor.moveToFirst();
-            final String legacy =
-                    cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
-            if (legacy != null) {
-                if (!ScopedAccountSecretVaultV1.isAvailable(applicationContext, account.getUuid())) {
-                    return null;
-                }
-                serialized = Base64.decode(legacy, Base64.DEFAULT);
-                if (!ScopedAccountSecretVaultV1.storeBytes(
-                        applicationContext,
-                        account.getUuid(),
-                        "OMEMO_SESSION",
-                        scope,
-                        serialized)) {
-                    java.util.Arrays.fill(serialized, (byte) 0);
-                    return null;
-                }
-                final ContentValues values = new ContentValues();
-                values.putNull(SQLiteAxolotlStore.KEY);
-                getWritableDatabase()
-                        .update(
-                                SQLiteAxolotlStore.SESSION_TABLENAME,
-                                values,
-                                SQLiteAxolotlStore.ACCOUNT
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.NAME
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.DEVICE_ID
-                                        + "=?",
-                                new String[] {
-                                    account.getUuid(),
-                                    contact.getName(),
-                                    Integer.toString(contact.getDeviceId())
-                                });
-            } else {
-                serialized =
-                        ScopedAccountSecretVaultV1.readBytes(
-                                applicationContext,
-                                account.getUuid(),
-                                "OMEMO_SESSION",
-                                scope);
-            }
-        }
-        if (serialized == null) {
-            return null;
-        }
         try {
+            try (final Cursor cursor = getCursorForSession(account, contact)) {
+                if (cursor.getCount() == 0) {
+                    serialized = ScopedAccountSecretVaultV1.readOmemoSession(
+                            applicationContext, account.getUuid(), scope);
+                    if (serialized == null) return null;
+                    throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_ORPHAN_INDEX");
+                }
+                cursor.moveToFirst();
+                final String legacy = cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
+                if (legacy != null) {
+                    serialized = Base64.decode(legacy, Base64.DEFAULT);
+                    ScopedAccountSecretVaultV1.storeOmemoSession(
+                            applicationContext, account.getUuid(), scope, serialized, () -> {
+                                final ContentValues values = new ContentValues();
+                                values.putNull(SQLiteAxolotlStore.KEY);
+                                final int updated = getWritableDatabase().update(
+                                        SQLiteAxolotlStore.SESSION_TABLENAME, values,
+                                        SQLiteAxolotlStore.ACCOUNT + "=? AND "
+                                                + SQLiteAxolotlStore.NAME + "=? AND "
+                                                + SQLiteAxolotlStore.DEVICE_ID + "=?",
+                                        new String[] {account.getUuid(), contact.getName(),
+                                                Integer.toString(contact.getDeviceId())});
+                                if (updated != 1) throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("INDEX_MIGRATION_FAILED");
+                            });
+                } else {
+                    serialized = ScopedAccountSecretVaultV1.readOmemoSession(
+                            applicationContext, account.getUuid(), scope);
+                }
+            }
+            if (serialized == null) {
+                throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_MISSING_RECORD");
+            }
             return new SessionRecord(serialized);
-        } catch (IOException e) {
-            throw new AssertionError(e);
+        } catch (final eu.siacs.conversations.storage.secure.OmemoSessionVaultException failure) {
+            throw failure;
+        } catch (IOException failure) {
+            throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_INVALID_RECORD");
+        } catch (RuntimeException failure) {
+            throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_INVALID_OR_STORAGE");
         } finally {
-            java.util.Arrays.fill(serialized, (byte) 0);
+            if (serialized != null) java.util.Arrays.fill(serialized, (byte) 0);
         }
     }
 
@@ -4367,21 +4353,18 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final String scope =
                 "session|" + contact.getName() + "|" + contact.getDeviceId();
         try {
-            if (!ScopedAccountSecretVaultV1.storeBytes(
-                    applicationContext,
-                    account.getUuid(),
-                    "OMEMO_SESSION",
-                    scope,
-                    serialized)) {
-                throw new IllegalStateException("OMEMO session vault unavailable");
-            }
-            SQLiteDatabase db = this.getWritableDatabase();
-            ContentValues values = new ContentValues();
-            values.put(SQLiteAxolotlStore.NAME, contact.getName());
-            values.put(SQLiteAxolotlStore.DEVICE_ID, contact.getDeviceId());
-            values.putNull(SQLiteAxolotlStore.KEY);
-            values.put(SQLiteAxolotlStore.ACCOUNT, account.getUuid());
-            db.insert(SQLiteAxolotlStore.SESSION_TABLENAME, null, values);
+            ScopedAccountSecretVaultV1.storeOmemoSession(
+                    applicationContext, account.getUuid(), scope, serialized, () -> {
+                        SQLiteDatabase db = this.getWritableDatabase();
+                        ContentValues values = new ContentValues();
+                        values.put(SQLiteAxolotlStore.NAME, contact.getName());
+                        values.put(SQLiteAxolotlStore.DEVICE_ID, contact.getDeviceId());
+                        values.putNull(SQLiteAxolotlStore.KEY);
+                        values.put(SQLiteAxolotlStore.ACCOUNT, account.getUuid());
+                        if (db.insert(SQLiteAxolotlStore.SESSION_TABLENAME, null, values) < 0) {
+                            throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("INDEX_WRITE_FAILED");
+                        }
+                    });
         } finally {
             java.util.Arrays.fill(serialized, (byte) 0);
         }
