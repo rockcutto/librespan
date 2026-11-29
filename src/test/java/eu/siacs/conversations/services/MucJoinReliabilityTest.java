@@ -496,6 +496,10 @@ public class MucJoinReliabilityTest {
             mamCallbacks.add(callback);
         }
         @Override void dispatchMucJoinCatchup(Runnable task) { catchups.add(task); }
+        @Override void dispatchMucRecoveryWrite(Runnable task) { catchups.add(task); }
+        @Override void sendMucRecoveryIq(Account account, Iq packet, Consumer<Iq> callback) {
+            sendIqPacket(account, packet, callback);
+        }
         void runCatchups() {
             List<Runnable> tasks = new ArrayList<>(catchups);
             catchups.clear();

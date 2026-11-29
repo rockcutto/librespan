@@ -87,7 +87,7 @@ public class MucRecoverySystemTest {
         Fixture f = fixture(); SystemService s = (SystemService) f.service;
         f.service.password = "fixture-secret";
         Message seed = new Message(f.room,"existing history",Message.ENCRYPTION_NONE,Message.STATUS_RECEIVED);
-        seed.setTime(System.currentTimeMillis()-86_400_000L);
+        seed.setTime(System.currentTimeMillis() - 3_600_000L);
         seed.setRoomStanzaId("seed"); seed.setServerMsgId("seed"); f.room.add(seed);
         f.service.joinMuc(f.room); mamDisco(f,0); f.selfPresence(); f.service.runCatchups();
         f.service.mamCallbacks.get(0).accept(Iq.TIMEOUT);
@@ -109,8 +109,7 @@ public class MucRecoverySystemTest {
         MessageParser parser = new MessageParser(s,f.account);
         for (int i=11;i<=20;i++) parser.accept(live(f,i,false));
         for (int i=1;i<=15;i++) archive(f,parser,q,i);
-        Iq fin = new Iq(Iq.Type.RESULT); fin.addChild("fin","urn:xmpp:mam:2").setAttribute("complete","true");
-        s.mamCallbacks.get(1).accept(fin);
+        s.mamCallbacks.get(1).accept(MamTestHarness.fin(true, "r1", "r15"));
         assertEquals(20,s.persisted.size());
         assertEquals(10,s.liveNotifications); // Only ten fresh live events; archive replay is silent.
         assertEquals(0,s.backlogNotifications);
@@ -217,8 +216,8 @@ public class MucRecoverySystemTest {
         assertAnchorA(s,0);
         String q=s.mamRequests.get(0).findChild("query","urn:xmpp:mam:2").getAttribute("queryid");
         archive(f,parser,q,2); archive(f,parser,q,3); archive(f,parser,q,4);
-        Iq fin=new Iq(Iq.Type.RESULT); fin.addChild("fin","urn:xmpp:mam:2").setAttribute("complete","true");
-        s.mamCallbacks.get(0).accept(fin); f.service.runCatchups();
+        s.mamCallbacks.get(0).accept(MamTestHarness.fin(true, "r2", "r4"));
+        f.service.runCatchups(); f.service.runCatchups();
         assertEquals(3,s.persisted.size()); // B,C,D; live/archive D is persisted exactly once
         Set<String> ids=new HashSet<>();
         for(Message m:f.room.snapshotMessages()) if(!"A".equals(m.getRoomStanzaId())) assertTrue(ids.add(m.getRoomStanzaId()));
@@ -257,8 +256,8 @@ public class MucRecoverySystemTest {
         f.selfPresence(); f.service.runCatchups(); assertAnchorA(s,1);
         String q=s.mamRequests.get(1).findChild("query","urn:xmpp:mam:2").getAttribute("queryid");
         archive(f,parser,q,2); archive(f,parser,q,3); archive(f,parser,q,4);
-        Iq fin=new Iq(Iq.Type.RESULT); fin.addChild("fin","urn:xmpp:mam:2").setAttribute("complete","true");
-        s.mamCallbacks.get(1).accept(fin); f.service.runCatchups();
+        s.mamCallbacks.get(1).accept(MamTestHarness.fin(true, "r2", "r4"));
+        f.service.runCatchups(); f.service.runCatchups();
         assertEquals(3,s.persisted.size());
         removal(f,"332"); f.service.roomRecoveries.get(1).run(); mamDisco(f,2);
         f.selfPresence(); f.service.runCatchups();
@@ -266,7 +265,7 @@ public class MucRecoverySystemTest {
         assertEquals("r4",last.findChild("set","http://jabber.org/protocol/rsm").findChildContent("after"));
     }
 
-    @Test public void partialMamPageFailureDoesNotAdvanceTheRecoveryFloor() throws Exception {
+    @Test public void laterPageFailurePreservesTheCommittedPrefix() throws Exception {
         Fixture f=fixture(); SystemService s=(SystemService)f.service; seedA(f);
         f.service.joinMuc(f.room); mamDisco(f,0); f.selfPresence(); f.service.runCatchups();
         MessageParser parser=new MessageParser(s,f.account);
@@ -276,12 +275,16 @@ public class MucRecoverySystemTest {
         var fin=page.addChild("fin","urn:xmpp:mam:2"); fin.setAttribute("complete","false");
         var set=fin.addChild("set","http://jabber.org/protocol/rsm");
         set.addChild("first").setContent("r2"); set.addChild("last").setContent("r2");
-        s.mamCallbacks.get(0).accept(page); assertEquals(2,s.mamRequests.size());
+        s.mamCallbacks.get(0).accept(page); f.service.runCatchups(); f.service.runCatchups();
+        assertEquals(2,s.mamRequests.size());
         s.mamCallbacks.get(1).accept(Iq.TIMEOUT); f.service.runCatchups();
         assertTrue(f.room.hasMessagesLeftOnServer());
         removal(f,"332"); f.service.roomRecoveries.get(0).run(); mamDisco(f,1);
         f.selfPresence(); f.service.runCatchups();
-        assertEquals(3,s.mamRequests.size()); assertAnchorA(s,2);
+        assertEquals(3,s.mamRequests.size());
+        assertEquals("A", f.room.getMucRecoveryAnchor().getReference());
+        assertEquals("r2", s.mamRequests.get(2).findChild("query", MamTestHarness.MAM)
+                .findChild("set", MamTestHarness.RSM).findChildContent("after"));
     }
 
     @Test public void leavingWhileOldMamIsInFlightDiscardsPendingFollowup() throws Exception {
@@ -401,50 +404,27 @@ public class MucRecoverySystemTest {
             String queryId = service.mamRequests.get(0).findChild("query", "urn:xmpp:mam:2").getAttribute("queryid");
             MessageParser parser = new MessageParser(service, second.account);
             archive(second, parser, queryId, 2); archive(second, parser, queryId, 3);
-            service.mamCallbacks.get(0).accept(completeMam()); service.runCatchups();
+            service.mamCallbacks.get(0).accept(MamTestHarness.fin(true, "r2", "r3"));
+            service.runCatchups(); service.runCatchups();
             assertEquals(3, second.room.countMessages());
             assertNull(second.room.getMucRecoveryAnchor());
         }
     }
-    @Test public void splitCatchupKeepsFloorUnlessBothSerialRangesComplete() throws Exception {
-        for (boolean reverseFirst : new boolean[]{true}) {
-            for (int reverseOutcome = 0; reverseOutcome < 3; reverseOutcome++) {
-                final boolean reverseSuccess = reverseOutcome == 0;
-                Iq reverseError = new Iq(Iq.Type.ERROR);
-                reverseError.addChild("error").addChild("service-unavailable", Namespace.STANZAS);
-                final Iq reverseResult = reverseSuccess ? completeMam() : reverseOutcome == 1 ? Iq.TIMEOUT : reverseError;
-                Fixture f = fixture(); SystemService s = (SystemService) f.service;
-                Message a = new Message(f.room, "old A", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
-                a.setTime(System.currentTimeMillis() - 8 * 86_400_000L);
-                a.setServerMsgId("A"); f.room.add(a);
-                f.service.joinMuc(f.room); mamDisco(f, 0); f.selfPresence(); f.service.runCatchups();
-                assertEquals(1, s.mamRequests.size());
-                int first = reverseFirst ? 0 : 1, last = reverseFirst ? 1 : 0;
-                s.mamCallbacks.get(first).accept(first == 0 ? reverseResult : completeMam());
-                s.runCatchups();
-                assertEquals(2, s.mamRequests.size());
-                assertNotNull(f.room.getMucRecoveryAnchor());
-                assertEquals(XmppConnectionService.MucHistoryRecoveryState.SYNCING, s.getMucHistoryRecoveryState(f.room));
-                s.mamCallbacks.get(last).accept(last == 0 ? reverseResult : completeMam());
-                s.runCatchups();
-                if (reverseSuccess) {
-                    assertNull(f.room.getMucRecoveryAnchor());
-                    assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE, s.getMucHistoryRecoveryState(f.room));
-                } else {
-                    assertEquals("A", f.room.getMucRecoveryAnchor().getReference());
-                    assertTrue(f.room.hasMessagesLeftOnServer());
-                    assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE, s.getMucHistoryRecoveryState(f.room));
-                    new MessageParser(s, f.account).accept(live(f, 4));
-                    removal(f, "332"); s.roomRecoveries.get(0).run(); mamDisco(f, 1); f.selfPresence(); s.runCatchups();
-                    assertEquals(3, s.mamRequests.size());
-                    var form = s.mamRequests.get(2).findChild("query", "urn:xmpp:mam:2").findChild("x", "jabber:x:data");
-                    // Read the actual form start; reverse uses timestamp, not RSM after=A.
-                    String actualStart = null;
-                    for (var field : form.getChildren()) if ("start".equals(field.getAttribute("var"))) actualStart = field.findChildContent("value");
-                    assertNotNull(actualStart);
-                    assertEquals(a.getTimeSent() / 1000, java.time.Instant.parse(actualStart).toEpochMilli() / 1000);
-                }
-            }
+    @Test public void optionalNewestProbeNeverCompletesFrozenRecovery() throws Exception {
+        for (Iq preview : List.of(completeMam(), Iq.TIMEOUT, new Iq(Iq.Type.ERROR))) {
+            Fixture f = fixture(); SystemService s = (SystemService) f.service;
+            Message a = new Message(f.room, "old A", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+            a.setTime(System.currentTimeMillis() - 8 * 86_400_000L);
+            a.setServerMsgId("A"); f.room.add(a);
+            s.joinMuc(f.room); mamDisco(f, 0); f.selfPresence(); s.runCatchups();
+            assertEquals(1, s.mamRequests.size());
+            var query = s.mamRequests.get(0).findChild("query", MamTestHarness.MAM);
+            assertNotNull(query.findChild("set", MamTestHarness.RSM).findChild("before"));
+            s.mamCallbacks.get(0).accept(preview); s.runCatchups(); s.runCatchups();
+            assertEquals(2, s.mamRequests.size()); assertAnchorA(s, 1);
+            assertNotNull(f.room.getMucRecoveryAnchor());
+            s.mamCallbacks.get(1).accept(completeMam()); s.runCatchups(); s.runCatchups();
+            assertNull(f.room.getMucRecoveryAnchor());
         }
     }
     @Test public void explicitHistoryRetryUsesFloorWithoutRejoiningOrReleasingQueueAgain() throws Exception {
@@ -456,7 +436,7 @@ public class MucRecoverySystemTest {
         assertTrue(s.retryMucHistoryRecovery(f.room)); assertFalse(s.retryMucHistoryRecovery(f.room)); s.runCatchups();
         assertAnchorA(s, 1); assertEquals(presences, s.sent.size()); assertEquals(joins, s.iqs.size());
         assertEquals(generation, f.options().getJoinAttempt().getMembershipGeneration());
-        s.mamCallbacks.get(1).accept(completeMam()); s.runCatchups();
+        s.mamCallbacks.get(1).accept(completeMam()); s.runCatchups(); s.runCatchups(); s.runCatchups();
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE, s.getMucHistoryRecoveryState(f.room));
         assertFalse(s.retryMucHistoryRecovery(f.room));
     }
@@ -524,7 +504,7 @@ public class MucRecoverySystemTest {
     @Test public void duplicateConfirmationAfterCompleteCannotRecreateAnIncompleteFloor() throws Exception {
         Fixture f = fixture(); seedA(f); f.service.joinMuc(f.room); mamDisco(f, 0);
         f.selfPresence(); f.service.runCatchups();
-        f.service.mamCallbacks.get(0).accept(completeMam()); f.service.runCatchups();
+        f.service.mamCallbacks.get(0).accept(completeMam()); f.service.runCatchups(); f.service.runCatchups();
         assertNull(f.room.getMucRecoveryAnchor());
         f.service.onMucJoinConfirmed(f.options()); f.selfPresence(); f.service.runCatchups();
         assertNull(f.room.getMucRecoveryAnchor()); assertEquals(1, f.service.mamRequests.size());

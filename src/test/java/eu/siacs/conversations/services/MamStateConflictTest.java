@@ -118,7 +118,7 @@ public class MamStateConflictTest {
     }
     @Test public void recoveredOverlapIsDeduplicatedAndSorted() throws Exception {
         var h = new MamTestHarness(); h.join(); h.parser.accept(h.live(2, h.floorTime + 2000));
-        h.result(0, 3); h.result(0, 1); h.result(0, 2); h.finish(0, true, "archive-1", "archive-3");
+        h.result(0, 3); h.result(0, 1); h.result(0, 2); h.finishMessages(0, true, 3, 2);
         assertEquals(List.of("archive-1", "archive-2", "archive-3"),
                 h.f.room.snapshotMessages().stream().map(Message::getServerMsgId).toList());
         assertEquals(3, h.service.writes); assertNull(h.f.room.getMucRecoveryAnchor());
@@ -216,43 +216,28 @@ public class MamStateConflictTest {
         assertEquals(1, concurrent.callbacks); assertEquals(List.of(QUERY_IN_PROGRESS), concurrent.reasons);
         h.finish(1, true, null, null); assertEquals(1, first.callbacks);
     }
-    @Test public void splitFirstTimeoutStillFetchesRecentAndReportsIncomplete() throws Exception {
+    @Test public void previewTimeoutStillAllowsAnUnboundedChronologicalProof() throws Exception {
         var h = new MamTestHarness();
         h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86400000L, "old"));
         h.join(); h.timeout(0); assertEquals(2, h.service.mamRequests.size());
-        h.result(1, 3); h.finish(1, true, "archive-3", "archive-3");
-        assertEquals(1, h.service.writes); assertIncomplete(h);
-        var outcomes = new ArrayList<XmppConnectionService.HistoryActionResult>();
-        assertEquals(STARTED, h.service.retryMucHistoryRecoveryResult(h.f.room, outcomes::add)); h.drain();
-        h.timeout(2); assertEquals(4, h.service.mamRequests.size());
-        h.finish(3, true, null, null);
-        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
-        assertEquals(List.of(RECOVERY_INCOMPLETE), outcomes); assertIncomplete(h);
+        assertEquals("old", h.cursor(1, "after"));
+        assertEquals(0, h.query(1).getEnd());
+        h.result(1, 3); h.finishMessages(1, true, 3, 3);
+        assertEquals(1, h.service.writes); assertNull(h.f.room.getMucRecoveryAnchor());
     }
-    @Test public void splitFirstWriteFailureStillFetchesRecentWithoutClearingFloor() throws Exception {
+    @Test public void previewWriteFailureDoesNotCertifyOrPoisonTheChronologicalRange() throws Exception {
         var h = new MamTestHarness(); long old = System.currentTimeMillis() - 8 * 86400000L;
         h.f.room.setMucRecoveryAnchor(new MamReference(old, "old")); h.join(); h.service.failureAt = 1;
-        h.parser.accept(h.envelope(h.id(0), 1, old + 1000)); h.finish(0, true, "f", "l");
-        assertEquals(2, h.service.mamRequests.size()); h.result(1, 2); h.finish(1, true, "f", "l");
-        assertIncomplete(h); assertEquals("old", h.f.room.getMucRecoveryAnchor().getReference());
-        assertEquals(1, h.service.writes);
+        h.parser.accept(h.envelope(h.id(0), 1, old + 1000)); h.finishMessages(0, true, 1, 1);
+        assertEquals(2, h.service.mamRequests.size());
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+        h.result(1, 1); h.result(1, 2); h.finishMessages(1, true, 1, 2);
+        assertNull(h.f.room.getMucRecoveryAnchor()); assertEquals(2, h.service.writes);
     }
     @Test public void forwardRecoveryCannotOverwriteOlderPaginationCursor() throws Exception {
         var h = new MamTestHarness(); h.join(); h.f.room.setFirstMamReference("older-cursor");
-        h.result(0, 1); h.finish(0, true, "new-first", "new-last");
+        h.result(0, 1); h.finishMessages(0, true, 1, 1);
         assertEquals("older-cursor", h.f.room.getFirstMamReference());
-    }
-    @Test public void splitFirstIqErrorStillReceivesRecentButKeepsCheckpoint() throws Exception {
-        var h = new MamTestHarness(); long floor = System.currentTimeMillis() - 8 * 86400000L;
-        h.f.room.setMucRecoveryAnchor(new MamReference(floor, "old")); h.join();
-        var error = new Iq(Iq.Type.ERROR);
-        error.addChild("error").addChild("forbidden", eu.siacs.conversations.xml.Namespace.STANZAS);
-        h.service.mamCallbacks.get(0).accept(error); h.drain();
-        assertEquals(2, h.service.mamRequests.size()); h.result(1, 7);
-        h.finish(1, true, "archive-7", "archive-7");
-        assertEquals(1, h.service.writes); assertIncomplete(h);
-        assertEquals("old", h.f.room.getMucRecoveryAnchor().getReference());
-        assertEquals("old", restore(h.service.saved, h.f.account).getMucRecoveryAnchor().getReference());
     }
     @Test public void existingLocalPageLoadsWhileNetworkQueryRuns() throws Exception {
         var h = new MamTestHarness(); h.join(); inlineReader(h);

@@ -1,5 +1,7 @@
 package eu.siacs.conversations.persistance;
 
+import com.google.common.base.Strings;
+
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 
 import android.content.ContentValues;
@@ -1695,6 +1697,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final SQLiteDatabase db = diagnosticWritable();
         String[] args = {write.row.getAsString(Conversation.UUID)};
         String where = Conversation.UUID + "=?";
+        if (write.isRecoveryProgressWrite()) {
+            where += " AND " + Conversation.ACCOUNT + "=? AND " + Conversation.MODE + "=" + Conversation.MODE_MULTI
+                    + " AND " + Conversation.STATUS + "=" + Conversation.STATUS_AVAILABLE;
+            args = new String[] {args[0], write.row.getAsString(Conversation.ACCOUNT)};
+        }
         if (!write.needsAttributes()) return db.update(Conversation.TABLENAME, write.row, where, args);
         db.beginTransaction();
         try {
@@ -1705,8 +1712,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 merged = write.merge(c.getString(0));
             }
             if (merged == null) return 0;
-            write.row.put(Conversation.ATTRIBUTES, merged);
-            int rows = db.update(Conversation.TABLENAME, write.row, where, args);
+            final ContentValues values = write.isRecoveryProgressWrite() ? new ContentValues() : write.row;
+            values.put(Conversation.ATTRIBUTES, merged);
+            int rows = db.update(Conversation.TABLENAME, values, where, args);
             if (rows == 1) db.setTransactionSuccessful();
             return rows;
         } catch (JSONException invalid) {
@@ -1865,6 +1873,40 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
         message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PENDING);
         return true;
+    }
+
+    @Override
+    public boolean reserveMamProtectedOriginal(final Message replay, final String uuid) {
+        if (!(replay.getConversation() instanceof Conversation room) || room.getMode() != Conversation.MODE_MULTI
+                || room.getNextCounterpart() != null || replay.getStatus() != Message.STATUS_RECEIVED
+                || replay.getType() != Message.TYPE_TEXT || replay.isCarbon() || replay.edited()
+                || replay.isRetracted() || replay.isModerated() || replay.isDeleted()
+                || Strings.isNullOrEmpty(replay.getServerMsgId()) || Strings.isNullOrEmpty(replay.getRemoteMsgId())
+                || replay.getCounterpart() == null) return false;
+        final String account = room.getAccount().getUuid();
+        final ContentValues values = new ContentValues();
+        values.put(SECURE_MESSAGE_PAYLOAD_MODE, SecureMessagePayloadMode.PENDING.getPersistedValue());
+        values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
+        return diagnosticWritable().update(SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME, values,
+                mamProtectedOriginalReservation(), new String[] {account, uuid, room.getUuid(),
+                    replay.getServerMsgId(), replay.getRemoteMsgId(), replay.getCounterpart().toString(),
+                    Integer.toString(replay.getEncryption()), Strings.nullToEmpty(replay.getFingerprint()),
+                    account, uuid, account, uuid, account, uuid}) == 1;
+    }
+
+    static String mamProtectedOriginalReservation() {
+        return "account_uuid=? AND message_uuid=? AND mode IN ('pending','unavailable')"
+                + " AND EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
+                + " WHERE m.uuid=secure_message_payload_mode.message_uuid"
+                + " AND c.accountUuid=secure_message_payload_mode.account_uuid AND c.mode=" + Conversation.MODE_MULTI
+                + " AND c.uuid=? AND m.serverMsgId=? AND m.remoteMsgId=? AND m.counterpart=?"
+                + " AND m.encryption=? AND coalesce(m.axolotl_fingerprint,'')=?"
+                + " AND m.status=" + Message.STATUS_RECEIVED + " AND m.type=" + Message.TYPE_TEXT
+                + " AND coalesce(m.carbon,0)=0 AND m.body='' AND (m.edited IS NULL OR m.edited='[]')"
+                + " AND coalesce(m.deleted,0)=0 AND m.retracted=0 AND m.moderated=0)"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_reference WHERE account_uuid=? AND message_uuid=?)"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication WHERE account_uuid=? AND message_uuid=?)"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement WHERE account_uuid=? AND message_uuid=?)";
     }
 
     @Override

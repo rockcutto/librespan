@@ -1,6 +1,7 @@
 package eu.siacs.conversations.parser;
 
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
+import eu.siacs.conversations.services.MamDiagnostics;
 
 import android.os.Build;
 import android.text.Html;
@@ -777,6 +778,18 @@ public class MessageParser extends AbstractParser
             serverMsgId = result.getAttribute("id");
 
             query.incrementMessageCount();
+            if (!query.recordRecoveryResult(serverMsgId) || (query.isDurableMucRecovery()
+                    && (packet.getFrom() == null || !query.getWith().equals(packet.getFrom().asBareJid())))) {
+                query.noteRecoveryFailure(MamDiagnostics.Reason.BOUNDARY);
+                mamOutcome(mamResult, false);
+                return;
+            }
+            if (query.isRecoveryPreview() && !isSafeRecentRecoveryOriginal(query.getConversation(), packet)) {
+                // Apply corrections, receipts, retractions and OMEMO only in the chronological pass.
+                query.noteRecoveryFailure(MamDiagnostics.Reason.RECENT_FILTERED);
+                mamOutcome(mamResult, false);
+                return;
+            }
             if (handleErrorMessage(account, packet)) {
                 mamOutcome(mamResult, true); // Error/control stanza has no timeline payload.
                 return;
@@ -1843,7 +1856,15 @@ public class MessageParser extends AbstractParser
                                     + serverMsgIdUpdated);
                     if (mamResult != null ||
                             eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
-                        mamOutcome(mamResult, mXmppConnectionService.isMamMessagePersisted(duplicate));
+                        boolean durable = mXmppConnectionService.isMamMessagePersisted(duplicate);
+                        if (!durable && query != null && query.isDurableMucRecovery()
+                                && !query.isRecoveryPreview()) {
+                            durable = mXmppConnectionService.retryMamProtectedOriginal(message, duplicate);
+                        }
+                        if (!durable && query != null && query.isDurableMucRecovery()) {
+                            query.noteRecoveryFailure(mXmppConnectionService.mamRecoveryContentFailure(message));
+                        }
+                        mamOutcome(mamResult, durable);
                     }
                     return;
                 }
@@ -1868,6 +1889,9 @@ public class MessageParser extends AbstractParser
             }
             mamOutcome(mamResult, mamPersisted);
             if (!mamPersisted) {
+                if (query != null && query.isDurableMucRecovery()) {
+                    query.noteRecoveryFailure(mXmppConnectionService.mamRecoveryContentFailure(message));
+                }
                 // Fail closed: transient parser plaintext must never surface when protected
                 // publication failed or remains ambiguous.
                 return;
@@ -1904,7 +1928,8 @@ public class MessageParser extends AbstractParser
             }
 
             mXmppConnectionService.restoreReplyForMessage(conversation, message);
-            if (query != null && query.getPagingOrder() == MessageArchiveService.PagingOrder.REVERSE) {
+            if (query != null && query.getPagingOrder() == MessageArchiveService.PagingOrder.REVERSE
+                    && !query.isDurableMucRecovery()) {
                 conversation.prepend(query.getActualInThisQuery(), message);
             } else if (query != null && query.isCatchup() && isTypeGroupChat
                     && conversation.getMode() == Conversation.MODE_MULTI) {
@@ -2323,12 +2348,16 @@ public class MessageParser extends AbstractParser
             }
         }
         } catch (RuntimeException | Error failure) {
+            if (query != null && failure instanceof eu.siacs.conversations.storage.secure.OmemoSessionVaultException) {
+                query.noteRecoveryFailure(MamDiagnostics.Reason.OMEMO_VAULT);
+            }
             mamOutcome(mamResult, false); // Latch before transport can process a subsequent fin.
             throw failure;
         } finally {
             // Accounting precedes optional diagnostics, including when its clock/log fails.
             if (mamResult != null) {
                 if (eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundFailure()) {
+                    query.noteRecoveryFailure(MamDiagnostics.Reason.OMEMO_PERSISTENCE);
                     mamResult.complete(false);
                 }
                 mamResult.close();
@@ -2344,6 +2373,31 @@ public class MessageParser extends AbstractParser
             final boolean durableOrPolicySkip) {
         eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.noteOutcome(durableOrPolicySkip);
         if (result != null) result.complete(durableOrPolicySkip);
+    }
+
+    private static boolean isSafeRecentRecoveryOriginal(Conversation room,
+            im.conversations.android.xmpp.model.stanza.Message packet) {
+        final Jid from = packet.getFrom();
+        if (packet.getType() != im.conversations.android.xmpp.model.stanza.Message.Type.GROUPCHAT
+                || from == null || from.isBareJid() || !room.getJid().asBareJid().equals(from.asBareJid())
+                || room.getMucOptions().isSelf(from)
+                || packet.getBody() == null || packet.getBody().count != 1) return false;
+        final Element occupant = packet.findChild("occupant-id", Namespace.OCCUPANT_ID);
+        final Element user = packet.findChild("x", Namespace.MUC_USER);
+        final Jid real = getTrueCounterpart(user, room.getMucOptions().getTrueCounterpart(from));
+        if ((occupant != null && room.getMucOptions().isSelf(
+                    room.getMucOptions().acceptedOccupantId(occupant.getAttribute("id"))))
+                || (real != null && real.asBareJid().equals(room.getAccount().getJid().asBareJid()))) return false;
+        // Unknown or active extensions belong to the chronological pass. In particular, do not
+        // advance any ratchet or mutate an older timeline row from a speculative recent page.
+        return packet.getChildren().stream().allMatch(child ->
+                child instanceof im.conversations.android.xmpp.model.jabber.Body
+                || (("origin-id".equals(child.getName()) || "stanza-id".equals(child.getName()))
+                    && Namespace.STANZA_IDS.equals(child.getNamespace()))
+                || child == occupant
+                || (child == user && user.getChildren().size() == 1 && user.hasChild("item"))
+                || ("delay".equals(child.getName()) && "urn:xmpp:delay".equals(child.getNamespace()))
+                || ("markable".equals(child.getName()) && "urn:xmpp:chat-markers:0".equals(child.getNamespace())));
     }
 
     private void acknowledgeMamReflection(

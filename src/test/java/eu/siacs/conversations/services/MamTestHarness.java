@@ -109,6 +109,7 @@ final class MamTestHarness {
             durable.values().stream().filter(m -> m.getSecureMessagePayloadMode() == null)
                     .forEach(m -> service.simulatedCommitted.add(m.getUuid()));
         }
+        if (saved != null) service.saved = new ContentValues(saved);
         floorTime = System.currentTimeMillis() - 60_000;
         if (saved == null) f.room.setMucRecoveryAnchor(new MamReference(floorTime, "floor:opaque:z"));
         parser = new MessageParser(service, f.account);
@@ -122,6 +123,9 @@ final class MamTestHarness {
         c.setAccount(account); return c;
     }
     void join() {
+        if (service.saved == null && f.room.getMucRecoveryAnchor() != null) {
+            service.saved = new ContentValues(f.room.getContentValues());
+        }
         service.joinMuc(f.room);
         Iq disco = new Iq(Iq.Type.RESULT);
         var info = disco.addChild("query", Namespace.DISCO_INFO);
@@ -165,6 +169,9 @@ final class MamTestHarness {
     void finish(int i, boolean complete, String first, String last) {
         service.mamCallbacks.get(i).accept(fin(complete, first, last)); drain();
     }
+    void finishMessages(int i, boolean complete, int first, int last) {
+        finish(i, complete, "archive-" + first, "archive-" + last);
+    }
     void timeout(int i) { service.mamCallbacks.get(i).accept(Iq.TIMEOUT); drain(); }
     static Iq itemNotFound() {
         Iq iq = new Iq(Iq.Type.ERROR);
@@ -185,6 +192,13 @@ final class MamTestHarness {
         NotificationService notificationOverride;
         Consumer<Consumer<Iq>> duringMamSend;
         final List<Runnable> mamFinTimeouts = new ArrayList<>();
+        final List<Runnable> heldRecoveryWrites = new ArrayList<>();
+        boolean holdRecoveryWrites;
+
+        @Override void dispatchMucRecoveryWrite(Runnable work) {
+            if (holdRecoveryWrites) heldRecoveryWrites.add(work);
+            else super.dispatchMucRecoveryWrite(work);
+        }
         @Override java.util.concurrent.ScheduledFuture<?> scheduleMamFinTimeout(Runnable timeout) {
             mamFinTimeouts.add(timeout);
             return null; // Controlled clock: tests invoke the captured deadline explicitly.

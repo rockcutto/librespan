@@ -36,8 +36,8 @@ public class MamRequiredSafetyTest {
     }
     @Test public void reentrantNextPageFinMustFindItsQueryAlreadyRegistered() throws Exception {
         var h = new MamTestHarness(); h.join();
-        h.service.duringMamSend = callback -> callback.accept(fin(true, "f", "l"));
-        h.result(0, 1); h.finish(0, false, "f", "l");
+        h.service.duringMamSend = callback -> callback.accept(fin(true, null, null));
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
         assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
         assertNull(h.f.room.getMucRecoveryAnchor());
     }
@@ -50,11 +50,12 @@ public class MamRequiredSafetyTest {
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE, h.service.getMucHistoryRecoveryState(h.f.room));
         assertTrue(h.f.room.hasMessagesLeftOnServer());
     }
-    @Test public void failedOldSplitRangeMustNotBeHiddenBySuccessfulRecentRange() throws Exception {
+    @Test public void successfulRecentPageDoesNotCoverFailedChronologicalPage() throws Exception {
         var h = new MamTestHarness();
         h.f.room.setMucRecoveryAnchor(new eu.siacs.conversations.xmpp.mam.MamReference(System.currentTimeMillis() - 8 * 86_400_000L, "old"));
-        h.join(); h.service.failureAt = 1; h.service.realScsFailure = true;
-        h.result(0, 1); h.finish(0, true, "f", "l"); h.finish(1, true, "f", "l");
+        h.join(); h.result(0, 10); h.finishMessages(0, true, 10, 10);
+        h.service.failureAt = 2; h.service.realScsFailure = true;
+        h.result(1, 1); h.finishMessages(1, true, 1, 1);
         assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void optionalFinQueryIdWhenPresentMustMatchItsRegisteredQuery() throws Exception {

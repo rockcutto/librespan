@@ -23,7 +23,7 @@ public class MamP0PersistenceRegressionTest {
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
         assertEquals("floor:opaque:z", h.cursor(1, "after"));
         for (int n = 1; n <= 3; n++) h.result(1, n);
-        h.finish(1, true, "f", "last");
+        h.finishMessages(1, true, 1, 3);
         assertNull(h.f.room.getMucRecoveryAnchor()); assertEquals(3, h.service.rows.size());
         assertEquals(3, h.service.writes); // two prior successes were not republished
     }
@@ -32,7 +32,7 @@ public class MamP0PersistenceRegressionTest {
         h.result(0, 1); h.result(0, 2); h.finish(0, true, "f", "l");
         var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
         restarted.join(); assertEquals("floor:opaque:z", restarted.cursor(0, "after"));
-        restarted.result(0, 1); restarted.result(0, 2); restarted.finish(0, true, "f", "l");
+        restarted.result(0, 1); restarted.result(0, 2); restarted.finishMessages(0, true, 1, 2);
         assertNull(restarted.f.room.getMucRecoveryAnchor()); assertEquals(1, restarted.service.writes);
     }
     @Test public void reconnectGetsNewChainAndOldFinCannotClearIt() throws Exception {
@@ -41,7 +41,7 @@ public class MamP0PersistenceRegressionTest {
         h.f.options().setOffline(); h.service.failureAt = -1; h.join();
         h.service.mamCallbacks.get(0).accept(fin(true, "f", "l")); h.drain();
         assertNotNull(h.f.room.getMucRecoveryAnchor());
-        h.result(1, 1); h.finish(1, true, "f", "l"); assertNull(h.f.room.getMucRecoveryAnchor());
+        h.result(1, 1); h.finishMessages(1, true, 1, 1); assertNull(h.f.room.getMucRecoveryAnchor());
     }
     @SuppressWarnings("unchecked")
     @Test public void concurrentIndependentQueryInSameServiceDoesNotInheritFailure() throws Exception {
@@ -82,16 +82,16 @@ public class MamP0PersistenceRegressionTest {
         }
     }
     @Test public void duplicateMetadataUpdateFailureIsNotErasedByValidPayload() throws Exception {
-        var h = new MamTestHarness(); h.join(); h.result(0, 1);
+        var h = new MamTestHarness(); h.join(); h.parser.accept(h.live(1, h.floorTime + 1000));
         Message resident = h.service.rows.get("archive-1"); resident.setRoomStanzaId(null);
         h.service.failMessageUpdate = true;
-        h.result(0, 1); h.finish(0, true, "f", "l");
+        h.result(0, 1); h.finishMessages(0, true, 1, 1);
         assertTrue(h.service.updates > 0); assertNotNull(h.f.room.getMucRecoveryAnchor());
         assertNull(resident.getRoomStanzaId());
     }
     @Test public void zeroRowAnchorWriteRestoresMemoryAndKeepsSavedFloor() throws Exception {
         var h = new MamTestHarness(); h.join(); h.service.zeroConversationWrite = true;
-        h.service.mamCallbacks.get(0).accept(fin(true, "f", "l"));
+        h.service.mamCallbacks.get(0).accept(fin(true, null, null));
         // The service contains the failed checkpoint-clear write and reports it through the
         // recovery result; it must not crash the catchup dispatcher.
         h.drain();
@@ -106,17 +106,14 @@ public class MamP0PersistenceRegressionTest {
         h.finish(0, true, "f", "l");
         write.complete(true); write.close(); assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
-    @Test public void failedOldSplitRangeCannotBeHiddenByRecentComplete() throws Exception {
+    @Test public void successfulRecentPageDoesNotHideFailureOfChronologicalRange() throws Exception {
         var h = new MamTestHarness();
         h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86_400_000L, "old"));
         h.join();
-        assertEquals("Only the older split range is sent first", 1, h.service.mamRequests.size());
-        h.service.failureAt = 1; h.result(0, 1);
-        // V3 serializes the two ranges: fail the old range, then let the recent range complete.
-        h.finish(0, true, "old-first", "old-last");
-        assertEquals("The recent range starts only after the old range terminates",
-                2, h.service.mamRequests.size());
-        h.finish(1, true, "recent-first", "recent-last");
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
+        h.result(0, 10); h.finishMessages(0, true, 10, 10);
+        assertEquals(2, h.service.mamRequests.size()); assertEquals("old", h.cursor(1, "after"));
+        h.service.failureAt = 2; h.result(1, 1); h.finishMessages(1, true, 1, 1);
         assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
 }

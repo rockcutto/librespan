@@ -67,6 +67,9 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
      */
     boolean createProtectedTextMessage(Message message, String accountUuid);
 
+    /** Only an exact archive replay can retry an unlinked initial protected payload. */
+    default boolean reserveMamProtectedOriginal(Message replay, String uuid) { return false; }
+
     /** Applies durable classification metadata without opening or decrypting Store content. */
     void loadSecureMessagePayloadModes(String accountUuid, List<Message> messages);
     void createAccount(Account account);

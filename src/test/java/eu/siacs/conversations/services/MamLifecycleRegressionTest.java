@@ -23,34 +23,34 @@ public class MamLifecycleRegressionTest {
             for (int p = 0; p < pages; p++) {
                 assertNotNull(h.query(p)); h.result(p, p + 1);
                 assertEquals("floor:opaque:z", h.f.room.getMucRecoveryAnchor().getReference());
-                String cursor = p % 2 == 0 ? "opaque:z:" + p : "opaque:a:" + p;
-                h.finish(p, p == pages - 1, "first:" + p, cursor);
-                if (p < pages - 1) assertEquals(cursor, h.cursor(p + 1, "after"));
+                h.finishMessages(p, p == pages - 1, p + 1, p + 1);
+                if (p < pages - 1) assertEquals("archive-" + (p + 1), h.cursor(p + 1, "after"));
             }
             assertNull(h.f.room.getMucRecoveryAnchor());
             assertEquals(pages, h.service.writes);
             assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
         }
     }
-    @Test public void restartBetweenPagesReplaysFloorAndDeduplicatesDurableRows() throws Exception {
+    @Test public void restartBetweenPagesUsesLastDurableCursor() throws Exception {
         for (int pages : new int[]{1, 2, 5}) {
             var first = new MamTestHarness(); first.join();
-            for (int p = 0; p < pages; p++) { first.result(p, p + 1); first.finish(p, false, "f", "last:" + p); }
+            for (int p = 0; p < pages; p++) {
+                first.result(p, p + 1);
+                first.finishMessages(p, false, p + 1, p + 1);
+            }
             var restarted = new MamTestHarness(first.service.saved, first.f.account, first.service.rows);
-            restarted.join(); assertEquals("floor:opaque:z", restarted.cursor(0, "after"));
-            for (int n = 1; n <= pages; n++) restarted.result(0, n);
-            assertEquals(0, restarted.service.writes); // a repeat does not republish protected payloads
+            restarted.join(); assertEquals("archive-" + pages, restarted.cursor(0, "after"));
+            assertEquals(0, restarted.service.writes);
             restarted.result(0, pages + 1); assertEquals(1, restarted.service.writes);
-            restarted.finish(0, true, "f", "l"); assertNull(restarted.f.room.getMucRecoveryAnchor());
+            restarted.finishMessages(0, true, pages + 1, pages + 1); assertNull(restarted.f.room.getMucRecoveryAnchor());
         }
     }
     @Test public void crashBeforeAndAfterTerminalFloorWriteUsesTheLastSerializedState() throws Exception {
         var first = new MamTestHarness(); first.join(); first.result(0, 1);
         var before = new android.content.ContentValues(first.service.saved);
-        first.finish(0, true, "f", "l"); var after = first.service.saved;
+        first.finishMessages(0, true, 1, 1); var after = first.service.saved;
         assertNotNull(restore(before, first.f.account).getMucRecoveryAnchor());
         assertNull(restore(after, first.f.account).getMucRecoveryAnchor());
-        // There is deliberately NO per-page disk checkpoint to simulate in this patch.
     }
     @Test public void duplicateResultsAndLiveOverlapKeepStableChronologicalOrder() throws Exception {
         var h = new MamTestHarness(); h.join(); long t = h.floorTime + 1000;
@@ -78,9 +78,9 @@ public class MamLifecycleRegressionTest {
     }
     @Test public void itemNotFoundFallsBackToTimeOnceAndNeverLexicallyComparesIds() throws Exception {
         var h = new MamTestHarness(); h.join();
-        h.service.mamCallbacks.get(0).accept(itemNotFound());
+        h.service.mamCallbacks.get(0).accept(itemNotFound()); h.drain();
         assertEquals(2, h.service.mamRequests.size()); assertNull(h.cursor(1, "after"));
-        assertEquals(h.floorTime, h.query(1).getStart());
+        assertEquals(0, h.query(1).getStart());
         h.service.mamCallbacks.get(1).accept(itemNotFound()); h.drain();
         assertEquals(2, h.service.mamRequests.size()); assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
@@ -95,17 +95,18 @@ public class MamLifecycleRegressionTest {
         assertEquals(123_000L, next.getEnd()); assertEquals("expired:next", next.getReference());
         h.service.getMessageArchiveService().kill(h.f.room);
     }
-    @Test public void splitRangesRequireBothSerialOutcomes() throws Exception {
+    @Test public void recentProbeCannotAuthorizeCompletion() throws Exception {
         for (boolean success : new boolean[]{false, true}) {
             var h = new MamTestHarness();
             h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86_400_000L, "old")); h.join();
             assertEquals(1, h.service.mamRequests.size());
-            h.service.mamCallbacks.get(0).accept(success ? fin(true, "f", "l") : Iq.TIMEOUT); h.drain();
+            h.service.mamCallbacks.get(0).accept(success ? fin(true, null, null) : Iq.TIMEOUT); h.drain();
             assertEquals(2, h.service.mamRequests.size());
             assertNotNull(h.f.room.getMucRecoveryAnchor());
             assertEquals(XmppConnectionService.MucHistoryRecoveryState.SYNCING, h.service.getMucHistoryRecoveryState(h.f.room));
-            h.finish(1, true, "f", "l");
-            if (success) assertNull(h.f.room.getMucRecoveryAnchor()); else assertNotNull(h.f.room.getMucRecoveryAnchor());
+            assertEquals("old", h.cursor(1, "after"));
+            h.finish(1, true, null, null);
+            assertNull(h.f.room.getMucRecoveryAnchor());
         }
     }
     @Test public void missingBoundaryAndEmptyIncompletePageDoNotClaimCompletion() throws Exception {
@@ -116,27 +117,27 @@ public class MamLifecycleRegressionTest {
             assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE, h.service.getMucHistoryRecoveryState(h.f.room));
         }
     }
-    @Test public void limitsAt3000AndBeyondRetainFloorAndManualRetryRepeatsItsPrefix() throws Exception {
-        for (int count : new int[]{2999, 3000, 3001}) {
-            var h = new MamTestHarness(); h.join();
-            for (int i = 0; i < count; i++) h.query(0).incrementMessageCount();
-            h.finish(0, false, "first", "last");
-            assertNotNull(h.f.room.getMucRecoveryAnchor());
-            assertEquals(count < 3000 ? 2 : 1, h.service.mamRequests.size());
-            if (count < 3000) h.timeout(1);
-            assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
-            assertEquals("floor:opaque:z", h.cursor(h.service.mamRequests.size() - 1, "after"));
-        }
-    }
-    @Test public void startZeroUsesReversePageRatherThanUnboundedForwardCatchup() throws Exception {
-        var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(0)); h.join();
-        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
-        assertEquals(10, h.query(0).getRequestedPageSize());
-        for (int i = 0; i < 10; i++) h.query(0).incrementMessageCount();
-        h.finish(0, false, "older:first", "newer:last");
-        assertNotNull(h.f.room.getMucRecoveryAnchor()); assertEquals(1, h.service.mamRequests.size());
+    @Test public void cumulativeLimitDoesNotStopDurablePages() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        // Exercise the cumulative cap with a real, short server page and a real persistence result.
+        var count = MessageArchiveService.Query.class.getDeclaredField("totalCount");
+        count.setAccessible(true);
+        count.setInt(h.query(0), eu.siacs.conversations.Config.MAM_MAX_MESSAGES);
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        assertEquals("archive-1", h.cursor(1, "after"));
+        h.timeout(1);
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
-        assertNull(h.cursor(1, "before")); // strict recovery never borrows optional pagination state
+        assertEquals("archive-1", h.cursor(2, "after"));
+    }
+    @Test public void zeroFloorContinuesWithoutBorrowingOptionalReverseCursor() throws Exception {
+        var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(0));
+        h.f.room.setFirstMamReference("optional-page"); h.join();
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());
+        assertNull(h.cursor(0, "after"));
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        assertEquals("archive-1", h.cursor(1, "after"));
+        assertEquals("optional-page", h.f.room.getFirstMamReference());
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void wrongQueryIdAndWrongRoomDoNotReachThePersistenceBoundary() throws Exception {
         var h = new MamTestHarness(); h.join();
@@ -159,7 +160,7 @@ public class MamLifecycleRegressionTest {
         assertEquals("floor:opaque:z", h.cursor(1, "after"));
         h.service.mamCallbacks.get(0).accept(fin(true, "f", "l")); h.drain();
         assertNotNull(h.f.room.getMucRecoveryAnchor()); assertNotNull(h.query(1));
-        h.finish(1, true, "f", "l"); assertNull(h.f.room.getMucRecoveryAnchor());
+        h.finish(1, true, null, null); assertNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void accountAndRoomMismatchInvalidateSerializedFloor() throws Exception {
         var h = new MamTestHarness(); h.join();
@@ -177,7 +178,7 @@ public class MamLifecycleRegressionTest {
     }
     @Test public void dbFailureWhileClearingFloorRestoresInMemoryFloor() throws Exception {
         var h = new MamTestHarness(); h.join(); h.service.failConversationWrite = true;
-        h.service.mamCallbacks.get(0).accept(fin(true, "f", "l"));
+        h.service.mamCallbacks.get(0).accept(fin(true, null, null));
         h.drain();
         assertEquals("floor:opaque:z", h.f.room.getMucRecoveryAnchor().getReference());
         assertEquals("floor:opaque:z", restore(h.service.saved, h.f.account).getMucRecoveryAnchor().getReference());

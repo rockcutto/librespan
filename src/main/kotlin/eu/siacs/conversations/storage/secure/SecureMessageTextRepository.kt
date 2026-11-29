@@ -127,6 +127,23 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         }
     }
 
+    /** Retry only the unlinked original selected by the checked MAM reservation. */
+    @Synchronized
+    @Throws(IOException::class)
+    fun retryInitialFromMam(replay: Message, uuid: String): Boolean {
+        val plaintext = replay.bodyForSecurePublication ?: return false
+        val utf8 = encodeForPublication(plaintext)
+        try {
+            if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid)) return false
+            replay.uuid = uuid
+            invalidate(replay.conversation.account.uuid, uuid)
+            publishAndVerify(replay, utf8)
+            return true
+        } finally {
+            utf8.fill(0)
+        }
+    }
+
     /**
      * Replaces a protected payload for the same logical Message identity. The coordinator keeps
      * the old committed object until the new relation and secure search tokens are durable.

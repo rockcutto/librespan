@@ -10,10 +10,16 @@ import java.util.function.LongSupplier;
 /** Aggregate debug metrics only. Never accepts JIDs, archive IDs, payloads or exceptions. */
 public final class MamDiagnostics {
     public static final String TAG = "LibreSpanMAM";
-    public enum Reason { NEXT, COMPLETE, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK }
+    public enum Reason {
+        NEXT, COMPLETE, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
+        RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT, CONTENT_PERSISTENCE,
+        SCS_UNAVAILABLE, OMEMO_VAULT, OMEMO_PERSISTENCE
+    }
     public enum Event { DEFERRED, STALE, UNSOLICITED, SPLIT, RETRY, JOIN_CONFIRMED, RECOVERY_RETRY }
     private static final AtomicLong IDS = new AtomicLong();
     private static final Page OFF = new Page(null, 0, 0, 0);
+    private static final int RECOVERY_HISTORY_LIMIT = 32;
+    private static final java.util.ArrayDeque<String> RECOVERY_HISTORY = new java.util.ArrayDeque<>();
 
     private MamDiagnostics() {}
 
@@ -27,6 +33,44 @@ public final class MamDiagnostics {
 
     public static void event(Event event) {
         if (BuildConfig.DEBUG) Log.d(TAG, "event=" + event + " t_us=" + now() / 1000);
+    }
+
+    static void recoveryStart(long savedPages, boolean recent) {
+        if (BuildConfig.DEBUG)
+            recovery("event=START saved_pages=" + savedPages + " recent_first=" + recent);
+    }
+
+    static void recoveryPage(Reason reason, int results, long savedPages) {
+        if (BuildConfig.DEBUG)
+            recovery("event=PAGE phase=" + reason + " results=" + results + " saved_pages=" + savedPages);
+    }
+
+    static void recoveryStop(Reason reason, boolean complete) {
+        if (BuildConfig.DEBUG) recovery("event=STOP reason=" + reason + " complete=" + complete);
+    }
+
+    static void recoveryOwnerChanged() {
+        if (BuildConfig.DEBUG) recovery("event=CHECKPOINT_REJECTED reason=OWNER_CHANGED");
+    }
+
+    static void recoveryContentFailure(Reason reason) {
+        if (BuildConfig.DEBUG) recovery("event=RESULT_FAILURE reason=" + reason);
+    }
+
+    private static void recovery(String event) {
+        final String line = "t_us=" + now() / 1000 + " " + event;
+        synchronized (RECOVERY_HISTORY) {
+            if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
+            RECOVERY_HISTORY.addLast(line);
+        }
+        Log.d(TAG, line);
+    }
+
+    public static String recoveryReport() {
+        synchronized (RECOVERY_HISTORY) {
+            if (RECOVERY_HISTORY.isEmpty()) return "";
+            return "\nMAM recovery\n" + String.join("\n", RECOVERY_HISTORY) + "\n";
+        }
     }
 
     /** Measures synchronous adapter notification only, not layout, draw or frame time. */

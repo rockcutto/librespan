@@ -1,0 +1,132 @@
+package eu.siacs.conversations.services;
+
+import static org.junit.Assert.*;
+import static eu.siacs.conversations.services.MamTestHarness.*;
+
+import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.mam.MamReference;
+import im.conversations.android.xmpp.model.correction.Replace;
+import im.conversations.android.xmpp.model.forward.Forwarded;
+import im.conversations.android.xmpp.model.stanza.Message;
+import java.util.List;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(manifest = Config.NONE, sdk = 34)
+public class MamDurableRecoveryTest {
+    @Test public void nextPageIsSentOnlyAfterCheckpointCommit() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.service.holdRecoveryWrites = true;
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        assertEquals(1, h.service.mamRequests.size());
+        assertNull(restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM));
+        assertEquals(1, h.service.heldRecoveryWrites.size());
+        h.service.heldRecoveryWrites.remove(0).run(); h.drain();
+        assertEquals("archive-1", h.cursor(1, "after"));
+        assertEquals(1L, restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM).pages());
+    }
+
+    @Test public void rejectedWriteAndLateFinCannotAdvanceThePreviousCheckpoint() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        h.result(1, 2); h.service.zeroConversationWrite = true;
+        h.finishMessages(1, false, 2, 2);
+        h.finishMessages(1, true, 2, 2);
+        assertEquals(2, h.service.mamRequests.size());
+        assertEquals("archive-1", restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM).after());
+        h.service.zeroConversationWrite = false;
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
+        assertEquals("archive-1", h.cursor(2, "after"));
+        h.result(2, 2); h.finishMessages(2, true, 2, 2);
+        assertEquals(2, h.service.writes);
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void clearOrDisconnectAfterFinFencesPendingCheckpoint() throws Exception {
+        for (boolean clear : List.of(false, true)) {
+            var h = new MamTestHarness(); h.join(); h.service.holdRecoveryWrites = true;
+            h.result(0, 1); h.finishMessages(0, true, 1, 1);
+            if (clear) {
+                h.f.room.setLastClearHistory(h.floorTime + 2000, "new-policy");
+                h.service.databaseBackend.updateConversation(h.f.room);
+            } else {
+                h.service.getMessageArchiveService().cancelQueriesForReconnect(h.f.account);
+            }
+            h.service.heldRecoveryWrites.remove(0).run(); h.drain();
+            assertNotNull(h.f.room.getMucRecoveryAnchor());
+            assertEquals(1, h.service.mamRequests.size());
+        }
+    }
+
+    @Test public void recoveryWriteDoesNotCommitOrForgetOtherUnpersistedAttributes() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.f.room.setAttribute("test_pending_attribute", "pending");
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        assertNull(restore(h.service.saved, h.f.account).getAttribute("test_pending_attribute"));
+        assertEquals("pending", h.f.room.getAttribute("test_pending_attribute"));
+        assertTrue(h.f.room.persistAttributes(h.service::writeMucRecoveryAnchorRow));
+        assertEquals("pending", restore(h.service.saved, h.f.account).getAttribute("test_pending_attribute"));
+    }
+
+    @Test public void previewIsNewestFirstAndNeverAppliesCorrections() throws Exception {
+        var h = new MamTestHarness();
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old"));
+        h.join();
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
+        assertEquals(0L, h.query(0).getEnd());
+        h.result(0, 20);
+        var correction = h.envelope(h.id(0), 21, h.floorTime + 21_000);
+        var result = correction.findChild("result", MAM);
+        var forwarded = (Forwarded) result.findChild("forwarded", "urn:xmpp:forward:0");
+        ((Message) forwarded.findChild("message")).addExtension(new Replace("message-20"));
+        h.parser.accept(correction);
+        assertEquals(1, h.service.writes);
+        assertEquals("synthetic 20", h.f.room.snapshotMessages().get(0).getBody());
+        h.finishMessages(0, true, 20, 21);
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+        assertEquals("old", h.cursor(1, "after"));
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(1).getPagingOrder());
+    }
+
+    @Test public void cursorBasedRecoveryHasNoDeviceClockUpperOrLowerBound() throws Exception {
+        var h = new MamTestHarness();
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() + 120_000, "opaque-future"));
+        h.join();
+        assertEquals("opaque-future", h.cursor(0, "after"));
+        assertEquals(0L, h.query(0).getStart());
+        assertEquals(0L, h.query(0).getEnd());
+        h.result(0, 1); h.finishMessages(0, true, 1, 1);
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void unstableOrForeignResultsCannotProvideAnArchiveProof() throws Exception {
+        for (boolean foreign : List.of(false, true)) {
+            var h = new MamTestHarness(); h.join();
+            var envelope = h.envelope(h.id(0), 1, h.floorTime + 1000);
+            if (foreign) {
+                var result = envelope.findChild("result", MAM);
+                var forwarded = (Forwarded) result.findChild("forwarded", "urn:xmpp:forward:0");
+                ((Message) forwarded.findChild("message")).setFrom(Jid.of("elsewhere@conference.example/peer"));
+            }
+            h.parser.accept(envelope);
+            var fin = fin(true, "archive-1", "archive-1");
+            if (!foreign) fin.findChild("fin", MAM).setAttribute("stable", "false");
+            h.service.mamCallbacks.get(0).accept(fin); h.drain();
+            assertNotNull(h.f.room.getMucRecoveryAnchor());
+            assertEquals(foreign ? 0 : 1, h.service.writes);
+            assertNull(restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM));
+        }
+    }
+
+    @Test public void repeatedCursorStopsAndRetainsLastProvenPrefix() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        h.result(1, 2); h.finishMessages(1, false, 2, 2);
+        h.result(2, 1); h.finishMessages(2, false, 1, 1);
+        assertEquals(3, h.service.mamRequests.size());
+        assertEquals("archive-2", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+    }
+}

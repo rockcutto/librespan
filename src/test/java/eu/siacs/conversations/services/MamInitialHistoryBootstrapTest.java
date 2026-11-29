@@ -156,26 +156,29 @@ public class MamInitialHistoryBootstrapTest {
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
         assertEquals(MISSING_RANGE_RECOVERY, h.query(1).getMucHistoryPurpose());
         for (int n = 1; n <= 10; n++) h.result(1, n);
-        h.finish(1, false, "f", "l"); assertIncomplete(h);
-        assertEquals(2, h.service.mamRequests.size());
+        h.finishMessages(1, false, 1, 10);
+        assertNotNull(h.f.room.getMucRecoveryAnchor()); assertEquals("archive-10", h.cursor(2, "after"));
+        assertEquals(3, h.service.mamRequests.size());
     }
     @Test public void serializedZeroAnchorAfterInterruptedBootstrapIsNeverFresh() throws Exception {
         var first = fresh(); first.join();
         var restarted = new MamTestHarness(first.service.saved, first.f.account, first.service.rows);
         restarted.join(); assertEquals(MISSING_RANGE_RECOVERY, restarted.query(0).getMucHistoryPurpose());
-        recentPage(restarted); finishRecent(restarted); assertIncomplete(restarted);
+        recentPage(restarted); finishRecent(restarted);
+        assertNotNull(restarted.f.room.getMucRecoveryAnchor()); assertEquals("archive-10", restarted.cursor(1, "after"));
     }
     @Test public void preexistingZeroFloorInSameProcessIsStrictRecovery() throws Exception {
         var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(0)); h.join();
         assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
-        recentPage(h); finishRecent(h); assertIncomplete(h);
+        recentPage(h); finishRecent(h);
+        assertNotNull(h.f.room.getMucRecoveryAnchor()); assertEquals("archive-10", h.cursor(1, "after"));
     }
     @Test public void existingResidentHistoryAndFrozenFloorKeepForwardRecovery() throws Exception {
         var h = new MamTestHarness(); h.join();
         assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
         assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());
         assertEquals("floor:opaque:z", h.cursor(0, "after"));
-        h.result(0, 1); h.finish(0, true, "f", "l"); assertNull(h.f.room.getMucRecoveryAnchor());
+        h.result(0, 1); h.finishMessages(0, true, 1, 1); assertNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void unloadedDurableRowsCannotBeMisclassifiedAsNewHistory() throws Exception {
         var h = fresh(); var row = new Message(h.f.room, "previously stored", 0);
@@ -216,7 +219,7 @@ public class MamInitialHistoryBootstrapTest {
         var h = fresh(); h.service.duringHistoryProbe = () -> h.parser.accept(h.live(5, h.floorTime + 5000));
         h.join(); assertEquals(1, h.f.room.countMessages()); assertEquals(1, h.service.writes);
         assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
-        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());
         assertEquals(0, h.f.room.getMucRecoveryAnchor().getTimestamp()); assertNull(h.cursor(0, "after"));
         h.timeout(0); assertIncomplete(h);
         assertEquals(0, restore(h.service.saved, h.f.account).getMucRecoveryAnchor().getTimestamp());
@@ -325,14 +328,14 @@ public class MamInitialHistoryBootstrapTest {
                 "archive-7", "archive-8", "archive-9", "archive-10", "archive-11"),
                 h.f.room.snapshotMessages().stream().map(Message::getServerMsgId).toList());
     }
-    @Test public void splitRangeFailureStillPreventsOverallRecoveryCompletion() throws Exception {
+    @Test public void failedAuthoritativePageStillPreventsRecoveryCompletion() throws Exception {
         var h = new MamTestHarness(); long oldStart = System.currentTimeMillis() - 8 * 86_400_000L;
-        h.f.room.setMucRecoveryAnchor(new MamReference(oldStart, "old")); h.join(); h.service.failureAt = 1;
+        h.f.room.setMucRecoveryAnchor(new MamReference(oldStart, "old")); h.join();
         assertEquals(1, h.service.mamRequests.size());
-        h.parser.accept(h.envelope(h.id(0), 1, oldStart + 1000));
-        h.finish(0, true, "f", "l");
+        h.result(0, 10); h.finishMessages(0, true, 10, 10);
         assertEquals(2, h.service.mamRequests.size());
-        h.result(1, 2); h.finish(1, true, "f", "l"); assertIncomplete(h);
+        h.service.failureAt = 2;
+        h.result(1, 2); h.finishMessages(1, true, 2, 2); assertIncomplete(h);
     }
     @Test public void lazyScrollReadsLocalPageBeforeOneBoundedServerPage() throws Exception {
         var h = fresh(); h.join(); recentPage(h); finishRecent(h); inlineReader(h);

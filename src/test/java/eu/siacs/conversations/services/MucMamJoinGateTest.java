@@ -27,6 +27,9 @@ import org.robolectric.annotation.Config;
 public class MucMamJoinGateTest {
     private Fixture fixture() throws Exception {
         Fixture f = new Fixture();
+        f.account.setXmppConnection(
+                new eu.siacs.conversations.xmpp.XmppConnection(
+                        f.account, f.service));
         Field axolotl = Account.class.getDeclaredField("axolotlService");
         axolotl.setAccessible(true);
         axolotl.set(f.account, new AxolotlService(f.account, f.service));
