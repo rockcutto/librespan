@@ -75,6 +75,65 @@ public class MamDurableRecoveryTest {
         assertFalse(logs.contains("synthetic 2"));
     }
 
+    @Test public void idleDeadlineRetriesOnlyTwiceFromTheLastDurableCursor() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        for (int page = 1; page <= 3; page++) {
+            assertEquals("archive-1", h.cursor(page, "after"));
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(21));
+            h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run();
+            h.drain();
+            if (page < 3) {
+                var old = h.service.mamCallbacks.get(page);
+                old.accept(fin(true, null, null)); h.drain();
+                assertNotNull(h.f.room.getMucRecoveryAnchor());
+                h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run(); h.drain();
+            }
+        }
+        assertEquals(4, h.service.mamRequests.size());
+        assertEquals(1L, h.f.room.getMucRecoveryState().progress(0, MAM).pages());
+        assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_NO_RESULT"));
+    }
+
+    @Test public void activeLocalResultDefersTheIdleDeadlineAndFinStillOwnsCompletion() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        final var page = h.query(0);
+        try (final var writing = page.persistence.beginResult()) {
+            page.recoveryResultStarted();
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(21));
+            h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run();
+            assertEquals(1, h.service.mamRequests.size());
+            writing.complete(true);
+            page.recoveryResultFinished();
+        }
+        h.finish(0, true, null, null);
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void transientScsFailureRequiresProofAgainOnASeparatePageAttempt() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        h.service.failureAt = 2;
+        h.query(1).noteRecoveryFailure(MamDiagnostics.Reason.SCS_STORE_UNRESOLVED);
+        h.result(1, 2); h.finishMessages(1, true, 2, 2);
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+        h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run(); h.drain();
+        assertEquals("archive-1", h.cursor(2, "after"));
+        h.result(2, 2); h.finishMessages(2, true, 2, 2);
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void rejectedSavedCursorSurvivesReconnectAndServerRejection() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        h.timeout(1);
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
+        h.service.mamCallbacks.get(2).accept(itemNotFound()); h.drain();
+        assertEquals(3, h.service.mamRequests.size());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+    }
+
     @Test public void clearOrDisconnectAfterFinFencesPendingCheckpoint() throws Exception {
         for (boolean clear : List.of(false, true)) {
             var h = new MamTestHarness(); h.join(); h.service.holdRecoveryWrites = true;

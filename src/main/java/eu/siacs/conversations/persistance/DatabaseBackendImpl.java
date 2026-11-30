@@ -86,6 +86,7 @@ import eu.siacs.conversations.storage.secure.SecureMessagePayloadContext;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import eu.siacs.conversations.storage.secure.ScopedAccountSecretVaultV1;
+import eu.siacs.conversations.services.MamDiagnostics.Reason;
 import eu.siacs.conversations.services.QuickConversationsService;
 import eu.siacs.conversations.services.ShortcutService;
 import eu.siacs.conversations.utils.CryptoHelper;
@@ -1875,21 +1876,36 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return true;
     }
 
+    private static final String MAM_SAME_ARCHIVE = "m.serverMsgId=?4";
+    private static final String MAM_SAME_ROOM_ID = "nullif(?9,'') IS NOT NULL AND m.roomStanzaId=?9";
+    private static final String MAM_ARCHIVE_BRIDGE = "(" + MAM_SAME_ROOM_ID
+            + " AND (nullif(m.serverMsgId,'') IS NULL OR m.serverMsgId=m.roomStanzaId))";
+    private static final String MAM_COMPATIBLE_REMOTE =
+            "(nullif(m.remoteMsgId,'') IS NULL OR ?5='' OR m.remoteMsgId=?5 OR (" + MAM_SAME_ROOM_ID + "))";
+    private static final String MAM_ID_COLLISION =
+            "EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=m.conversationUuid"
+                + " AND (other.serverMsgId=?4 OR (nullif(?9,'') IS NOT NULL AND other.roomStanzaId=?9))"
+                + " AND other.uuid<>m.uuid)";
+    private static final String MAM_HAS_RETIREMENT =
+            "EXISTS (SELECT 1 FROM secure_message_payload_retirement WHERE account_uuid=?1 AND message_uuid=?2)";
+    private static final String MAM_HAS_REFERENCE =
+            "EXISTS (SELECT 1 FROM secure_message_payload_reference WHERE account_uuid=?1 AND message_uuid=?2)";
+    private static final String MAM_HAS_JOURNAL =
+            "EXISTS (SELECT 1 FROM secure_message_payload_publication WHERE account_uuid=?1 AND message_uuid=?2)";
+    private static final String MAM_ROW_CURRENT = "coalesce(m.deleted,0)=0 AND m.retracted=0 AND m.moderated=0";
+    private static final String MAM_ROW_ORIGINAL = "(m.edited IS NULL OR m.edited='[]')";
+    private static final String MAM_ROW_TEXT = "m.status=" + Message.STATUS_RECEIVED
+            + " AND m.type=" + Message.TYPE_TEXT + " AND coalesce(m.carbon,0)=0 AND m.body=''";
+
     private static final String MAM_PROTECTED_ORIGINAL =
-            "account_uuid=? AND message_uuid=?"
+            "account_uuid=?1 AND message_uuid=?2"
                 + " AND EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
-                + " WHERE m.uuid=secure_message_payload_mode.message_uuid"
-                + " AND c.accountUuid=secure_message_payload_mode.account_uuid AND c.mode=" + Conversation.MODE_MULTI
-                + " AND c.uuid=? AND m.serverMsgId=? AND nullif(m.remoteMsgId,'') IS nullif(?,'')"
-                + " AND m.counterpart=? AND m.encryption=? AND coalesce(m.axolotl_fingerprint,'')=?"
-                + " AND m.status=" + Message.STATUS_RECEIVED + " AND m.type=" + Message.TYPE_TEXT
-                + " AND coalesce(m.carbon,0)=0 AND m.body='' AND (m.edited IS NULL OR m.edited='[]')"
-                + " AND coalesce(m.deleted,0)=0 AND m.retracted=0 AND m.moderated=0"
-                + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=m.conversationUuid"
-                + " AND other.serverMsgId=m.serverMsgId AND other.uuid<>m.uuid))"
-                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement"
-                + " WHERE account_uuid=secure_message_payload_mode.account_uuid"
-                + " AND message_uuid=secure_message_payload_mode.message_uuid)";
+                + " WHERE m.uuid=?2 AND c.accountUuid=?1 AND c.mode=" + Conversation.MODE_MULTI
+                + " AND c.uuid=?3 AND (" + MAM_SAME_ARCHIVE + " OR " + MAM_ARCHIVE_BRIDGE + ")"
+                + " AND " + MAM_COMPATIBLE_REMOTE
+                + " AND m.counterpart=?6 AND m.encryption=?7 AND coalesce(m.axolotl_fingerprint,'')=?8"
+                + " AND " + MAM_ROW_TEXT + " AND " + MAM_ROW_ORIGINAL + " AND " + MAM_ROW_CURRENT
+                + " AND NOT " + MAM_ID_COLLISION + ") AND NOT " + MAM_HAS_RETIREMENT;
 
     private static String[] mamProtectedOriginalArgs(final Message replay, final String uuid) {
         if (!(replay.getConversation() instanceof Conversation room) || room.getMode() != Conversation.MODE_MULTI
@@ -1901,31 +1917,61 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return new String[] {room.getAccount().getUuid(), uuid, room.getUuid(),
                 replay.getServerMsgId(), Strings.nullToEmpty(replay.getRemoteMsgId()),
                 replay.getCounterpart().toString(), Integer.toString(replay.getEncryption()),
-                Strings.nullToEmpty(replay.getFingerprint())};
-    }
-
-    private static ContentValues mamPayloadMode(SecureMessagePayloadMode mode) {
-        final ContentValues values = new ContentValues();
-        values.put(SECURE_MESSAGE_PAYLOAD_MODE, mode.getPersistedValue());
-        values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
-        return values;
+                Strings.nullToEmpty(replay.getFingerprint()), Strings.nullToEmpty(replay.getRoomStanzaId())};
     }
 
     @Override
     public boolean reserveMamProtectedOriginal(final Message replay, final String uuid) {
         final String[] args = mamProtectedOriginalArgs(replay, uuid);
-        return args != null && diagnosticWritable().update(SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME,
-                mamPayloadMode(SecureMessagePayloadMode.PENDING), mamProtectedOriginalReservation(), args) == 1;
+        if (args == null) return false;
+        try (final var statement = diagnosticWritable().compileStatement(mamProtectedOriginalReservationSql())) {
+            for (int index = 0; index < args.length; ++index) statement.bindString(index + 1, args[index]);
+            statement.bindLong(10, System.currentTimeMillis());
+            return statement.executeUpdateDelete() == 1;
+        }
     }
 
-    static String mamProtectedOriginalReservation() {
+    static String mamProtectedOriginalReservationSql() {
+        return "UPDATE " + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
+                + " SET mode='pending', updated_at=?10 WHERE " + mamProtectedOriginalReservation();
+    }
+
+    private static String mamProtectedOriginalReservation() {
         return MAM_PROTECTED_ORIGINAL + " AND mode IN ('pending','unavailable')"
-                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_reference"
-                + " WHERE account_uuid=secure_message_payload_mode.account_uuid"
-                + " AND message_uuid=secure_message_payload_mode.message_uuid)"
-                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication"
-                + " WHERE account_uuid=secure_message_payload_mode.account_uuid"
-                + " AND message_uuid=secure_message_payload_mode.message_uuid)";
+                + " AND NOT " + MAM_HAS_REFERENCE + " AND NOT " + MAM_HAS_JOURNAL;
+    }
+
+    static String mamOriginalReservationFailureQuery() {
+        return "SELECT CASE"
+                + " WHEN m.uuid IS NULL THEN 'SCS_ROW_MISSING'"
+                + " WHEN c.uuid IS NULL OR c.uuid IS NOT ?3 OR c.accountUuid IS NOT ?1"
+                + " OR c.mode IS NOT " + Conversation.MODE_MULTI + " THEN 'SCS_ROW_OWNER'"
+                + " WHEN NOT coalesce((" + MAM_SAME_ARCHIVE + " OR " + MAM_ARCHIVE_BRIDGE + "),0)"
+                + " THEN 'SCS_ROW_ARCHIVE_ID'"
+                + " WHEN " + MAM_ID_COLLISION + " THEN 'SCS_ROW_ID_COLLISION'"
+                + " WHEN NOT coalesce(" + MAM_COMPATIBLE_REMOTE + ",0) THEN 'SCS_ROW_REMOTE_ID'"
+                + " WHEN m.counterpart IS NOT ?6 THEN 'SCS_ROW_SENDER'"
+                + " WHEN m.encryption IS NOT ?7 OR coalesce(m.axolotl_fingerprint,'') IS NOT ?8 THEN 'SCS_ROW_CRYPTO'"
+                + " WHEN NOT " + MAM_ROW_ORIGINAL + " THEN 'SCS_ROW_EDITED'"
+                + " WHEN NOT coalesce((" + MAM_ROW_CURRENT + "),0) OR " + MAM_HAS_RETIREMENT
+                + " THEN 'SCS_ROW_RETIRED'"
+                + " WHEN NOT coalesce((" + MAM_ROW_TEXT + "),0) THEN 'SCS_ROW_CLASSIFICATION'"
+                + " WHEN pm.mode IS NULL OR pm.mode NOT IN ('pending','unavailable') THEN 'SCS_ROW_MODE'"
+                + " WHEN " + MAM_HAS_REFERENCE + " THEN 'SCS_ROW_REFERENCE'"
+                + " WHEN " + MAM_HAS_JOURNAL + " THEN 'SCS_ROW_JOURNAL'"
+                + " ELSE 'SCS_RESERVATION_REJECTED' END"
+                + " FROM (SELECT 1) AS probe LEFT JOIN messages m ON m.uuid=?2"
+                + " LEFT JOIN conversations c ON c.uuid=m.conversationUuid"
+                + " LEFT JOIN secure_message_payload_mode pm ON pm.account_uuid=?1 AND pm.message_uuid=?2";
+    }
+
+    @Override
+    public Reason mamOriginalReservationFailure(Message replay, String uuid) {
+        final String[] args = mamProtectedOriginalArgs(replay, uuid);
+        if (args == null) return Reason.SCS_REPLAY_INELIGIBLE;
+        try (final Cursor cursor = diagnosticWritable().rawQuery(mamOriginalReservationFailureQuery(), args)) {
+            return cursor.moveToFirst() ? Reason.valueOf(cursor.getString(0)) : Reason.SCS_RESERVATION_REJECTED;
+        }
     }
 
     private static final String MAM_ORIGINAL_JOURNAL =
@@ -2195,6 +2241,51 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
         cursor.close();
         return list;
+    }
+
+    static String mucUnreadSelection() {
+        return Message.CONVERSATION + "=? AND " + Message.READ + "=0"
+                + " AND " + Message.STATUS + "=" + Message.STATUS_RECEIVED
+                + " AND " + Message.TYPE + " NOT IN (" + Message.TYPE_PRIVATE + "," + Message.TYPE_PRIVATE_FILE + ")"
+                + " AND " + Message.ENCRYPTION + "<>" + Message.ENCRYPTION_OTR
+                + " AND coalesce(" + Message.DELETED + ",0)=0"
+                + " AND " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0"
+                + verifiedRetractionVisibilityFilter();
+    }
+
+    @Override
+    public Map<String, Long> getMucUnreadRows(Conversation conversation) {
+        final Map<String, Long> unread = new HashMap<>();
+        try (final Cursor rows = getReadableDatabase().query(Message.TABLENAME,
+                new String[] {Message.UUID, Message.TIME_SENT}, mucUnreadSelection(),
+                new String[] {conversation.getUuid()}, null, null, null)) {
+            while (rows.moveToNext()) unread.put(rows.getString(0), rows.getLong(1));
+        }
+        return unread;
+    }
+
+    @Override
+    public void markMucMessagesRead(Conversation conversation, List<String> uuids) {
+        if (uuids.isEmpty()) return;
+        final SQLiteDatabase db = getWritableDatabase();
+        final ContentValues read = new ContentValues();
+        read.put(Message.READ, 1);
+        db.beginTransaction();
+        try {
+            final int batchSize = 200;
+            for (int offset = 0; offset < uuids.size(); offset += batchSize) {
+                final List<String> batch = uuids.subList(offset, Math.min(offset + batchSize, uuids.size()));
+                final List<String> args = new ArrayList<>(batch.size() + 1);
+                args.add(conversation.getUuid());
+                args.addAll(batch);
+                final String placeholders = String.join(",", java.util.Collections.nCopies(batch.size(), "?"));
+                db.update(Message.TABLENAME, read, Message.CONVERSATION + "=? AND "
+                        + Message.UUID + " IN (" + placeholders + ")", args.toArray(new String[0]));
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
     }
 
     @Override
@@ -2914,9 +3005,18 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final Jid senderFullJid,
             final String senderOccupantId,
             final long eventTime) {
+        return recordUnverifiedMucRetraction(room, requestId, targetRoomStanzaId, senderFullJid,
+                senderOccupantId, eventTime, ignored -> {});
+    }
+
+    @Override
+    public boolean recordUnverifiedMucRetraction(final Conversation room, final String requestId,
+            final String targetRoomStanzaId, final Jid senderFullJid, final String senderOccupantId,
+            final long eventTime, final java.util.function.Consumer<Reason> failure) {
         if (!validUnverifiedMucRetraction(
                 room, requestId, targetRoomStanzaId,
                 senderFullJid, senderOccupantId, eventTime)) {
+            failure.accept(Reason.RETRACTION_INVALID);
             return false;
         }
 
@@ -2960,6 +3060,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                     senderOccupantId, cursor.getString(2));
                     if (same) {
                         db.setTransactionSuccessful();
+                    } else {
+                        failure.accept(Reason.RETRACTION_ID_CONFLICT);
                     }
                     return same;
                 }
@@ -2975,6 +3077,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
             if (!hasRetractionJournalCapacity(
                     accountPending, roomPending, senderPending)) {
+                failure.accept(Reason.RETRACTION_CAPACITY);
                 return false;
             }
 
@@ -2982,6 +3085,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     RETRACTION_TABLENAME, null, values,
                     SQLiteDatabase.CONFLICT_IGNORE);
             if (inserted == -1) {
+                failure.accept(Reason.RETRACTION_WRITE);
                 return false;
             }
 
@@ -3625,6 +3729,19 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
+    public List<Message> getMamMucIdentityCandidates(Conversation room, String archiveId, String roomId) {
+        final ArrayList<Message> candidates = new ArrayList<>(2);
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+                Message.CONVERSATION + "=? AND (" + Message.SERVER_MSG_ID + "=? OR"
+                        + " (nullif(?,'') IS NOT NULL AND " + Message.ROOM_STANZA_ID + "=?))",
+                new String[] {room.getUuid(), archiveId, Strings.nullToEmpty(roomId), Strings.nullToEmpty(roomId)},
+                null, null, null, "2")) {
+            while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
+        }
+        return candidates;
+    }
+
+    @Override
     public Message getMessageWithServerMsgId(
             final Conversation conversation, final String messageId) {
         final var db = this.getReadableDatabase();
@@ -4012,12 +4129,19 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 + " AND p.previous_content_id IS NULL)" : active;
     }
 
+    private static void preserveMucReadFlag(Message message, ContentValues values) {
+        if (message.getConversation() instanceof Conversation room && room.tracksMucUnread()) {
+            values.remove(Message.READ);
+        }
+    }
+
     @Override
     public boolean updateMessage(final Message message, final boolean includeBody) {
         applyModerationMarker(message);
         final var db = this.getWritableDatabase();
         final String[] args = {message.getUuid()};
         final var contentValues = message.getContentValues();
+        preserveMucReadFlag(message, contentValues);
         contentValues.remove(Message.UUID);
         if (!includeBody && !message.isModerated()) {
             contentValues.remove(Message.BODY);
@@ -4038,6 +4162,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final var db = this.getWritableDatabase();
         final String[] args = {uuid};
         final var contentValues = message.getContentValues();
+        preserveMucReadFlag(message, contentValues);
         removeBodyIfDurablyProtected(message, uuid, contentValues);
         final int rows = db.update(
                 Message.TABLENAME,

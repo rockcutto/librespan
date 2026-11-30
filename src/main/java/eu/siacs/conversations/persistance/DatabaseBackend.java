@@ -70,6 +70,18 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     /** Only an exact archive replay can retry an unlinked initial protected payload. */
     default boolean reserveMamProtectedOriginal(Message replay, String uuid) { return false; }
 
+    default eu.siacs.conversations.services.MamDiagnostics.Reason mamOriginalReservationFailure(
+            Message replay, String uuid) {
+        return eu.siacs.conversations.services.MamDiagnostics.Reason.SCS_RESERVATION_REJECTED;
+    }
+
+    default List<Message> getMamMucIdentityCandidates(Conversation room, String archiveId, String roomId) {
+        final Message archive = getMessageWithServerMsgId(room, archiveId);
+        final Message live = roomId == null ? null : getMessageWithRoomStanzaId(room, roomId);
+        if (archive == null) return live == null ? List.of() : List.of(live);
+        return live == null || archive.getUuid().equals(live.getUuid()) ? List.of(archive) : List.of(archive, live);
+    }
+
     default boolean canResolveMamProtectedOriginalPublication(
             Message replay, SecureMessagePayloadPublicationRecord publication, boolean discard) { return false; }
 
@@ -88,6 +100,11 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     List<PresenceTemplate> getPresenceTemplates();
     CopyOnWriteArrayList<Conversation> getConversations(int status);
     ArrayList<Message> getMessages(Conversation conversations, int limit);
+
+    /** Lightweight cold-start projection. Content and SCS payloads are never loaded here. */
+    default Map<String, Long> getMucUnreadRows(Conversation conversation) { return Map.of(); }
+
+    default void markMucMessagesRead(Conversation conversation, List<String> messageUuids) {}
     ArrayList<Message> getMessagesNearUuid(Conversation conversation, int limit, String uuid);
     ArrayList<Message> getMessagesByIds(Conversation conversation, Set<String> ids);
     ArrayList<Message> getMessagesByLocalUuids(
@@ -116,6 +133,14 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     boolean recordUnverifiedMucRetraction(
             Conversation room, String requestId, String targetRoomStanzaId,
             Jid senderFullJid, String senderOccupantId, long eventTime);
+
+    default boolean recordUnverifiedMucRetraction(
+            Conversation room, String requestId, String targetRoomStanzaId,
+            Jid senderFullJid, String senderOccupantId, long eventTime,
+            java.util.function.Consumer<eu.siacs.conversations.services.MamDiagnostics.Reason> failure) {
+        return recordUnverifiedMucRetraction(room, requestId, targetRoomStanzaId, senderFullJid,
+                senderOccupantId, eventTime);
+    }
 
     /** Bounded snapshot of events awaiting sender verification. */
     List<PendingRetraction> getUnverifiedMucRetractions(

@@ -1,0 +1,171 @@
+package eu.siacs.conversations.services;
+
+import static eu.siacs.conversations.services.MamTestHarness.MAM;
+import static org.junit.Assert.*;
+
+import eu.siacs.conversations.entities.Account;
+import eu.siacs.conversations.entities.Message;
+import java.util.List;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(manifest = Config.NONE, sdk = 34)
+public class MucReconnectGapRecoveryTest {
+    @Test
+    public void twoDisconnectsFillTheNewGapWhileAnOlderPageStillFails() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        failNextPublication(h);
+        h.result(1, 2);
+        h.timeout(1);
+        assertOldCursor(h);
+
+        h.parser.accept(h.live(10, h.floorTime + 10_000));
+        disconnect(h);
+        h.parser.accept(h.live(13, h.floorTime + 13_000));
+        resume(h);
+        assertEquals("archive-10", h.cursor(2, "after"));
+        h.result(2, 11);
+        h.finishMessages(2, false, 11, 11);
+        assertEquals("archive-11", h.cursor(3, "after"));
+
+        disconnect(h);
+        h.parser.accept(h.live(16, h.floorTime + 16_000));
+        resume(h);
+        assertEquals("archive-11", h.cursor(4, "after"));
+        final var gap = MamTestHarness.restore(h.service.saved, h.f.account).getMucReconnectGap();
+        assertNotNull(gap);
+        assertEquals("archive-10", gap.anchor().getReference());
+        assertEquals("archive-11", gap.progress(0, MAM).after());
+
+        h.result(4, 12);
+        h.result(4, 13); // Present already through live delivery.
+        h.result(4, 14);
+        h.result(4, 15);
+        h.finishMessages(4, true, 12, 15);
+
+        assertEquals(List.of("archive-1", "archive-10", "archive-11", "archive-12", "archive-13",
+                "archive-14", "archive-15", "archive-16"),
+                h.f.room.snapshotMessages().stream().map(Message::getServerMsgId).toList());
+        assertEquals(8, h.service.rows.size());
+        assertEquals(8, h.service.writes);
+        assertNull(MamTestHarness.restore(h.service.saved, h.f.account).getMucReconnectGap());
+        assertEquals("archive-1", h.cursor(5, "after"));
+
+        failNextPublication(h);
+        h.result(5, 2);
+        h.finishMessages(5, true, 2, 2);
+        assertOldCursor(h);
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+        final String report = MamDiagnostics.recoveryReport();
+        assertTrue(report.contains("event=GAP_STOP reason=GAP_COVERED covered=true range=gap"));
+        assertTrue(report.contains("event=STOP reason=SCS_STORE_BEGIN complete=false terminal=TIMEOUT_AWAITING_FIN"));
+    }
+
+    @Test
+    public void staleGapFinCannotClearItsMarkerAcrossReconnectAndColdRestore() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        h.timeout(1);
+        h.parser.accept(h.live(10, h.floorTime + 10_000));
+        disconnect(h);
+        resume(h);
+        h.result(2, 11);
+        h.finishMessages(2, false, 11, 11);
+        disconnect(h);
+
+        final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        restarted.join();
+        assertEquals("archive-11", restarted.cursor(0, "after"));
+        h.finish(3, true, null, null); // Former owner, after restart.
+        assertNotNull(restarted.f.room.getMucReconnectGap());
+        assertOldCursor(restarted);
+        restarted.result(0, 12);
+        restarted.finishMessages(0, true, 12, 12);
+        assertEquals("archive-1", restarted.cursor(1, "after"));
+        assertTrue(restarted.service.rows.containsKey("archive-12"));
+        assertNull(restarted.f.room.getMucReconnectGap());
+    }
+
+    @Test
+    public void rejectedGapCursorLeavesBothMarkersAndLetsTheOlderPassRun() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        h.timeout(1);
+        h.parser.accept(h.live(10, h.floorTime + 10_000));
+        disconnect(h);
+        resume(h);
+        h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(3).getPagingOrder());
+        h.finish(3, true, null, null);
+        assertEquals("archive-1", h.cursor(4, "after"));
+        assertEquals("archive-10", h.f.room.getMucReconnectGap().anchor().getReference());
+        assertOldCursor(h);
+    }
+
+    @Test
+    public void resolvesSeparateRoomAndArchiveIdsWithoutPublishingDuringReverseLookup() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        h.timeout(1);
+        h.parser.accept(h.live(10, h.floorTime + 10_000));
+        disconnect(h);
+        resume(h);
+        h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
+        h.drain();
+
+        final var lookup = h.envelope(h.id(3), 10, h.floorTime + 10_000);
+        lookup.findChild("result", MAM).setAttribute("id", "translated-10");
+        h.parser.accept(lookup);
+        h.result(3, 11);
+        assertFalse(h.service.rows.containsKey("archive-11"));
+        h.finish(3, true, "translated-10", "archive-11");
+
+        assertEquals("translated-10", h.cursor(4, "after"));
+        assertEquals("translated-10", MamTestHarness.restore(h.service.saved, h.f.account)
+                .getMucReconnectGap().progress(0, MAM).after());
+        h.result(4, 11);
+        h.finishMessages(4, true, 11, 11);
+        assertTrue(h.service.rows.containsKey("archive-11"));
+        assertEquals("archive-1", h.cursor(5, "after"));
+        assertOldCursor(h);
+    }
+
+    private static void disconnect(MamTestHarness h) {
+        h.f.account.setStatus(Account.State.OFFLINE);
+        h.service.freezeMucReconnectGaps(h.f.account);
+        h.service.getMessageArchiveService().cancelQueriesForReconnect(h.f.account);
+        h.drain();
+        h.f.account.setStatus(Account.State.ONLINE);
+    }
+
+    private static void resume(MamTestHarness h) {
+        h.service.resumeMucRecoveryAfterReconnect(h.f.account);
+        h.drain();
+    }
+
+    private static void failNextPublication(MamTestHarness h) {
+        h.service.failureAt = h.service.calls + 1;
+        h.service.realScsFailure = true;
+    }
+
+    private static void assertOldCursor(MamTestHarness h) {
+        final var marker = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
+        assertNotNull(marker);
+        assertEquals("archive-1", marker.progress(0, MAM).after());
+        assertEquals(1, marker.progress(0, MAM).pages());
+    }
+}

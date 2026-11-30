@@ -37,6 +37,26 @@ public class MucRecoverySystemTest {
         java.lang.reflect.Field axolotl=Account.class.getDeclaredField("axolotlService");
         axolotl.setAccessible(true);
         axolotl.set(f.account,new eu.siacs.conversations.crypto.axolotl.AxolotlService(f.account,f.service));
+        final SystemService service = (SystemService) f.service;
+        service.databaseBackend =
+                new eu.siacs.conversations.persistance.DatabaseBackendStub() {
+            @Override
+            public List<Message> getMamMucIdentityCandidates(
+                    Conversation room, String archiveId, String roomId) {
+                Map<String, Message> matches = new LinkedHashMap<>();
+                for (Message m : service.persisted) {
+                    if (!room.getUuid().equals(
+                            service.committedMessageConversations.get(m.getUuid()))) {
+                        continue;
+                    }
+                    if ((archiveId != null && archiveId.equals(m.getServerMsgId()))
+                            || (roomId != null && roomId.equals(m.getRoomStanzaId()))) {
+                        matches.put(m.getUuid(), m);
+                    }
+                }
+                return new ArrayList<>(matches.values());
+            }
+        };
         return f;
     }
     private void mamDisco(Fixture f, int index) {

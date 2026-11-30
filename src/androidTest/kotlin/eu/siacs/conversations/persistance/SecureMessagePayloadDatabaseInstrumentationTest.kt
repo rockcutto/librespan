@@ -394,6 +394,36 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertEquals("", databaseBackend.getMessageWithServerMsgId(room, "archive").body)
     }
 
+    @Test
+    fun mucReadFlagSurvivesScsMetadataUpdatesAndDatabaseReload() {
+        val (room, row, originalJournal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val unread = mamReplay(room).also {
+            it.serverMsgId = "unread-archive"
+            it.markUnread()
+        }
+        assertTrue(databaseBackend.createProtectedTextMessage(unread, room.account.uuid))
+        val journal = originalJournal.copy(publicationId = freshId("publication"), messageUuid = unread.uuid,
+            contentId = freshId("content"), phase = SecureMessagePayloadPublicationPhase.STORE_COMMITTED)
+        assertTrue(databaseBackend.createSecureMessagePayloadPublication(journal))
+        val store = RuntimeSecureContentStore(context, registeredRegistry(room.account.uuid))
+        publishStoreObject(store, room.account.uuid, unread.uuid, journal.contentId, "historical".toByteArray())
+        val repository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        val retry = mamReplay(room).also { it.serverMsgId = "unread-archive" }
+        assertNull(repository.retryInitialFromMam(retry, unread.uuid))
+        assertEquals(setOf(unread.uuid), databaseBackend.getMucUnreadRows(room).keys)
+        assertFalse(databaseBackend.getMessageWithServerMsgId(room, "unread-archive").isRead)
+
+        val staleCopy = databaseBackend.getMessageWithServerMsgId(room, "unread-archive")
+        databaseBackend.markMucMessagesRead(room, listOf(unread.uuid, row.uuid))
+        assertTrue(databaseBackend.updateMessage(staleCopy, false))
+        assertTrue(databaseBackend.getMucUnreadRows(room).isEmpty())
+        assertTrue(databaseBackend.getMessageWithServerMsgId(room, "unread-archive").isRead)
+    }
+
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):
         Triple<Conversation, Message, SecureMessagePayloadPublicationRecord> {
         val account = Account(Jid.of("owner@example"), "")

@@ -864,10 +864,22 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public void putEdited(String edited, String serverMsgId) {
-        final Edit edit = new Edit(edited, serverMsgId);
+        putEdited(edited, serverMsgId, 0);
+    }
+
+    public void putEdited(String edited, String serverMsgId, long archiveTime) {
+        final Edit edit = new Edit(edited, serverMsgId, archiveTime);
         if (this.edits.size() < 128 && !this.edits.contains(edit)) {
             this.edits.add(edit);
         }
+    }
+
+    public boolean containsArchiveCorrection(String archiveId) {
+        return Edit.wasPreviouslyEditedServerMsgId(this.edits, archiveId);
+    }
+
+    public long latestCorrectionArchiveTime() {
+        return edits.isEmpty() || edits.size() >= 128 ? 0 : edits.get(edits.size() - 1).getArchiveTime();
     }
 
     boolean remoteMsgIdMatchInEdit(String id) {

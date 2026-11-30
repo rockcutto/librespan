@@ -89,10 +89,12 @@ import java.time.format.DateTimeParseException;
 import java.time.format.FormatStyle;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.ListIterator;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.Timer;
@@ -178,6 +180,7 @@ public class Conversation extends AbstractEntity
     public static final String ATTRIBUTE_PINNED_ON_TOP = "pinned_on_top";
     public static final String ATTRIBUTE_MUC_EXPLICITLY_LEFT = "muc_explicitly_left";
     private static final String ATTRIBUTE_MUC_RECOVERY_ANCHOR = "muc_recovery_anchor";
+    private static final String ATTRIBUTE_MUC_RECONNECT_GAP = "muc_reconnect_gap";
     static final String ATTRIBUTE_MUC_PASSWORD = "muc_password";
     static final String ATTRIBUTE_MEMBERS_ONLY = "members_only";
     static final String ATTRIBUTE_MODERATED = "moderated";
@@ -593,7 +596,8 @@ public class Conversation extends AbstractEntity
     public void deleteLocally(Message message) {
         final boolean removed;
         synchronized (this.messages) {
-            removed = this.messages.remove(message);
+            final boolean detached = detachedMucUnread.remove(message.getUuid()) != null;
+            removed = this.messages.remove(message) || detached;
         }
         if (removed) {
             markTimelineChanged();
@@ -617,7 +621,7 @@ public class Conversation extends AbstractEntity
             if (this.replyTo == message) {
                 this.replyTo = null;
             }
-            removed = removedTimeline || removedHistory;
+            removed = (detachedMucUnread.remove(message.getUuid()) != null) || removedTimeline || removedHistory;
         }
         if (removed) {
             markTimelineChanged();
@@ -640,7 +644,7 @@ public class Conversation extends AbstractEntity
             if (this.replyTo == message) {
                 this.replyTo = null;
             }
-            removed = timeline || history;
+            removed = (detachedMucUnread.remove(message.getUuid()) != null) || timeline || history;
         }
         if (removed) {
             markTimelineChanged();
@@ -651,7 +655,9 @@ public class Conversation extends AbstractEntity
     public void clearMessages() {
         final boolean changed;
         synchronized (this.messages) {
-            changed = !this.messages.isEmpty();
+            changed = !this.messages.isEmpty() || !detachedMucUnread.isEmpty();
+            detachedMucUnread.clear();
+            mucReadDuringLoad.clear();
             this.messages.clear();
         }
         if (changed) {
@@ -663,7 +669,9 @@ public class Conversation extends AbstractEntity
     public void clearLocalMessageState() {
         final boolean changed;
         synchronized (this.messages) {
-            changed = !this.messages.isEmpty() || !this.historyPartMessages.isEmpty();
+            changed = !this.messages.isEmpty() || !this.historyPartMessages.isEmpty() || !detachedMucUnread.isEmpty();
+            detachedMucUnread.clear();
+            mucReadDuringLoad.clear();
             for (final Message message : this.messages) {
                 message.clearVerifiedProtectedBody();
             }
@@ -713,6 +721,11 @@ public class Conversation extends AbstractEntity
             final int maxsize = Config.PAGE_SIZE * Config.MAX_NUM_PAGES;
             if (size > maxsize) {
                 List<Message> discards = this.messages.subList(0, size - maxsize);
+                if (tracksMucUnread()) {
+                    for (Message message : discards) {
+                        if (countsAsMucUnread(message)) detachedMucUnread.put(message.getUuid(), message.getTimeSent());
+                    }
+                }
                 discards.clear();
                 untieMessages();
                 markTimelineChanged();
@@ -1136,7 +1149,54 @@ public class Conversation extends AbstractEntity
         return this.replyTo;
     }
 
+    private final Map<String, Long> detachedMucUnread = new HashMap<>();
+    // Retains explicit read decisions during an in-flight cold/history read.
+    private final Set<String> mucReadDuringLoad = new HashSet<>();
+
+    public boolean tracksMucUnread() {
+        return mode == MODE_MULTI && nextCounterpart == null;
+    }
+
+    public void restoreMucUnread(Map<String, Long> unread) {
+        synchronized (messages) {
+            unread.forEach((id, time) -> {
+                if (!mucReadDuringLoad.contains(id)) detachedMucUnread.put(id, time);
+            });
+            messages.forEach(this::attachMucUnread);
+        }
+    }
+
+    private static boolean countsAsMucUnread(Message message) {
+        return !message.isRead() && message.getStatus() == Message.STATUS_RECEIVED
+                && !message.isPrivateMessage() && !message.isDeleted()
+                && !message.isModerated() && !message.isRetracted();
+    }
+
+    // Caller holds messages. Explicit reads win over a row returned by an older DB snapshot.
+    private void attachMucUnread(Message message) {
+        if (!tracksMucUnread()) return;
+        if (mucReadDuringLoad.contains(message.getUuid())) message.markRead();
+        detachedMucUnread.remove(message.getUuid());
+    }
+
+    public boolean forgetDetachedMucUnread(String uuid) {
+        final boolean removed;
+        synchronized (messages) {
+            removed = detachedMucUnread.remove(uuid) != null;
+            mucReadDuringLoad.remove(uuid);
+        }
+        if (removed) markTimelineChanged();
+        return removed;
+    }
+
+    public void mucReadsPersisted(List<String> uuids) {
+        synchronized (messages) {
+            mucReadDuringLoad.removeAll(uuids);
+        }
+    }
+
     public boolean isRead() {
+        if (tracksMucUnread()) return unreadCount() == 0;
         {
         final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
         synchronized (this.messages) {
@@ -1157,6 +1217,10 @@ public class Conversation extends AbstractEntity
     }
 
     public List<Message> markRead(final String upToUuid) {
+        return markRead(upToUuid, new ArrayList<>());
+    }
+
+    public List<Message> markRead(final String upToUuid, final List<String> detachedRead) {
         final ImmutableList.Builder<Message> unread = new ImmutableList.Builder<>();
         {
         final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
@@ -1164,10 +1228,21 @@ public class Conversation extends AbstractEntity
         UiPerformanceDiagnostics.end(__uiWait);
         final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
         try {
+            if (tracksMucUnread()) {
+                final Message boundary = upToUuid == null ? null : findMessageWithUuid(upToUuid);
+                if (upToUuid != null && boundary == null) return List.of();
+                detachedMucUnread.entrySet().removeIf(entry -> {
+                    if (boundary != null && entry.getValue() >= boundary.getTimeSent()) return false;
+                    detachedRead.add(entry.getKey());
+                    mucReadDuringLoad.add(entry.getKey());
+                    return true;
+                });
+            }
             for (final Message message : this.messages) {
                 if (!message.isRead()) {
                     message.markRead();
                     unread.add(message);
+                    if (tracksMucUnread()) mucReadDuringLoad.add(message.getUuid());
                 }
                 if (message.getUuid().equals(upToUuid)) {
                     return unread.build();
@@ -1338,15 +1413,18 @@ public class Conversation extends AbstractEntity
         private final boolean anchorWrite;
         private final String anchor;
         private final MucRecoveryState recovery;
+        private final MucRecoveryState requiredOlder;
 
         private AttributeWrite(ContentValues row, JSONObject previous, JSONObject current,
-                               boolean anchorWrite, String anchor, MucRecoveryState recovery) {
+                               boolean anchorWrite, String anchor, MucRecoveryState recovery,
+                               MucRecoveryState requiredOlder) {
             this.row = row;
             this.previous = previous;
             this.current = current;
             this.anchorWrite = anchorWrite;
             this.anchor = anchor;
             this.recovery = recovery;
+            this.requiredOlder = requiredOlder;
         }
 
         public boolean needsAttributes() {
@@ -1370,8 +1448,8 @@ public class Conversation extends AbstractEntity
                 return null;
             }
             if (recovery != null) {
-                if (!recovery.matches(disk)) return null;
-                disk.put(ATTRIBUTE_MUC_RECOVERY_ANCHOR, anchor);
+                if (!recovery.matches(disk) || (requiredOlder != null && !requiredOlder.matches(disk))) return null;
+                disk.put(recovery.attribute(), anchor);
                 return serializeAttributes(disk);
             }
             for (java.util.Iterator<String> keys = previous.keys(); keys.hasNext();) {
@@ -1387,7 +1465,7 @@ public class Conversation extends AbstractEntity
         }
 
         private void mergeKey(JSONObject disk, String key) throws JSONException {
-            if (ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key)) return;
+            if (ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key) || ATTRIBUTE_MUC_RECONNECT_GAP.equals(key)) return;
             // A detached owner or account cleanup may have superseded the captured base.
             Object before = previous.opt(key);
             Object found = disk.opt(key);
@@ -1410,17 +1488,25 @@ public class Conversation extends AbstractEntity
 
     private boolean persistAttributes(Predicate<AttributeWrite> writer,
                                       boolean anchorWrite, String anchor, MucRecoveryState expected) {
+        return persistAttributes(writer, anchorWrite, anchor, expected, null);
+    }
+
+    private boolean persistAttributes(Predicate<AttributeWrite> writer,
+                                      boolean anchorWrite, String anchor, MucRecoveryState expected,
+                                      MucRecoveryState requiredOlder) {
         long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_WAIT);
         synchronized (persistenceLock) {
             UiPerformanceDiagnostics.end(wait);
             long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_HOLD);
             try {
                 JSONObject snapshot = attributes;
-                if (expected != null && !expected.matches(snapshot)) return false;
-                AttributeWrite write = new AttributeWrite(rowValues(), persistedAttributes, snapshot, anchorWrite, anchor, expected);
+                if ((expected != null && !expected.matches(snapshot))
+                        || (requiredOlder != null && !requiredOlder.matches(snapshot))) return false;
+                AttributeWrite write = new AttributeWrite(rowValues(), persistedAttributes, snapshot,
+                        anchorWrite, anchor, expected, requiredOlder);
                 if (!writer.test(write)) return false;
                 if (expected == null) persistedAttributes = snapshot;
-                if (anchorWrite) setAttribute(ATTRIBUTE_MUC_RECOVERY_ANCHOR, anchor);
+                if (anchorWrite) setAttribute(expected == null ? ATTRIBUTE_MUC_RECOVERY_ANCHOR : expected.attribute(), anchor);
                 return true;
             } finally {
                 UiPerformanceDiagnostics.end(hold);
@@ -1797,8 +1883,16 @@ public class Conversation extends AbstractEntity
 
     /** Both attributes come from the same immutable root. */
     public MucRecoveryState getMucRecoveryState() {
+        return readMucRecoveryState(ATTRIBUTE_MUC_RECOVERY_ANCHOR);
+    }
+
+    public MucRecoveryState getMucReconnectGap() {
+        return readMucRecoveryState(ATTRIBUTE_MUC_RECONNECT_GAP);
+    }
+
+    private MucRecoveryState readMucRecoveryState(String key) {
         final JSONObject snapshot = attributes;
-        final String encoded = snapshot.optString(ATTRIBUTE_MUC_RECOVERY_ANCHOR, null);
+        final String encoded = snapshot.optString(key, null);
         if (encoded == null || account == null || mode != MODE_MULTI || nextCounterpart != null) return null;
         final String clear = snapshot.optString(ATTRIBUTE_LAST_CLEAR_HISTORY, null);
         final MamReference lastClear = MamReference.fromAttribute(clear);
@@ -1806,18 +1900,24 @@ public class Conversation extends AbstractEntity
             final JSONObject value = new JSONObject(encoded);
             if (!account.getUuid().equals(value.getString("account"))
                     || !contactJid.asBareJid().toString().equals(value.getString("room"))) return null;
-            final MamReference anchor = MamReference.max(
-                    new MamReference(value.getLong("time"), value.optString("id", null)), lastClear);
-            return new MucRecoveryState(encoded, clear, anchor, lastClear);
+            final MamReference persisted = new MamReference(value.getLong("time"), value.optString("id", null));
+            final MamReference anchor = ATTRIBUTE_MUC_RECONNECT_GAP.equals(key)
+                    ? persisted : MamReference.max(persisted, lastClear);
+            return new MucRecoveryState(encoded, clear, anchor, lastClear, key);
         } catch (JSONException invalid) {
             // A malformed marker must not silently advance recovery to the latest live message.
-            return new MucRecoveryState(encoded, clear, MamReference.max(new MamReference(0), lastClear), lastClear);
+            return new MucRecoveryState(encoded, clear, MamReference.max(new MamReference(0), lastClear), lastClear, key);
         }
     }
 
-    public record MucRecoveryState(String encoded, String clear, MamReference anchor, MamReference lastClear) {
+    public record MucRecoveryState(String encoded, String clear, MamReference anchor, MamReference lastClear,
+                                   String attribute) {
+        public boolean isReconnectGap() {
+            return ATTRIBUTE_MUC_RECONNECT_GAP.equals(attribute);
+        }
+
         private boolean matches(JSONObject attributes) {
-            return Objects.equals(encoded, attributes.optString(ATTRIBUTE_MUC_RECOVERY_ANCHOR, null))
+            return Objects.equals(encoded, attributes.optString(attribute, null))
                     && Objects.equals(clear, attributes.optString(ATTRIBUTE_LAST_CLEAR_HISTORY, null));
         }
 
@@ -1838,6 +1938,14 @@ public class Conversation extends AbstractEntity
     }
 
     public record MucRecoveryProgress(String after, boolean recent, long pages) {}
+
+    // Gap creation is a checked write on an existing room. It never rewrites the older marker.
+    public boolean persistMucReconnectGap(MucRecoveryState older, MamReference start,
+                                          Predicate<AttributeWrite> writer) {
+        final var empty = new MucRecoveryState(null, older.clear(), start, older.lastClear(),
+                ATTRIBUTE_MUC_RECONNECT_GAP);
+        return persistAttributes(writer, true, encodeMucRecoveryAnchor(start), empty, older);
+    }
 
     public boolean persistMucRecoveryProgress(MucRecoveryState expected, long floor, String namespace,
             MucRecoveryProgress progress, Predicate<AttributeWrite> writer) {
@@ -1878,6 +1986,23 @@ public class Conversation extends AbstractEntity
             return value.toString();
         } catch (JSONException invalid) {
             throw new IllegalStateException("Cannot encode MUC recovery anchor", invalid);
+        }
+    }
+
+    /** Snapshot a room cursor before the next stream starts delivering its live tail. */
+    public record MucDisconnectBoundary(String uuid, MamReference cursor) {}
+
+    public MucDisconnectBoundary getMucDisconnectBoundary() {
+        synchronized (messages) {
+            for (int index = messages.size() - 1; index >= 0; --index) {
+                final Message message = messages.get(index);
+                final String id = message.getServerMsgId();
+                if (id != null && !id.isBlank() && id.length() <= 1024 && !message.isPrivateMessage()
+                        && !message.isDeleted() && !message.isRetracted() && !message.isModerated()) {
+                    return new MucDisconnectBoundary(message.getUuid(), new MamReference(message.getTimeSent(), id));
+                }
+            }
+            return null;
         }
     }
 
@@ -2066,6 +2191,7 @@ public class Conversation extends AbstractEntity
         final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
         try {
                     this.messages.add(message);
+                    attachMucUnread(message);
                     actualizeReplyMessages(this.messages, List.of(message));
                     added = true;
 
@@ -2082,6 +2208,7 @@ public class Conversation extends AbstractEntity
         final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
         try {
                     this.messages.add(message);
+                    attachMucUnread(message);
                     actualizeReplyMessages(this.messages, List.of(message));
                     added = true;
 
@@ -2113,11 +2240,13 @@ public class Conversation extends AbstractEntity
         try {
             // Pages are ordered after fin. Walk backwards only across newer live messages;
             // the common in-order path is an O(1) append. Equal timestamps remain stable.
+            if (findMessageWithUuid(message.getUuid()) != null) return;
             int index = this.messages.size();
             while (index > 0 && this.messages.get(index - 1).getTimeSent() > message.getTimeSent()) {
                 --index;
             }
             this.messages.add(index, message);
+            attachMucUnread(message);
             actualizeReplyMessages(this.messages, List.of(message));
 
         } finally { UiPerformanceDiagnostics.end(__uiHold); }
@@ -2143,6 +2272,7 @@ public class Conversation extends AbstractEntity
             if (!message.isPrivateMessage() && message.encryption != Message.ENCRYPTION_OTR) {
                 synchronized (this.messages) {
                     properListToAdd.add(Math.min(offset, properListToAdd.size()), message);
+                    if (properListToAdd == this.messages) attachMucUnread(message);
                     actualizeReplyMessages(properListToAdd, List.of(message));
                     added = true;
                 }
@@ -2159,7 +2289,10 @@ public class Conversation extends AbstractEntity
 
         synchronized (this.messages) {
             if (!historyPartMessages.isEmpty() && hasDuplicateMessage(historyPartMessages.get(historyPartMessages.size() - 1))) {
-                messages.addAll(0, historyPartMessages);
+                final List<Message> additions = tracksMucUnread()
+                        ? deduplicateMucLoad(historyPartMessages) : historyPartMessages;
+                messages.addAll(0, additions);
+                additions.forEach(this::attachMucUnread);
                 actualizeReplyMessages(messages, List.of(message));
                 jumpToLatest();
             }
@@ -2215,6 +2348,7 @@ public class Conversation extends AbstractEntity
                 properListToAdd = this.messages;
             }
 
+            if (properListToAdd == this.messages && tracksMucUnread()) newM = deduplicateMucLoad(newM);
             final boolean added;
             if (index == -1) {
                 added = properListToAdd.addAll(newM);
@@ -2223,6 +2357,7 @@ public class Conversation extends AbstractEntity
                 added = !newM.isEmpty();
             }
 
+            if (properListToAdd == this.messages) newM.forEach(this::attachMucUnread);
             actualizeReplyMessages(properListToAdd, messages);
             if (added) {
                 markTimelineChanged();
@@ -2231,6 +2366,17 @@ public class Conversation extends AbstractEntity
         } finally { UiPerformanceDiagnostics.end(__uiHold); }
         }
         }
+    }
+
+    // Caller holds messages.
+    private List<Message> deduplicateMucLoad(List<Message> additions) {
+        final Set<String> residentIds = new HashSet<>();
+        for (Message resident : messages) residentIds.add(resident.getUuid());
+        final List<Message> unique = new ArrayList<>(additions.size());
+        for (Message message : additions) {
+            if (residentIds.add(message.getUuid())) unique.add(message);
+        }
+        return unique;
     }
 
     private void actualizeReplyMessages(List<Message> mainList, List<Message> messages) {
@@ -2265,8 +2411,9 @@ public class Conversation extends AbstractEntity
     }
 
     public void expireOldMessages(long timestamp) {
-        boolean changed = false;
+        boolean changed;
         synchronized (this.messages) {
+            changed = detachedMucUnread.values().removeIf(time -> time < timestamp);
             for (ListIterator<Message> iterator = this.messages.listIterator();
                     iterator.hasNext(); ) {
                 if (iterator.next().getTimeSent() < timestamp) {
@@ -2360,6 +2507,13 @@ public class Conversation extends AbstractEntity
     public int unreadCount() {
         synchronized (this.messages) {
             int count = 0;
+            if (tracksMucUnread()) {
+                count = detachedMucUnread.size();
+                for (Message message : messages) {
+                    if (countsAsMucUnread(message)) ++count;
+                }
+                return count;
+            }
             for (final Message message : Lists.reverse(this.messages)) {
                 if (message.isRead()) {
                     if (message.getType() == Message.TYPE_RTP_SESSION) {

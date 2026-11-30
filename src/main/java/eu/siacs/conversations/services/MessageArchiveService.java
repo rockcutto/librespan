@@ -24,6 +24,7 @@ import eu.siacs.conversations.entities.Conversational;
 import eu.siacs.conversations.entities.ReceiptRequest;
 import eu.siacs.conversations.generator.AbstractGenerator;
 import eu.siacs.conversations.xml.Element;
+import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.OnAdvancedStreamFeaturesLoaded;
 import eu.siacs.conversations.xmpp.XmppConnection;
@@ -196,6 +197,53 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
     }
 
+    private static final long RECOVERY_IDLE_MS =
+            java.util.concurrent.TimeUnit.SECONDS.toMillis(Config.CONNECT_DISCO_TIMEOUT);
+    private static final long RECOVERY_MAX_MS = 90_000;
+    private static final int RECOVERY_RETRY_LIMIT = 2;
+    private static final int GAP_CURSOR_LOOKUP_MAX_PAGES = 8;
+
+    // The result parser and IQ deadline can run on different threads. Track only admitted
+    // results and local work, without changing the connection's stream-reader ordering.
+    private static final class RecoveryActivity {
+        private long sent, progress, busySince, localMillis;
+        private int admitted, processing;
+        private boolean acknowledged;
+
+        synchronized void sent(long now) {
+            sent = progress = now;
+        }
+
+        synchronized void acknowledged(long now) {
+            acknowledged = true;
+            progress = now;
+        }
+
+        synchronized void start(long now) {
+            admitted++;
+            if (processing++ == 0) busySince = now;
+        }
+
+        synchronized void end(long now) {
+            if (--processing == 0) localMillis += now - busySince;
+            progress = now;
+        }
+
+        synchronized Deadline deadline(long now, boolean transportEnded) {
+            final long hardRemaining = RECOVERY_MAX_MS - (now - sent);
+            final long idleRemaining = RECOVERY_IDLE_MS - (now - progress);
+            final long wait = Math.min(hardRemaining, processing > 0 ? 1_000 : idleRemaining);
+            final var reason = processing > 0 ? MamDiagnostics.Reason.TIMEOUT_LOCAL_PROCESSING
+                    : admitted == 0 && !acknowledged ? MamDiagnostics.Reason.TIMEOUT_NO_RESULT
+                    : MamDiagnostics.Reason.TIMEOUT_AWAITING_FIN;
+            return new Deadline(transportEnded ? 0 : wait, reason, admitted, processing,
+                    localMillis + (processing == 0 ? 0 : now - busySince));
+        }
+
+        record Deadline(long waitMillis, MamDiagnostics.Reason reason, int admitted,
+                        int processing, long localMillis) {}
+    }
+
     interface RecoveryWriter {
         boolean write(MucRecoveryState expected, long floor, String namespace,
                 MucRecoveryProgress progress, MamDiagnostics.RecoveryTrace trace);
@@ -212,12 +260,19 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final HashSet<String> cursors = new HashSet<>();
         final String initialCursor;
         final MamDiagnostics.RecoveryTrace trace;
+        final boolean reconnectGap;
         boolean resetCursor;
+        int retries;
+        int gapLookupPages;
+        String gapLookupRoomId;
+        Jid gapLookupSender;
+        final HashSet<String> gapLookupCursors = new HashSet<>();
 
         Recovery(Conversation room, MucRecoveryState marker, long floor, MucRecoveryProgress saved, XmppConnection connection,
                  RecoveryWriter writer, java.util.function.Consumer<XmppConnectionService.HistoryActionResult> completed) {
             this.marker = marker;
-            this.trace = MamDiagnostics.recoveryTrace(room);
+            this.reconnectGap = marker.isReconnectGap();
+            this.trace = MamDiagnostics.recoveryTrace(room, reconnectGap);
             this.floor = floor;
             this.connection = connection;
             this.connectionGeneration = connection.getConnectionAttemptGeneration();
@@ -253,10 +308,15 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         query.recovery = recovery;
         query.recoveryResults = new MamRecoveryPage();
         final long anchorTime = marker.anchor().getTimestamp();
-        query.recoveryPreview = saved == null && anchorTime > 0 && (recovery.initialCursor == null
+        query.recoveryPreview = !recovery.reconnectGap && saved == null && anchorTime > 0 && (recovery.initialCursor == null
                 || anchorTime < System.currentTimeMillis() - java.util.concurrent.TimeUnit.DAYS.toMillis(1));
         if (query.recoveryPreview) query.pagingOrder = PagingOrder.REVERSE;
         else query.reference = recovery.progress.after();
+        if (recovery.reconnectGap && query.reference == null) {
+            recovery.trace.stop(MamDiagnostics.Reason.CURSOR_REJECTED, false, null);
+            completed.accept(XmppConnectionService.HistoryActionResult.RECOVERY_INCOMPLETE);
+            return;
+        }
         synchronized (queries) {
             if (queries.stream().noneMatch(active -> active.conversation == room)) queries.add(query);
         }
@@ -448,7 +508,10 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             final java.util.function.Consumer<Iq> callback = p -> {
                 final Element fin = p.findChild("fin", query.version.namespace);
                 if (p.getType() == Iq.Type.TIMEOUT) {
-                    if (query.recovery != null && !query.recoveryFin.compareAndSet(false, true)) return;
+                    if (query.recovery != null) {
+                        finishRecoveryDeadline(query, true);
+                        return;
+                    }
                     Log.d(
                             Config.LOGTAG,
                             account.getJid().asBareJid()
@@ -470,7 +533,11 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                                         + ": ignoring MAM iq result because query had been killed");
                     }
                 } else if (p.getType() == Iq.Type.RESULT && query.isLegacy()) {
-                    // An IQ result cancels the transport timeout, but legacy fin is still owed.
+                    // A recovery page already owns its deadline, including legacy fin.
+                    if (query.recovery != null) {
+                        query.recoveryActivity.acknowledged(android.os.SystemClock.elapsedRealtime());
+                        return;
+                    }
                     query.finTimeout = mXmppConnectionService.scheduleMamFinTimeout(() -> {
                         if (query.recovery != null && !query.recoveryFin.compareAndSet(false, true)) return;
                         query.diagnosticReason = MamDiagnostics.Reason.TIMEOUT;
@@ -488,6 +555,13 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     retryQueryWithoutReference(query);
                 } else {
                     if (query.recovery != null && !query.recoveryFin.compareAndSet(false, true)) return;
+                    final Element error = p.findChild("error");
+                    if (query.recovery != null && p.getType() == Iq.Type.ERROR && error != null
+                            && "wait".equals(error.getAttribute("type")) && !query.recoveryPreview
+                            && !query.isGapCursorLookup()) {
+                        query.diagnosticReason = MamDiagnostics.Reason.SERVER_WAIT;
+                        if (retryRecoveryPage(query, false)) return;
+                    }
                     Log.d(
                             Config.LOGTAG,
                             account.getJid().asBareJid()
@@ -497,8 +571,15 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     finishTerminalQuery(query, false);
                 }
             };
-            if (query.recovery == null) mXmppConnectionService.sendIqPacket(account, packet, callback);
-            else mXmppConnectionService.sendMucRecoveryIq(account, packet, callback);
+            if (query.recovery == null) {
+                mXmppConnectionService.sendIqPacket(account, packet, callback);
+            } else {
+                query.recoveryIq = packet;
+                query.recoveryActivity.sent(android.os.SystemClock.elapsedRealtime());
+                mXmppConnectionService.sendMucRecoveryIq(account, packet, callback);
+                scheduleRecoveryDeadline(query, RECOVERY_IDLE_MS);
+                if (!isQueryActive(query) || query.recoveryFin.get()) cancelRecoveryIq(query);
+            }
         } else {
             query.diagnostics.event(MamDiagnostics.Event.DEFERRED);
             synchronized (this.pendingQueries) {
@@ -507,22 +588,80 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
     }
 
+    private void scheduleRecoveryDeadline(Query page, long delayMillis) {
+        if (!isQueryActive(page) || page.recoveryFin.get()) return;
+        page.finTimeout = mXmppConnectionService.scheduleMamRecoveryTask(
+                () -> finishRecoveryDeadline(page, false), delayMillis);
+    }
+
+    private void finishRecoveryDeadline(Query page, boolean transportEnded) {
+        if (!isQueryActive(page) || page.recoveryFin.get()) return;
+        final var deadline = page.recoveryActivity.deadline(
+                android.os.SystemClock.elapsedRealtime(), transportEnded);
+        if (deadline.waitMillis() > 0) {
+            scheduleRecoveryDeadline(page, deadline.waitMillis());
+            return;
+        }
+        if (!page.recoveryFin.compareAndSet(false, true) || !isQueryActive(page)) return;
+        page.recovery.trace.deadline(deadline.reason(), deadline.admitted(),
+                deadline.processing(), deadline.localMillis());
+        page.diagnosticReason = transportEnded && (!page.recovery.ownsTransport(page.account)
+                || page.account.getStatus() != Account.State.ONLINE)
+                ? MamDiagnostics.Reason.RECONNECT : deadline.reason();
+        if (!transportEnded && !page.recoveryPreview && !page.isGapCursorLookup() && deadline.processing() == 0
+                && retryRecoveryPage(page, false)) return;
+        finishTerminalQuery(page, false);
+    }
+
+    private void cancelRecoveryIq(Query page) {
+        if (page.recovery != null && page.recoveryIq != null) {
+            page.recovery.connection.cancelMamRecoveryIq(page.recoveryIq);
+        }
+    }
+
+    private boolean retryRecoveryPage(Query page, boolean retryFailedPage) {
+        final Recovery recovery = page.recovery;
+        if (!isQueryActive(page) || !recovery.ownsTransport(page.account)
+                || recovery.retries == RECOVERY_RETRY_LIMIT) return false;
+        final boolean durable = page.persistence.finishPage();
+        if (!durable && (!retryFailedPage || page.persistence.hasInFlightWork())) return false;
+        if (page.finTimeout != null) page.finTimeout.cancel(false);
+        cancelRecoveryIq(page);
+        final int attempt = ++recovery.retries;
+        recovery.trace.retry(page.reportReason(), attempt);
+        page.finTimeout = mXmppConnectionService.scheduleMamRecoveryTask(() -> {
+            if (!isQueryActive(page)) return;
+            final var current = page.currentRecoveryMarker();
+            if (!recovery.ownsTransport(page.account) || current == null
+                    || !java.util.Objects.equals(recovery.marker.encoded(), current.encoded())
+                    || !java.util.Objects.equals(recovery.marker.clear(), current.clear())) {
+                page.diagnosticReason = MamDiagnostics.Reason.OWNER_CHANGED;
+                finishTerminalQuery(page, false);
+                return;
+            }
+            continueRecovery(page, page.reference, true);
+        }, 2_000L * attempt);
+        return true;
+    }
+
     private void finishTerminalQuery(final Query query, final boolean done) {
         finishTerminalQuery(query, done, false);
     }
 
     private void finishTerminalQuery(final Query query, final boolean done, final boolean complete) {
         final boolean locallyDurable = query.persistence.finishPage();
+        cancelRecoveryIq(query);
+        if (query.recovery != null && !locallyDurable) query.noteBarrierFailure();
         if (query.recoveryPreview && query.diagnosticReason != MamDiagnostics.Reason.CANCEL
                 && query.diagnosticReason != MamDiagnostics.Reason.RECONNECT
                 && query.diagnosticReason != MamDiagnostics.Reason.CHECKPOINT
                 && query.diagnosticReason != MamDiagnostics.Reason.OWNER_CHANGED
-                && query.diagnosticReason != MamDiagnostics.Reason.OMEMO_VAULT
-                && query.diagnosticReason != MamDiagnostics.Reason.OMEMO_PERSISTENCE
-                && query.diagnosticReason != MamDiagnostics.Reason.SCS_UNAVAILABLE) {
+                && query.reportReason() != MamDiagnostics.Reason.OMEMO_VAULT
+                && query.reportReason() != MamDiagnostics.Reason.OMEMO_PERSISTENCE
+                && query.reportReason() != MamDiagnostics.Reason.SCS_UNAVAILABLE) {
             // A speculative newest page can contain an edit whose original is still missing.
             // Its barrier never becomes the barrier of the chronological recovery.
-            query.recovery.trace.previewStop(query.diagnosticReason);
+            query.recovery.trace.previewStop(query.reportReason());
             mXmppConnectionService.dispatchMucJoinCatchup(() -> continueRecovery(query, query.recovery.progress.after()));
             return;
         }
@@ -538,18 +677,25 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
         if (query.finTimeout != null) query.finTimeout.cancel(false);
         synchronized (this.pendingQueries) { this.pendingQueries.remove(query); }
-        if (query.recovery != null) query.recovery.trace.stop(query.diagnosticReason, complete && locallyDurable);
+        if (query.recovery != null) {
+            final boolean blockedByGap = complete && !query.recovery.reconnectGap
+                    && query.conversation.getMucReconnectGap() != null;
+            final var reason = blockedByGap ? MamDiagnostics.Reason.OLDER_RANGE_COVERED : query.reportReason();
+            query.recovery.trace.stop(reason, complete && locallyDurable && !blockedByGap,
+                    blockedByGap || reason == query.diagnosticReason || query.diagnosticReason == MamDiagnostics.Reason.ERROR
+                            ? null : query.diagnosticReason);
+        }
         try {
             publishQuery(query, done && locallyDurable, true);
         } finally {
-            query.diagnostics.end(query.diagnosticReason);
+            query.diagnostics.end(query.reportReason());
             final var notificationBatch = query.takeNotificationCandidates();
             if (complete && locallyDurable && query.diagnosticReason == MamDiagnostics.Reason.COMPLETE) {
                 mXmppConnectionService.getNotificationService().publishMamNotifications(
                         notificationBatch, query.notificationDelivery == MamNotificationDelivery.FORWARD_UNSEEN,
                         query.notificationGeneration);
             }
-            if (query.isCatchup() && query.getActualMessageCount() > 0) {
+            if (query.isCatchup() && !query.isGapCursorLookup() && query.getActualMessageCount() > 0) {
                 mXmppConnectionService
                         .getNotificationService()
                         .finishArchiveBacklog(query.getAccount());
@@ -628,6 +774,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             if (displayState != null) {
                 mXmppConnectionService.markReadUpToStanzaId(conversation, displayState);
             }
+            if (query.isDurableMucRecovery()) mXmppConnectionService.updateUnreadCountBadge();
         } else {
             for (final Conversation tmp : this.mXmppConnectionService.getConversations()) {
                 if (tmp.getAccount() == query.getAccount()) {
@@ -816,13 +963,11 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final String finQueryId = fin.getAttribute("queryid");
         final boolean durable = page.persistence.finishPage();
         if (!durable) {
-            if (page.diagnosticReason == MamDiagnostics.Reason.ERROR) {
-                page.noteRecoveryFailure(switch (page.persistence.failure()) {
-                    case REJECTED -> MamDiagnostics.Reason.RESULT_REJECTED;
-                    case UNACKNOWLEDGED -> MamDiagnostics.Reason.RESULT_UNACKNOWLEDGED;
-                    case IN_FLIGHT -> MamDiagnostics.Reason.RESULT_IN_FLIGHT;
-                });
-            }
+            page.noteBarrierFailure();
+            if (!page.recoveryPreview && !page.isGapCursorLookup()
+                    && (page.resultFailure == MamDiagnostics.Reason.SCS_UNAVAILABLE
+                    || page.resultFailure == MamDiagnostics.Reason.SCS_STORE_UNRESOLVED)
+                    && retryRecoveryPage(page, true)) return;
             finishTerminalQuery(page, false);
             return;
         }
@@ -841,18 +986,36 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 || !page.recoveryResults.validBoundary(page.pageResultCount, page.getRequestedPageSize(),
                         first == null ? null : first.getContent(), last == null ? null : last.getContent(),
                         complete, page.reference)
-                || (!page.recoveryPreview && page.recoveryResults.containsCursor(page.recovery.cursors))) {
+                || (!page.recoveryPreview && page.recoveryResults.containsCursor(page.isGapCursorLookup()
+                        ? page.recovery.gapLookupCursors : page.recovery.cursors))) {
             page.diagnosticReason = MamDiagnostics.Reason.BOUNDARY;
             finishTerminalQuery(page, false);
             return;
         }
 
         final MucRecoveryProgress previous = page.recovery.progress;
-        if (page.recoveryPreview) {
+        if (page.isGapCursorLookup()) {
+            if (page.gapMatchedArchiveId != null) {
+                writeRecoveryPage(page, new MucRecoveryProgress(page.gapMatchedArchiveId, false, 0),
+                        page.gapMatchedArchiveId, MamDiagnostics.Reason.GAP_CURSOR_RESOLVED);
+            } else if (!complete && page.recovery.gapLookupPages < GAP_CURSOR_LOOKUP_MAX_PAGES) {
+                final String before = first == null ? null : first.getContent();
+                if (before == null || !page.recovery.gapLookupCursors.add(before)) {
+                    page.diagnosticReason = MamDiagnostics.Reason.BOUNDARY;
+                    finishTerminalQuery(page, false);
+                    return;
+                }
+                startGapCursorLookupPage(page, before);
+            } else {
+                page.diagnosticReason = MamDiagnostics.Reason.GAP_CURSOR_NOT_FOUND;
+                finishTerminalQuery(page, false);
+            }
+        } else if (page.recoveryPreview) {
             writeRecoveryPage(page, new MucRecoveryProgress(previous.after(), true, previous.pages()),
                     previous.after(), MamDiagnostics.Reason.RECENT);
         } else if (complete) {
-            writeRecoveryPage(page, null, null, MamDiagnostics.Reason.COMPLETE);
+            writeRecoveryPage(page, null, null, page.recovery.reconnectGap
+                    ? MamDiagnostics.Reason.GAP_COVERED : MamDiagnostics.Reason.COMPLETE);
         } else {
             final String after = last.getContent();
             writeRecoveryPage(page, new MucRecoveryProgress(after, previous.recent(), previous.pages() + 1),
@@ -863,7 +1026,12 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     private void rejectRecoveryCursor(final Query page) {
         final Recovery recovery = page.recovery;
         if (!isQueryActive(page) || !page.recoveryFin.compareAndSet(false, true)) return;
-        if (page.recoveryPreview || recovery.resetCursor || page.reference == null
+        if (recovery.reconnectGap && !page.isGapCursorLookup() && recovery.gapLookupPages == 0
+                && recovery.progress.pages() == 0 && page.pageResultCount == 0
+                && java.util.Objects.equals(page.reference, recovery.marker.anchor().getReference())
+                && page.persistence.finishPage() && startGapCursorLookup(page)) return;
+        if (recovery.reconnectGap || page.recoveryPreview || recovery.resetCursor || recovery.progress.pages() > 0
+                || page.reference == null
                 || !page.reference.equals(recovery.initialCursor) || page.pageResultCount != 0
                 || !page.persistence.canFallback() || !page.persistence.finishPage()) {
             page.diagnosticReason = MamDiagnostics.Reason.CURSOR_REJECTED;
@@ -878,13 +1046,45 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 null, MamDiagnostics.Reason.FALLBACK);
     }
 
+    private boolean startGapCursorLookup(Query page) {
+        if (!page.conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS)) return false;
+        final List<eu.siacs.conversations.entities.Message> rows;
+        try {
+            rows = mXmppConnectionService.databaseBackend.getMamMucIdentityCandidates(
+                    page.conversation, page.reference, null);
+        } catch (RuntimeException unreadable) {
+            return false;
+        }
+        if (rows.size() != 1) return false;
+        final var anchor = rows.get(0);
+        if (anchor.getRoomStanzaId() == null || anchor.getCounterpart() == null
+                || anchor.isPrivateMessage() || anchor.isDeleted() || anchor.isModerated() || anchor.isRetracted()) return false;
+        page.recovery.gapLookupRoomId = anchor.getRoomStanzaId();
+        page.recovery.gapLookupSender = anchor.getCounterpart();
+        startGapCursorLookupPage(page, null);
+        return true;
+    }
+
+    private void startGapCursorLookupPage(Query page, String before) {
+        final Query next = page.prev(before);
+        next.start = page.recovery.floor;
+        next.recovery = page.recovery;
+        next.recoveryResults = new MamRecoveryPage();
+        next.gapCursorLookup = true;
+        next.recovery.gapLookupPages++;
+        next.diagnostics = page.diagnostics.next();
+        page.diagnosticReason = MamDiagnostics.Reason.GAP_CURSOR_LOOKUP;
+        switchRecoveryPage(page, next);
+    }
+
     private void writeRecoveryPage(final Query page, final MucRecoveryProgress progress,
             final String next, final MamDiagnostics.Reason reason) {
         mXmppConnectionService.dispatchMucRecoveryWrite(() -> {
             if (!isQueryActive(page)) return;
             final Recovery recovery = page.recovery;
             boolean written = false;
-            if (recovery.ownsTransport(page.account)) {
+            if (recovery.ownsTransport(page.account)
+                    && (!recovery.reconnectGap || page.account.getStatus() == Account.State.ONLINE)) {
                 try {
                     written = recovery.writer.write(recovery.marker, recovery.floor, page.version.namespace,
                             progress, recovery.trace);
@@ -892,7 +1092,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     // Leave the previous checkpoint authoritative.
                 }
             }
-            final MucRecoveryState committed = page.conversation.getMucRecoveryState();
+            final MucRecoveryState committed = page.currentRecoveryMarker();
             final boolean accepted = written && (progress == null ? committed == null
                     : committed != null && progress.equals(committed.progress(recovery.floor, page.version.namespace)));
             mXmppConnectionService.dispatchMucJoinCatchup(() -> {
@@ -919,15 +1119,24 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void continueRecovery(final Query page, final String after) {
+        continueRecovery(page, after, false);
+    }
+
+    private void continueRecovery(final Query page, final String after, boolean retry) {
         final Query next = page.next(after);
         next.start = page.recovery.floor;
         next.recovery = page.recovery;
         next.recoveryResults = new MamRecoveryPage();
-        if (page.recoveryPreview) {
+        if (page.recoveryPreview || retry) {
             next.persistence = new MamPersistenceBarrier();
-            next.totalCount = 0;
+            next.totalCount = retry ? page.totalCount - page.pageResultCount : 0;
         }
-        next.diagnostics = page.diagnostics.next();
+        if (retry) next.priorAttemptFailure = page.reportContentFailure();
+        next.diagnostics = retry ? page.diagnostics.retry() : page.diagnostics.next();
+        switchRecoveryPage(page, next);
+    }
+
+    private void switchRecoveryPage(Query page, Query next) {
         synchronized (queries) {
             if (!queries.remove(page)) return;
             next.mucCatchupCompleted = page.mucCatchupCompleted;
@@ -938,7 +1147,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         try {
             publishQuery(page, false, false);
         } finally {
-            page.diagnostics.end(page.diagnosticReason);
+            page.diagnostics.end(page.reportReason());
             execute(next);
         }
     }
@@ -1094,13 +1303,19 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
         public MamPersistenceBarrier persistence = new MamPersistenceBarrier();
         public MamDiagnostics.Page diagnostics = MamDiagnostics.page();
-        private MamDiagnostics.Reason diagnosticReason = MamDiagnostics.Reason.ERROR;
+        private volatile MamDiagnostics.Reason diagnosticReason = MamDiagnostics.Reason.ERROR;
+        private volatile MamDiagnostics.Reason resultFailure;
+        private MamDiagnostics.Reason priorAttemptFailure;
         private CatchupCompletion mucCatchupCompleted;
         private Query followingRange;
         private volatile java.util.concurrent.ScheduledFuture<?> finTimeout;
         private long membershipGeneration;
         private Recovery recovery;
+        private Iq recoveryIq;
+        private final RecoveryActivity recoveryActivity = new RecoveryActivity();
         private boolean recoveryPreview;
+        private boolean gapCursorLookup;
+        private String gapMatchedArchiveId;
         private final java.util.concurrent.atomic.AtomicBoolean recoveryFin = new java.util.concurrent.atomic.AtomicBoolean();
         private MamRecoveryPage recoveryResults;
         private XmppConnectionService.HistoryActionResult actionResult;
@@ -1108,18 +1323,76 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         public MucHistoryPurpose getMucHistoryPurpose() { return mucHistoryPurpose; }
         public boolean isDurableMucRecovery() { return recovery != null; }
         public boolean isRecoveryPreview() { return recoveryPreview; }
+        public boolean isGapCursorLookup() { return gapCursorLookup; }
+
+        public boolean acceptGapCursorEvidence(String archiveId, String roomStanzaId, Jid sender) {
+            if (!recovery.gapLookupRoomId.equals(roomStanzaId)) return true;
+            if (!recovery.gapLookupSender.equals(sender) || gapMatchedArchiveId != null) return false;
+            gapMatchedArchiveId = archiveId;
+            return true;
+        }
+
+
+        public boolean countsAsNewMucMessage(Long archiveTimestamp, String archiveId) {
+            if (recovery == null || isGapCursorLookup()) return false;
+            final MamReference anchor = recovery.marker.anchor();
+            if (recovery.reconnectGap) {
+                // The server's forward cursor orders this range even when the handset clock differs.
+                return reference != null && archiveId != null
+                        && !java.util.Objects.equals(anchor.getReference(), archiveId);
+            }
+            if (archiveTimestamp == null) return false;
+            // A zero floor is bootstrap/history. An archive timestamp at the anchor is ambiguous.
+            return anchor.getTimestamp() > 0 && archiveTimestamp > anchor.getTimestamp()
+                    && !java.util.Objects.equals(anchor.getReference(), archiveId);
+        }
+
+        public void recoveryResultStarted() {
+            if (recovery != null) recoveryActivity.start(android.os.SystemClock.elapsedRealtime());
+        }
+
+        public void recoveryResultFinished() {
+            if (recovery != null) recoveryActivity.end(android.os.SystemClock.elapsedRealtime());
+        }
 
         public boolean recordRecoveryResult(String id) {
             return recovery == null || recoveryResults.record(id, getRequestedPageSize());
         }
 
-        public void noteRecoveryFailure(MamDiagnostics.Reason reason) {
-            if (recovery != null && (diagnosticReason == MamDiagnostics.Reason.ERROR
-                    || (diagnosticReason == MamDiagnostics.Reason.RECENT_FILTERED && reason != diagnosticReason)
+        private MucRecoveryState currentRecoveryMarker() {
+            return recovery.reconnectGap ? conversation.getMucReconnectGap() : conversation.getMucRecoveryState();
+        }
+
+        private MamDiagnostics.Reason reportContentFailure() {
+            return resultFailure == null ? priorAttemptFailure : resultFailure;
+        }
+
+        private MamDiagnostics.Reason reportReason() {
+            final var failure = reportContentFailure();
+            return switch (diagnosticReason) {
+                case COMPLETE, GAP_COVERED, NEXT, RECENT, FALLBACK -> diagnosticReason;
+                default -> failure == null ? diagnosticReason : failure;
+            };
+        }
+
+        private void noteBarrierFailure() {
+            if (resultFailure != null || priorAttemptFailure != null) return;
+            final var failure = persistence.failure();
+            if (failure == null) return;
+            noteRecoveryFailure(switch (failure) {
+                case REJECTED -> MamDiagnostics.Reason.RESULT_REJECTED;
+                case UNACKNOWLEDGED -> MamDiagnostics.Reason.RESULT_UNACKNOWLEDGED;
+                case IN_FLIGHT -> MamDiagnostics.Reason.RESULT_IN_FLIGHT;
+            });
+        }
+
+        public synchronized void noteRecoveryFailure(MamDiagnostics.Reason reason) {
+            if (recovery != null && (resultFailure == null
+                    || (resultFailure == MamDiagnostics.Reason.RECENT_FILTERED && reason != resultFailure)
                     || (reason == MamDiagnostics.Reason.OMEMO_PERSISTENCE
-                        && diagnosticReason == MamDiagnostics.Reason.PARSER_FAILURE)
-                    || (reason == MamDiagnostics.Reason.OMEMO_VAULT && reason != diagnosticReason))) {
-                diagnosticReason = reason;
+                        && resultFailure == MamDiagnostics.Reason.PARSER_FAILURE)
+                    || (reason == MamDiagnostics.Reason.OMEMO_VAULT && reason != resultFailure))) {
+                resultFailure = reason;
                 recovery.trace.contentFailure(reason);
             }
         }

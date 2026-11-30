@@ -186,9 +186,16 @@ public class MamStateConflictTest {
         var h = new MamTestHarness(); h.join();
         var version = MessageArchiveService.Query.class.getDeclaredField("version");
         version.setAccessible(true); version.set(h.query(0), MessageArchiveService.Version.MAM_0);
-        h.service.mamCallbacks.get(0).accept(new Iq(Iq.Type.RESULT));
-        assertEquals(1, h.service.mamFinTimeouts.size());
-        h.service.mamFinTimeouts.get(0).run(); h.drain(); assertIncomplete(h);
+        for (int page = 0; page <= 2; ++page) {
+            h.service.mamCallbacks.get(page).accept(new Iq(Iq.Type.RESULT));
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(21));
+            h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run(); h.drain();
+            if (page < 2) {
+                h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run(); h.drain();
+            }
+        }
+        assertIncomplete(h);
+        assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_AWAITING_FIN"));
         assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
         assertEquals(STARTED, h.service.retryMucHistoryRecoveryResult(h.f.room));
     }

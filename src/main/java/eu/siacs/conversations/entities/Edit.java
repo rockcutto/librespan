@@ -11,10 +11,20 @@ public class Edit {
 
     private final String editedId;
     private final String serverMsgId;
+    private final long archiveTime;
 
     Edit(String editedId, String serverMsgId) {
+        this(editedId, serverMsgId, 0);
+    }
+
+    Edit(String editedId, String serverMsgId, long archiveTime) {
         this.editedId = editedId;
         this.serverMsgId = serverMsgId;
+        this.archiveTime = archiveTime;
+    }
+
+    long getArchiveTime() {
+        return archiveTime;
     }
 
     static String toJson(List<Edit> edits) throws JSONException {
@@ -46,7 +56,7 @@ public class Edit {
     private static Edit fromJson(JSONObject jsonObject) throws JSONException {
         String edited = jsonObject.has("edited_id") ? jsonObject.getString("edited_id") : null;
         String serverMsgId = jsonObject.has("server_msg_id") ? jsonObject.getString("server_msg_id") : null;
-        return new Edit(edited, serverMsgId);
+        return new Edit(edited, serverMsgId, jsonObject.optLong("archive_time", 0));
     }
 
     static List<Edit> fromJson(String input) {
@@ -69,6 +79,7 @@ public class Edit {
         JSONObject jsonObject = new JSONObject();
         jsonObject.put("edited_id", editedId);
         jsonObject.put("server_msg_id", serverMsgId);
+        if (archiveTime > 0) jsonObject.put("archive_time", archiveTime);
         return jsonObject;
     }
 

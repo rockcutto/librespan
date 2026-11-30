@@ -497,6 +497,9 @@ public class MucJoinReliabilityTest {
         }
         @Override void dispatchMucJoinCatchup(Runnable task) { catchups.add(task); }
         @Override void dispatchMucRecoveryWrite(Runnable task) { catchups.add(task); }
+        @Override ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
+            return new Deadline(task);
+        }
         @Override void sendMucRecoveryIq(Account account, Iq packet, Consumer<Iq> callback) {
             sendIqPacket(account, packet, callback);
         }

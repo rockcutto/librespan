@@ -55,6 +55,12 @@ public final class MamPersistenceBarrier {
         }
     }
 
+    boolean hasInFlightWork() {
+        synchronized (chain) {
+            return pending != 0;
+        }
+    }
+
     Failure failure() {
         synchronized (chain) {
             return chain.failure;

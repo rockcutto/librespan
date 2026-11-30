@@ -174,7 +174,9 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                         Reason.SCS_PAYLOAD_VERIFY
                     }
                 }
-                if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid)) return Reason.SCS_RESERVATION_REJECTED
+                if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid)) {
+                    return databaseBackend.mamOriginalReservationFailure(replay, uuid)
+                }
                 replay.uuid = uuid
                 invalidate(account, uuid)
                 var failedStage = Reason.SCS_STORE_WRITE

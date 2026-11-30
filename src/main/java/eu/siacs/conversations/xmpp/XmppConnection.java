@@ -3056,6 +3056,16 @@ public class XmppConnection implements Runnable {
         return packet.getId();
     }
 
+    public void cancelMamRecoveryIq(final Iq request) {
+        if (request.getId() == null) return;
+        synchronized (this.packetCallbacks) {
+            final var entry = packetCallbacks.get(request.getId());
+            if (entry == null || entry.first != request) return;
+            packetCallbacks.remove(request.getId());
+            if (entry.second.second != null) entry.second.second.cancel(false);
+        }
+    }
+
     private void timeoutIq(final Iq request) {
         final Consumer<Iq> callback;
         synchronized (this.packetCallbacks) {

@@ -23,6 +23,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -762,7 +763,9 @@ public class MessageParser extends AbstractParser
         if (query != null && (query.getAccount() != account || !query.validFrom(original.getFrom()))) return;
         final var mamResult = query == null ? null : query.persistence.beginResult();
         if (query != null && mamResult == null) return; // Already sealed/cancelled page.
+        if (query != null) query.recoveryResultStarted();
         long mamParseStarted = 0;
+        Long archiveTimestamp = null;
         try {
         mamParseStarted = query == null ? 0 : query.diagnostics.resultStarted();
         final boolean offlineMessagesRetrieved =
@@ -773,6 +776,7 @@ public class MessageParser extends AbstractParser
                 return;
             }
             timestamp = f.second;
+            if (query.muc()) archiveTimestamp = archiveDelayTime(result);
             packet = f.first;
             isForwarded = true;
             serverMsgId = result.getAttribute("id");
@@ -783,6 +787,12 @@ public class MessageParser extends AbstractParser
                 query.noteRecoveryFailure(MamDiagnostics.Reason.BOUNDARY);
                 mamOutcome(mamResult, false);
                 return;
+            }
+            if (query.isGapCursorLookup()) {
+                final String roomId = MucModerationProtocol.roomStanzaId(packet, query.getWith());
+                mamOutcome(query, mamResult, query.acceptGapCursorEvidence(serverMsgId, roomId, packet.getFrom()),
+                        MamDiagnostics.Reason.MUC_DUPLICATE_IDENTITY);
+                return; // Boundary lookup has no content, receipt or OMEMO side effects.
             }
             if (query.isRecoveryPreview() && !isSafeRecentRecoveryOriginal(query.getConversation(), packet)) {
                 // Apply corrections, receipts, retractions and OMEMO only in the chronological pass.
@@ -901,8 +911,9 @@ public class MessageParser extends AbstractParser
                     mXmppConnectionService.applyMessageModeration(
                             room, event.targetId, event.by, event.reason, timestamp);
                     if (mamResult != null) {
-                        mamOutcome(mamResult, mXmppConnectionService.databaseBackend
-                                .getMessageModeration(room, event.targetId) != null);
+                        mamOutcome(query, mamResult, mXmppConnectionService.databaseBackend
+                                .getMessageModeration(room, event.targetId) != null,
+                                MamDiagnostics.Reason.MODERATION_NOT_DURABLE);
                     }
                 }
             } else {
@@ -955,27 +966,35 @@ public class MessageParser extends AbstractParser
                             MessageRetractionProtocol
                                     .plainRetractionTarget(packet);
 
+                    // An archived control may lack a client ID. Use the authenticated archive
+                    // result ID as a stable journal key scoped by the room, not as author proof.
+                    final String requestId = query != null && query.muc()
+                            && Strings.isNullOrEmpty(packet.getId()) && !Strings.isNullOrEmpty(serverMsgId)
+                            ? "mam:" + com.google.common.hash.Hashing.sha256().hashUnencodedChars(serverMsgId)
+                            : packet.getId();
                     // UNVERIFIED only. Never scrub or hide the target here.
+                    final MessageArchiveService.Query retractionQuery = query;
                     final boolean recorded =
                             mXmppConnectionService.databaseBackend
                                     .recordUnverifiedMucRetraction(
                                             room,
-                                            packet.getId(),
+                                            requestId,
                                             targetId,
                                             from,
                                             occupantId,
-                                            System.currentTimeMillis());
+                                            System.currentTimeMillis(),
+                                            reason -> { if (retractionQuery != null) retractionQuery.noteRecoveryFailure(reason); });
 
-                    mamOutcome(mamResult, recorded); // Persisted request owns existing deferred retirement.
+                    mamOutcome(query, mamResult, recorded, MamDiagnostics.Reason.RETRACTION_NOT_DURABLE);
                     if (recorded) {
                         // Only a verified author retraction may retire content.
                         final boolean verified =
                                 mXmppConnectionService.databaseBackend
                                         .verifyUnverifiedMucRetraction(
-                                                room, packet.getId());
+                                                room, requestId);
                         if (verified) {
                             mXmppConnectionService.applyVerifiedMucRetraction(
-                                    room, packet.getId());
+                                    room, requestId);
                         }
                     }
                 }
@@ -1185,6 +1204,12 @@ public class MessageParser extends AbstractParser
                 serverMsgId = extractStanzaId(packet, isTypeGroupChat, conversation);
             }
 
+            if (query != null && query.isDurableMucRecovery()
+                    && timestamp < mXmppConnectionService.getAutomaticMessageDeletionDate()) {
+                mamOutcome(mamResult, true); // Retention also fences mutation by old originals and edits.
+                return;
+            }
+
             if (selfAddressed) {
                 // don’t store serverMsgId on reflections for edits
                 final var reflectedServerMsgId =
@@ -1194,15 +1219,16 @@ public class MessageParser extends AbstractParser
                         remoteMsgId,
                         Message.STATUS_SEND_RECEIVED,
                         reflectedServerMsgId)) {
-                    acknowledgeMamReflection(mamResult, conversation.findSentMessageWithUuid(remoteMsgId));
+                    acknowledgeMamReflection(query, mamResult, conversation.findSentMessageWithUuid(remoteMsgId));
                     return;
                 }
                 status = Message.STATUS_RECEIVED;
                 if (remoteMsgId != null
                         && conversation.findMessageWithRemoteId(remoteMsgId, counterpart) != null) {
                     if (mamResult != null) {
-                        mamOutcome(mamResult, mXmppConnectionService.isMamMessagePersisted(
-                                conversation.findMessageWithRemoteId(remoteMsgId, counterpart)));
+                        mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(
+                                conversation.findMessageWithRemoteId(remoteMsgId, counterpart)),
+                                MamDiagnostics.Reason.REFLECTION_NOT_DURABLE);
                     }
                     return;
                 }
@@ -1216,7 +1242,7 @@ public class MessageParser extends AbstractParser
                             query.getConversation() == conversation ? result.getAttribute("id") : null,
                             ownsInboundStream);
                     if (persisted != null) {
-                        mamOutcome(mamResult, persisted);
+                        mamOutcome(query, mamResult, persisted, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
                         return;
                     }
                 }
@@ -1242,7 +1268,7 @@ public class MessageParser extends AbstractParser
                                 conversation, remoteMsgId, serverMsgId,
                                 roomId == null ? archiveId : roomId, ownArchive, ownsInboundStream);
                         if (persisted != null) {
-                            mamOutcome(mamResult, persisted);
+                            mamOutcome(query, mamResult, persisted, MamDiagnostics.Reason.REFLECTION_NOT_DURABLE);
                             return;
                         }
                     }
@@ -1269,15 +1295,15 @@ public class MessageParser extends AbstractParser
                     final var reflectedServerMsgId =
                             Strings.isNullOrEmpty(replacementId) ? serverMsgId : null;
                     if (mXmppConnectionService.markMessage(
-                            conversation, remoteMsgId, status, reflectedServerMsgId, body)) {
-                        acknowledgeMamReflection(mamResult, conversation.findSentMessageWithUuid(remoteMsgId));
+                            conversation, remoteMsgId, status, reflectedServerMsgId, query == null ? body : null)) {
+                        acknowledgeMamReflection(query, mamResult, conversation.findSentMessageWithUuid(remoteMsgId));
                         return;
                     } else if (verifiedRenameEcho) {
                         // No exact row can be proved after it disappeared; unresolved token fails.
                         // The exact local UUID existed when we identified this transition echo.
                         // Never create a second, incoming bubble if it disappeared meanwhile.
                         return;
-                    } else if (remoteMsgId == null || Config.IGNORE_ID_REWRITE_IN_MUC) {
+                    } else if (query == null && (remoteMsgId == null || Config.IGNORE_ID_REWRITE_IN_MUC)) {
                         if (body != null) {
                             Message message = conversation.findSentMessageWithBody(body.content);
                             if (message != null) {
@@ -1289,7 +1315,7 @@ public class MessageParser extends AbstractParser
                                     message.setOccupantId(occupant.getId());
                                 }
                                 mXmppConnectionService.markMessage(message, status);
-                                acknowledgeMamReflection(mamResult, message);
+                                acknowledgeMamReflection(query, mamResult, message);
                                 return;
                             }
                         }
@@ -1395,19 +1421,23 @@ public class MessageParser extends AbstractParser
                                 && previouslySent.getServerMsgId() == null
                                 && serverMsgId != null) {
                             previouslySent.setServerMsgId(serverMsgId);
-                            mamOutcome(mamResult, mXmppConnectionService.updateMamMessage(previouslySent, false)
-                                    && mXmppConnectionService.isMamMessagePersisted(previouslySent));
+                            mamOutcome(query, mamResult,
+                                    mXmppConnectionService.updateMamMessage(previouslySent, false)
+                                            && mXmppConnectionService.isMamMessagePersisted(previouslySent),
+                                    MamDiagnostics.Reason.REFLECTION_NOT_DURABLE);
                             Log.d(
                                     Config.LOGTAG,
                                     account.getJid().asBareJid()
                                             + ": encountered previously sent OMEMO message without"
                                             + " serverId. updating...");
+                            return;
                         }
                     }
-                    if (mamResult != null && serverMsgId != null) {
-                        mamOutcome(mamResult, mXmppConnectionService.isMamMessagePersisted(
-                                mXmppConnectionService.databaseBackend.getMessageWithServerMsgId(
-                                        conversation, serverMsgId)));
+                    if (mamResult != null) {
+                        final Message archived = serverMsgId == null ? null : mXmppConnectionService.databaseBackend
+                                .getMessageWithServerMsgId(conversation, serverMsgId);
+                        mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(archived),
+                                MamDiagnostics.Reason.OMEMO_RESULT_UNAVAILABLE);
                     }
                     return;
                 }
@@ -1591,6 +1621,7 @@ public class MessageParser extends AbstractParser
                         message.getModeratedAt());
             }
 
+            boolean replacedMamEditTargetMissing = true;
             if (replacementId != null && mXmppConnectionService.allowMessageCorrection()) {
                 Message replacedMessage =
                         conversation.findMessageWithRemoteIdAndCounterpart(
@@ -1622,6 +1653,7 @@ public class MessageParser extends AbstractParser
                     }
                 }
                 if (replacedMessage != null) {
+                    replacedMamEditTargetMissing = false;
                     final boolean fingerprintsMatch =
                             replacedMessage.getFingerprint() == null
                                     || replacedMessage
@@ -1643,6 +1675,35 @@ public class MessageParser extends AbstractParser
                             query == null
                                     && replacedMessage.sameMucUser(
                                             message); // can not be checked when using mam
+                    if (query != null && query.muc() && isTypeGroupChat
+                            && fingerprintsMatch && (trueCountersMatch || occupantIdMatch)) {
+                        final var rows = mXmppConnectionService.databaseBackend.getMessagesByLocalUuids(
+                                conversation, List.of(replacedMessage.getUuid()));
+                        if (rows == null || rows.size() != 1) {
+                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.EDIT_TARGET_UNKNOWN);
+                            return;
+                        }
+                        final Message head = rows.get(0);
+                        if (head.containsArchiveCorrection(message.getServerMsgId())
+                                || head.isModerated() || head.isRetracted()) {
+                            mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(head),
+                                    MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                            return;
+                        }
+                        if (head.edited() || replacedMessage.edited()) {
+                            final long knownTime = head.latestCorrectionArchiveTime();
+                            if (archiveTimestamp == null || knownTime == 0 || archiveTimestamp == knownTime
+                                    || replacedMessage.latestCorrectionArchiveTime() != knownTime) {
+                                mamOutcome(query, mamResult, false, MamDiagnostics.Reason.EDIT_ORDER_UNKNOWN);
+                                return;
+                            }
+                            if (archiveTimestamp < knownTime) {
+                                mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(head),
+                                        MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                                return;
+                            }
+                        }
+                    }
                     final boolean duplicate = conversation.hasDuplicateMessage(message);
                     if (fingerprintsMatch
                             && (trueCountersMatch
@@ -1659,7 +1720,7 @@ public class MessageParser extends AbstractParser
                             final String uuid = replacedMessage.getUuid();
                             final boolean protectedReplacement =
                                     replacedMessage.hasProtectedTextPayload();
-                            if (!protectedReplacement) {
+                            if (!protectedReplacement && !conversation.tracksMucUnread()) {
                                 replacedMessage.setUuid(UUID.randomUUID().toString());
                             }
                             replacedMessage.setBody(message.getBody());
@@ -1668,8 +1729,9 @@ public class MessageParser extends AbstractParser
                             // we store the IDs of the replacing message. This is essentially unused
                             // today (only the fact that there are _some_ edits causes the edit icon
                             // to appear)
-                            replacedMessage.putEdited(
-                                    message.getRemoteMsgId(), message.getServerMsgId());
+                            replacedMessage.putEdited(message.getRemoteMsgId(), message.getServerMsgId(),
+                                    query != null && query.muc() && archiveTimestamp != null
+                                            ? archiveTimestamp : 0);
 
                             // we used to call
                             // `replacedMessage.setServerMsgId(message.getServerMsgId());` so during
@@ -1678,14 +1740,15 @@ public class MessageParser extends AbstractParser
                             // the serverMsgId
 
                             replacedMessage.setEncryption(message.getEncryption());
-                            if (replacedMessage.getStatus() == Message.STATUS_RECEIVED) {
+                            if (replacedMessage.getStatus() == Message.STATUS_RECEIVED
+                                    && !conversation.tracksMucUnread()) {
                                 replacedMessage.markUnread();
                             }
                             extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet);
                             if (protectedReplacement) {
                                 final boolean saved = mXmppConnectionService.replaceIncomingProtectedMessage(
                                         replacedMessage, uuid);
-                                mamOutcome(mamResult, saved);
+                                mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
                                 if (!saved) {
                                     replacedMessage.clearVerifiedProtectedBody();
                                     notify = false;
@@ -1694,7 +1757,7 @@ public class MessageParser extends AbstractParser
                                     eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                                 final boolean saved = mXmppConnectionService.updateMamMessage(replacedMessage, uuid);
                                 if (!saved) replacedMessage.setUuid(uuid);
-                                mamOutcome(mamResult, saved);
+                                mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
                             } else {
                                 mXmppConnectionService.updateMessage(replacedMessage, uuid);
                             }
@@ -1718,9 +1781,10 @@ public class MessageParser extends AbstractParser
                                 eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                             final boolean rejectedByIdentity = !fingerprintsMatch
                                     || !(trueCountersMatch || occupantIdMatch || !conversationMultiMode || mucUserMatches);
-                            mamOutcome(mamResult, rejectedByIdentity
+                            mamOutcome(query, mamResult, rejectedByIdentity
                                     || (duplicate && mXmppConnectionService.isMamMessagePersisted(
-                                            conversation.findDuplicateMessage(message))));
+                                            conversation.findDuplicateMessage(message))),
+                                    MamDiagnostics.Reason.EDIT_NOT_DURABLE);
                         }
                         Log.d(
                                 Config.LOGTAG,
@@ -1740,6 +1804,9 @@ public class MessageParser extends AbstractParser
                 // an unverified duplicate remains unknown and must not confirm recovery.
                 // Existing parser policy deliberately discards this edit; this does NOT advance MAM.
                 // A preceding checked storage failure remains sticky for this stanza only.
+                if (query != null && replacedMamEditTargetMissing) {
+                    query.noteRecoveryFailure(MamDiagnostics.Reason.EDIT_TARGET_UNKNOWN);
+                }
                 eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.noteOutcome(true);
                 return;
             }
@@ -1787,24 +1854,56 @@ public class MessageParser extends AbstractParser
                         query != null || message.getServerMsgId() != null
                                 || message.getRemoteMsgId() != null
                                 || account.getXmppConnection().isWaitingForSmCatchup();
-                if (needsDurableIdentityCheck && message.getServerMsgId() != null
-                        && (duplicate == null || (query != null && query.isDurableMucRecovery()
-                            && !message.getServerMsgId().equals(duplicate.getServerMsgId())))) {
-                    final Message archived = mXmppConnectionService.databaseBackend.getMessageWithServerMsgId(
-                            conversation, message.getServerMsgId());
-                    if (archived != null) duplicate = archived;
-                }
-                if (duplicate == null && needsDurableIdentityCheck) {
-                    if (message.getRemoteMsgId() != null) {
+                if (query != null && query.isDurableMucRecovery() && isTypeGroupChat
+                        && message.getServerMsgId() != null) {
+                    final String roomId = conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS)
+                            ? MucModerationProtocol.roomStanzaId(packet, conversation.getJid()) : null;
+                    final var candidates = mXmppConnectionService.databaseBackend.getMamMucIdentityCandidates(
+                            conversation, message.getServerMsgId(), roomId);
+                    if (candidates.size() > 1) {
+                        mamOutcome(query, mamResult, false, MamDiagnostics.Reason.SCS_ROW_ID_COLLISION);
+                        return;
+                    }
+                    if (!candidates.isEmpty()) {
+                        final Message exact = candidates.get(0);
+                        final boolean sameRoomId = roomId != null && roomId.equals(exact.getRoomStanzaId());
+                        final boolean sameArchive = message.getServerMsgId().equals(exact.getServerMsgId());
+                        final boolean liveBridge = sameRoomId && (Strings.isNullOrEmpty(exact.getServerMsgId())
+                                || roomId.equals(exact.getServerMsgId()));
+                        final boolean compatibleRemote = Strings.isNullOrEmpty(exact.getRemoteMsgId())
+                                || Strings.isNullOrEmpty(message.getRemoteMsgId())
+                                || exact.getRemoteMsgId().equals(message.getRemoteMsgId()) || sameRoomId;
+                        if (!sameArchive && !liveBridge) {
+                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.SCS_ROW_ARCHIVE_ID);
+                            return;
+                        }
+                        if (!Objects.equals(exact.getCounterpart(), message.getCounterpart())) {
+                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.SCS_ROW_SENDER);
+                            return;
+                        }
+                        if (!compatibleRemote) {
+                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.SCS_ROW_REMOTE_ID);
+                            return;
+                        }
+                        duplicate = exact;
+                        if (sameRoomId) message.setRoomStanzaId(roomId);
+                    } else if (duplicate != null || (message.getRemoteMsgId() != null
+                            && matchSameSenderRemote(conversation, message))) {
+                        // A text/time or client ID match alone cannot certify the archive identity.
+                        mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_DUPLICATE_IDENTITY);
+                        return;
+                    }
+                } else if (duplicate == null && needsDurableIdentityCheck) {
+                    if (message.getServerMsgId() != null) {
+                        duplicate = mXmppConnectionService.databaseBackend.getMessageWithServerMsgId(
+                                conversation, message.getServerMsgId());
+                    }
+                    if (duplicate == null && message.getRemoteMsgId() != null) {
                         final Message archivedCandidate =
                                 mXmppConnectionService.databaseBackend.getMessageWithRemoteMsgId(
                                         conversation, message.getRemoteMsgId());
                         if (archivedCandidate != null
-                                && archivedCandidate.getCounterpart() != null
-                                && message.getCounterpart() != null
-                                && archivedCandidate
-                                        .getCounterpart()
-                                        .equals(message.getCounterpart())) {
+                                && Objects.equals(archivedCandidate.getCounterpart(), message.getCounterpart())) {
                             duplicate = archivedCandidate;
                         }
                     }
@@ -1817,8 +1916,9 @@ public class MessageParser extends AbstractParser
                                 message.getModeratedBy(), message.getModerationReason(),
                                 message.getModeratedAt());
                         if (mamResult != null) {
-                            mamOutcome(mamResult, duplicate.isModerated()
-                                    && mXmppConnectionService.updateMamMessage(duplicate, true));
+                            mamOutcome(query, mamResult, duplicate.isModerated()
+                                    && mXmppConnectionService.updateMamMessage(duplicate, true),
+                                    MamDiagnostics.Reason.MODERATION_NOT_DURABLE);
                         }
                     }
                     if (duplicate.getRoomStanzaId() == null
@@ -1876,6 +1976,12 @@ public class MessageParser extends AbstractParser
                     if (query != null) query.diagnostics.duplicateLookup(mamDuplicateStarted);
                 }
             }
+
+            final boolean rootMucDelivery = isTypeGroupChat && conversation.tracksMucUnread();
+            final boolean newMucUnread = rootMucDelivery && message.getStatus() == Message.STATUS_RECEIVED
+                    && !message.isModerated() && !message.isRetracted()
+                    && (query == null || query.countsAsNewMucMessage(archiveTimestamp, message.getServerMsgId()));
+            if (newMucUnread) message.markUnread(); // READ belongs to the original checked SQL insert.
 
             // Persist protected incoming text before it becomes resident or visible.
             // publishInitial() switches the Message into protected mode before terminal
@@ -1947,7 +2053,13 @@ public class MessageParser extends AbstractParser
                 query.incrementActualMessageCount();
             }
 
-            if (query == null || query.isCatchup()) { // either no mam or catchup
+            if (rootMucDelivery) {
+                if (query == null && (status == Message.STATUS_SEND || status == Message.STATUS_SEND_RECEIVED)) {
+                    mXmppConnectionService.markRead(conversation);
+                    activateGracePeriod(account);
+                }
+                notify = query == null && newMucUnread;
+            } else if (query == null || query.isCatchup()) { // either no mam or catchup
                 if (status == Message.STATUS_SEND || status == Message.STATUS_SEND_RECEIVED) {
                     mXmppConnectionService.markRead(conversation);
                     if (query == null) {
@@ -1967,6 +2079,7 @@ public class MessageParser extends AbstractParser
             }
 
             if (query == null) {
+                if (newMucUnread) mXmppConnectionService.updateUnreadCountBadge();
                 extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet);
                 final long __uiTyping = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.TYPING);
                     try { mXmppConnectionService.updateConversationUi(); } finally { UiPerformanceDiagnostics.popSource(__uiTyping); }
@@ -2200,7 +2313,8 @@ public class MessageParser extends AbstractParser
                                     if (preExistingMessage != null) {
                                         preExistingMessage.setServerMsgId(serverMsgId);
                                         if (mamResult != null) {
-                                            mamOutcome(mamResult, mXmppConnectionService.updateMamMessage(preExistingMessage, true));
+                                            mamOutcome(query, mamResult, mXmppConnectionService.updateMamMessage(preExistingMessage, true),
+                                                    MamDiagnostics.Reason.CALL_RECORD_NOT_DURABLE);
                                         } else {
                                             mXmppConnectionService.updateMessage(preExistingMessage);
                                         }
@@ -2214,7 +2328,7 @@ public class MessageParser extends AbstractParser
                                     message.setBody(new RtpSessionStatus(false, 0).toString());
                                     mXmppConnectionService.restoreReplyForMessage(conversation, message);
                                     if (mamResult != null && !mXmppConnectionService.persistIncomingMamMessage(message)) {
-                                        mamOutcome(mamResult, false);
+                                        mamOutcome(query, mamResult, false, MamDiagnostics.Reason.CALL_RECORD_NOT_DURABLE);
                                         break;
                                     }
                                     c.add(message);
@@ -2232,7 +2346,8 @@ public class MessageParser extends AbstractParser
                                     }
                                     message.setTime(timestamp);
                                     if (mamResult != null) {
-                                        mamOutcome(mamResult, mXmppConnectionService.updateMamMessage(message, true));
+                                        mamOutcome(query, mamResult, mXmppConnectionService.updateMamMessage(message, true),
+                                                MamDiagnostics.Reason.CALL_RECORD_NOT_DURABLE);
                                     } else {
                                         mXmppConnectionService.updateMessage(message, true);
                                     }
@@ -2261,7 +2376,8 @@ public class MessageParser extends AbstractParser
                                     if (preExistingMessage != null) {
                                         preExistingMessage.setServerMsgId(serverMsgId);
                                         if (mamResult != null) {
-                                            mamOutcome(mamResult, mXmppConnectionService.updateMamMessage(preExistingMessage, true));
+                                            mamOutcome(query, mamResult, mXmppConnectionService.updateMamMessage(preExistingMessage, true),
+                                                    MamDiagnostics.Reason.CALL_RECORD_NOT_DURABLE);
                                         } else {
                                             mXmppConnectionService.updateMessage(preExistingMessage);
                                         }
@@ -2275,7 +2391,7 @@ public class MessageParser extends AbstractParser
                                     message.setBody(new RtpSessionStatus(true, 0).toString());
                                     mXmppConnectionService.restoreReplyForMessage(conversation, message);
                                     if (mamResult != null && !mXmppConnectionService.persistIncomingMamMessage(message)) {
-                                        mamOutcome(mamResult, false);
+                                        mamOutcome(query, mamResult, false, MamDiagnostics.Reason.CALL_RECORD_NOT_DURABLE);
                                         break;
                                     }
                                     if (query.getPagingOrder() == MessageArchiveService.PagingOrder.REVERSE) {
@@ -2368,10 +2484,38 @@ public class MessageParser extends AbstractParser
                 }
                 mamResult.close();
             }
-            if (query != null) query.diagnostics.parsed(mamParseStarted);
+            if (query != null) {
+                query.recoveryResultFinished();
+                query.diagnostics.parsed(mamParseStarted);
+            }
         }
 
         } finally { UiPerformanceDiagnostics.popSource(__uiSource); }
+    }
+
+    private static Long archiveDelayTime(Element result) {
+        final Element forwarded = result.findChild("forwarded", Namespace.FORWARD);
+        final Element delay = forwarded == null ? null : forwarded.findChild("delay", "urn:xmpp:delay");
+        final String stamp = delay == null ? null : delay.getAttribute("stamp");
+        if (stamp == null) return null;
+        try {
+            return AbstractParser.getTimestamp(stamp);
+        } catch (java.text.ParseException | RuntimeException invalid) {
+            return null;
+        }
+    }
+
+    private boolean matchSameSenderRemote(Conversation conversation, Message message) {
+        final Message stored = mXmppConnectionService.databaseBackend.getMessageWithRemoteMsgId(
+                conversation, message.getRemoteMsgId());
+        return stored != null && Objects.equals(stored.getCounterpart(), message.getCounterpart());
+    }
+
+    private static void mamOutcome(MessageArchiveService.Query query,
+            eu.siacs.conversations.services.MamPersistenceBarrier.Result result,
+            boolean durable, MamDiagnostics.Reason failure) {
+        if (!durable && query != null) query.noteRecoveryFailure(failure);
+        mamOutcome(result, durable);
     }
 
     private static void mamOutcome(
@@ -2406,15 +2550,16 @@ public class MessageParser extends AbstractParser
                 || ("markable".equals(child.getName()) && "urn:xmpp:chat-markers:0".equals(child.getNamespace())));
     }
 
-    private void acknowledgeMamReflection(
+    private void acknowledgeMamReflection(final MessageArchiveService.Query query,
             final eu.siacs.conversations.services.MamPersistenceBarrier.Result result,
             final Message message) {
         if (result == null) return;
         // Legacy markMessage is void internally. A checked retry of the update plus a durable
         // row/payload check prevents an unsaved echo being accepted as a complete duplicate.
-        mamOutcome(result, message != null
-                && mXmppConnectionService.updateMamMessage(message, true)
-                && mXmppConnectionService.isMamMessagePersisted(message));
+        mamOutcome(query, result, message != null
+                && mXmppConnectionService.updateMamMessage(message, false)
+                && mXmppConnectionService.isMamMessagePersisted(message),
+                MamDiagnostics.Reason.REFLECTION_NOT_DURABLE);
     }
 
     private void processReceived(

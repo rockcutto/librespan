@@ -15,12 +15,22 @@ public final class MamDiagnostics {
     public static final String TAG = "LibreSpanMAM";
     public enum Reason {
         NEXT, COMPLETE, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
+        TIMEOUT_NO_RESULT, TIMEOUT_AWAITING_FIN, TIMEOUT_LOCAL_PROCESSING, SERVER_WAIT, GAP_COVERED, OLDER_RANGE_COVERED,
+        GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND,
         RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
         RESULT_REJECTED, RESULT_UNACKNOWLEDGED, RESULT_IN_FLIGHT, PARSER_FAILURE,
         SQL_INSERT_REJECTED, SQL_WRITE_FAILED, SQL_DUPLICATE_UPDATE, DUPLICATE_NOT_DURABLE,
         SCS_UNAVAILABLE, SCS_REPLAY_BODY, SCS_METADATA_REJECTED, SCS_METADATA_WRITE,
         SCS_STORE_BEGIN, SCS_STORE_WRITE, SCS_PUBLICATION_COMMIT, SCS_PAYLOAD_VERIFY,
         SCS_RESERVATION_REJECTED, SCS_RESERVATION_WRITE, SCS_JOURNAL_CONFLICT,
+        SCS_REPLAY_INELIGIBLE, SCS_ROW_MISSING, SCS_ROW_OWNER, SCS_ROW_ARCHIVE_ID,
+        SCS_ROW_REMOTE_ID, SCS_ROW_SENDER, SCS_ROW_CRYPTO, SCS_ROW_EDITED,
+        SCS_ROW_RETIRED, SCS_ROW_CLASSIFICATION, SCS_ROW_MODE, SCS_ROW_REFERENCE,
+        SCS_ROW_JOURNAL, SCS_ROW_ID_COLLISION, MUC_DUPLICATE_IDENTITY,
+        MODERATION_NOT_DURABLE, RETRACTION_NOT_DURABLE, RETRACTION_INVALID,
+        RETRACTION_ID_CONFLICT, RETRACTION_CAPACITY, RETRACTION_WRITE, REFLECTION_NOT_DURABLE,
+        OMEMO_RESULT_UNAVAILABLE, EDIT_NOT_DURABLE, EDIT_TARGET_UNKNOWN, EDIT_ORDER_UNKNOWN,
+        CALL_RECORD_NOT_DURABLE,
         SCS_STORE_UNRESOLVED, SCS_REPLAY_MISMATCH, SCS_JOURNAL_CLEANUP, SCS_JOURNAL_FINALIZE,
         OMEMO_VAULT, OMEMO_PERSISTENCE
     }
@@ -45,15 +55,15 @@ public final class MamDiagnostics {
         if (BuildConfig.DEBUG) Log.d(TAG, "event=" + event + " t_us=" + now() / 1000);
     }
 
-    static RecoveryTrace recoveryTrace(Conversation room) {
-        if (!BuildConfig.DEBUG) return new RecoveryTrace(0, 0);
+    static RecoveryTrace recoveryTrace(Conversation room, boolean reconnectGap) {
+        if (!BuildConfig.DEBUG) return new RecoveryTrace(0, 0, reconnectGap);
         synchronized (RECOVERY_ROOMS) {
             return new RecoveryTrace(RECOVERY_ROOMS.computeIfAbsent(room, ignored -> IDS.incrementAndGet()),
-                    IDS.incrementAndGet());
+                    IDS.incrementAndGet(), reconnectGap);
         }
     }
 
-    record RecoveryTrace(long room, long pass) {
+    record RecoveryTrace(long room, long pass, boolean reconnectGap) {
         void start(long savedPages, boolean recent) {
             log("event=START saved_pages=" + savedPages + " recent_first=" + recent);
         }
@@ -62,8 +72,20 @@ public final class MamDiagnostics {
             log("event=PAGE phase=" + reason + " results=" + results + " saved_pages=" + savedPages);
         }
 
-        void stop(Reason reason, boolean complete) {
-            log("event=STOP reason=" + reason + " complete=" + complete);
+        void stop(Reason reason, boolean complete, Reason terminalReason) {
+            final String event = reconnectGap ? "GAP_STOP" : "STOP";
+            final String status = reconnectGap ? " covered=" : " complete=";
+            log("event=" + event + " reason=" + reason + status + complete
+                    + (terminalReason == null ? "" : " terminal=" + terminalReason));
+        }
+
+        void deadline(Reason reason, int admitted, int processing, long localMillis) {
+            log("event=DEADLINE reason=" + reason + " admitted=" + admitted
+                    + " processing=" + processing + " local_ms=" + localMillis);
+        }
+
+        void retry(Reason reason, int attempt) {
+            log("event=RETRY reason=" + reason + " attempt=" + attempt);
         }
 
         void previewStop(Reason reason) {
@@ -80,7 +102,8 @@ public final class MamDiagnostics {
 
         private void log(String event) {
             if (!BuildConfig.DEBUG) return;
-            final String line = "t_us=" + now() / 1000 + " room=" + room + " pass=" + pass + " " + event;
+            final String line = "t_us=" + now() / 1000 + " room=" + room + " pass=" + pass + " " + event
+                    + (reconnectGap ? " range=gap" : "");
             synchronized (RECOVERY_HISTORY) {
                 if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
                 RECOVERY_HISTORY.addLast(line);

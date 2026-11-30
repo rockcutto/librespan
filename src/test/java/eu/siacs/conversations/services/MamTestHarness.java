@@ -182,6 +182,9 @@ final class MamTestHarness {
     static class RecordingService extends TestService {
         final Map<String, Message> rows = new LinkedHashMap<>();
         final Set<String> simulatedCommitted = new HashSet<>();
+        final Map<String, Boolean> readAtInsert = new LinkedHashMap<>();
+        @Override public void updateUnreadCountBadge() {}
+
         int calls, writes, failureAt = -1, failures, updates;
         boolean zeroConversationWrite, failMessageUpdate, unknownHistoryProbe, throwHistoryProbe;
         Runnable duringHistoryProbe;
@@ -192,6 +195,11 @@ final class MamTestHarness {
         NotificationService notificationOverride;
         Consumer<Consumer<Iq>> duringMamSend;
         final List<Runnable> mamFinTimeouts = new ArrayList<>();
+        final List<Runnable> mamRecoveryTasks = new ArrayList<>();
+        @Override java.util.concurrent.ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
+            mamRecoveryTasks.add(task);
+            return null;
+        }
         final List<Runnable> heldRecoveryWrites = new ArrayList<>();
         boolean holdRecoveryWrites;
 
@@ -235,6 +243,7 @@ final class MamTestHarness {
                 if (throwWrite) throw new IllegalStateException("injected DB exception");
                 return false;
             }
+            readAtInsert.put(m.getServerMsgId(), m.isRead());
             rows.put(m.getServerMsgId(), m); simulatedCommitted.add(m.getUuid()); writes++; return true;
         }
         @Override public Conversation find(Account a, Jid j, Jid counterpart) { return room; }
