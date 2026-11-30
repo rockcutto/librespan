@@ -238,6 +238,21 @@ public class MucBootstrapCoordinatorTest {
         assertEquals(MucBootstrapCoordinator.Reason.STALE, f.result().reason);
         assertEquals(0, f.ownerSets()); assertEquals(0, f.memberSets()); assertTrue(f.service.messages.isEmpty());
     }
+    @Test public void serviceShutdownCancelsJoinAndIgnoresLateCreationPresence() throws Exception {
+        final var f = new Fixture();
+        f.start(List.of(TARGET));
+        final var reply = f.self(true, true, "owner");
+        f.service.stopMucAndMamForShutdown();
+        f.parser().parseConferencePresence(reply, f.account);
+        f.overall().fire();
+        f.terminal();
+
+        assertEquals(MucBootstrapCoordinator.Reason.STALE, f.result().reason);
+        assertTrue(f.overall().isCancelled());
+        assertFalse(f.room().getMucOptions().getJoinAttempt().isPending());
+        assertEquals(1, f.service.iqs.size());
+        assertTrue(f.service.messages.isEmpty());
+    }
     @Test public void disconnectAfterMembershipWriteNeverInvitesOrRetries() throws Exception {
         Fixture f = new Fixture(); f.setup(List.of(TARGET)); int set = f.lists(5, TARGET, "none");
         f.disconnect(); f.reply(set, f.ok()); f.terminal();

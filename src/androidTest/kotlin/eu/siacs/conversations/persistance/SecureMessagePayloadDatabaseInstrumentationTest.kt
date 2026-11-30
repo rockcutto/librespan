@@ -424,6 +424,56 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertTrue(databaseBackend.getMessageWithServerMsgId(room, "unread-archive").isRead)
     }
 
+    @Test
+    fun historicalArchiveLinkPreservesProtectedRevisionAndUnreadState() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val store = RuntimeSecureContentStore(context, registeredRegistry(room.account.uuid))
+        publishStoreObject(store, account, row.uuid, journal.contentId, "current revision".toByteArray())
+        val repository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        assertNull(repository.retryInitialFromMam(mamReplay(room, "current revision"), row.uuid))
+        val current = databaseBackend.findSecureMessagePayloadReference(account, row.uuid)
+            ?: error("Missing protected reference")
+        val db = databaseBackend.writableDatabase
+        db.execSQL(
+            "UPDATE messages SET serverMsgId=NULL, roomStanzaId=?, remoteMsgId=?, read=0, edited=? WHERE uuid=?",
+            arrayOf("room-stanza", "client", """[{"edited_id":"edit","server_msg_id":"revision"}]""", row.uuid),
+        )
+        val historical = databaseBackend.getMessageWithRoomStanzaId(room, "room-stanza")
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, historical, "archive", "room-stanza"))
+        assertFalse(databaseBackend.linkHistoricalMamIdentity(room, historical, "other-archive", "room-stanza"))
+        val reloaded = databaseBackend.getMessageWithServerMsgId(room, "archive")
+        assertEquals(row.uuid, reloaded.uuid)
+        assertEquals("room-stanza", reloaded.roomStanzaId)
+        assertEquals("client", reloaded.remoteMsgId)
+        assertTrue(reloaded.containsArchiveCorrection("revision"))
+        assertFalse(reloaded.isRead)
+        assertFalse(reloaded.isDeleted)
+        assertEquals("", reloaded.body)
+        assertEquals(current, databaseBackend.findSecureMessagePayloadReference(account, row.uuid))
+        assertEquals(SecureMessagePayloadMode.PROTECTED, databaseBackend.getSecureMessagePayloadMode(account, row.uuid))
+        reloaded.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+        assertTrue(repository.hydrate(reloaded))
+        assertEquals("current revision", reloaded.body)
+    }
+
+    @Test
+    fun historicalRoomLinkDoesNotChangePendingPublication() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, row, "archive", "room-stanza"))
+        assertEquals(row.uuid, databaseBackend.getMessageWithRoomStanzaId(room, "room-stanza").uuid)
+        assertEquals(SecureMessagePayloadMode.PENDING, databaseBackend.getSecureMessagePayloadMode(account, row.uuid))
+        assertEquals(journal, databaseBackend.getSecureMessagePayloadPublications(account, row.uuid).single())
+        assertNull(databaseBackend.findSecureMessagePayloadReference(account, row.uuid))
+    }
+
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):
         Triple<Conversation, Message, SecureMessagePayloadPublicationRecord> {
         val account = Account(Jid.of("owner@example"), "")

@@ -89,6 +89,16 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
         return candidate != null && sender.equals(candidate.getCounterpart()) ? List.of(candidate) : List.of();
     }
 
+    default List<Message> getHistoricalMamClientIdCandidates(Conversation room, String clientId,
+            String alternateId, Jid sender, String occupantId) {
+        return getMamMucClientIdCandidates(room, clientId, sender);
+    }
+
+    /** Adds missing identity columns after the archive reader proves their relationship. */
+    default boolean linkHistoricalMamIdentity(Conversation room, Message stored, String archiveId, String roomId) {
+        return false;
+    }
+
     default boolean linkMamRoomStanzaId(Conversation room, Message stored, String roomStanzaId) {
         return false;
     }

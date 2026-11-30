@@ -83,6 +83,23 @@ final class MamTestHarness {
             @Override public boolean linkMamRoomStanzaId(Conversation c, Message stored, String roomId) {
                 return updateMessage(stored, false);
             }
+            @Override public boolean linkHistoricalMamIdentity(Conversation c, Message stored, String archiveId, String roomId) {
+                return updateMessage(stored, false);
+            }
+            @Override public List<Message> getHistoricalMamClientIdCandidates(
+                    Conversation c, String id, String alternate, Jid sender, String occupant) {
+                return service.rows.values().stream().filter(m -> !m.isPrivateMessage()
+                        && c.getUuid().equals(m.getConversationUuid())
+                        && m.getRemoteMsgId() != null
+                        && (m.getRemoteMsgId().equals(id) || m.getRemoteMsgId().equals(alternate))
+                        && (sender.equals(m.getCounterpart()) || (occupant != null && occupant.equals(m.getOccupantId()))))
+                        .limit(3).toList();
+            }
+            @Override public Message getMessageWithRoomStanzaId(Conversation c, String id) {
+                final var rows = service.rows.values().stream().filter(m -> id.equals(m.getRoomStanzaId())
+                        && c.getUuid().equals(m.getConversationUuid())).limit(2).toList();
+                return rows.size() == 1 ? rows.get(0) : null;
+            }
             @Override public ArrayList<Message> getMessages(Conversation c, int limit) {
                 service.historyProbeReads++;
                 if (service.throwHistoryProbe) throw new IllegalStateException("injected history probe failure");
@@ -101,7 +118,11 @@ final class MamTestHarness {
                 return page;
             }
             @Override public boolean createProtectedTextMessage(Message m, String accountUuid) { return !service.dropProtectedMetadata; }
-            @Override public Message getMessageWithServerMsgId(Conversation c, String id) { return service.rows.get(id); }
+            @Override public Message getMessageWithServerMsgId(Conversation c, String id) {
+                return service.rows.values().stream()
+                        .filter(m -> id.equals(m.getServerMsgId()) && c.getUuid().equals(m.getConversationUuid()))
+                        .findFirst().orElse(null);
+            }
             @Override public Message getMessageWithRemoteMsgId(Conversation c, String id) {
                 return service.rows.values().stream().filter(m -> id.equals(m.getRemoteMsgId())).findFirst().orElse(null);
             }
@@ -134,6 +155,7 @@ final class MamTestHarness {
         var info = disco.addChild("query", Namespace.DISCO_INFO);
         info.addChild("feature").setAttribute("var", MAM);
         info.addChild("feature").setAttribute("var", Namespace.STANZA_IDS);
+        if (service.advertiseOccupantId) info.addChild("feature").setAttribute("var", Namespace.OCCUPANT_ID);
         service.iqs.get(service.iqs.size() - 1).accept(disco);
         f.selfPresence(); drain();
     }
@@ -190,6 +212,7 @@ final class MamTestHarness {
 
         int calls, writes, failureAt = -1, failures, updates;
         boolean zeroConversationWrite, failMessageUpdate, unknownHistoryProbe, throwHistoryProbe;
+        boolean advertiseOccupantId;
         Runnable duringHistoryProbe;
         int historyProbeReads, historyPageReads;
         final List<Message> localHistoryPage = new ArrayList<>();
@@ -199,11 +222,14 @@ final class MamTestHarness {
         Consumer<Consumer<Iq>> duringMamSend;
         MamDiagnostics.Transport rejectRecoveryTransport;
         boolean holdRecoveryTransportWrite;
+        boolean rejectRecoveryTimers;
+        boolean rejectLegacyFinTimer;
         final List<Runnable> mamFinTimeouts = new ArrayList<>();
         final List<Runnable> mamRecoveryTasks = new ArrayList<>();
         @Override java.util.concurrent.ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
+            if (rejectRecoveryTimers) return null;
             mamRecoveryTasks.add(task);
-            return null;
+            return new MucJoinReliabilityTest.Deadline(task);
         }
         final List<Runnable> heldRecoveryWrites = new ArrayList<>();
         boolean holdRecoveryWrites;
@@ -213,8 +239,9 @@ final class MamTestHarness {
             else super.dispatchMucRecoveryWrite(work);
         }
         @Override java.util.concurrent.ScheduledFuture<?> scheduleMamFinTimeout(Runnable timeout) {
+            if (rejectLegacyFinTimer) return null;
             mamFinTimeouts.add(timeout);
-            return null; // Controlled clock: tests invoke the captured deadline explicitly.
+            return new MucJoinReliabilityTest.Deadline(timeout);
         }
         SecureMessageTextRepository failingRepository;
         @Override boolean writeMucRecoveryAnchorRow(Conversation.AttributeWrite c) {

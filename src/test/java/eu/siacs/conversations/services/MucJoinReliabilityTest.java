@@ -520,7 +520,7 @@ public class MucJoinReliabilityTest {
             return deadline;
         }
     }
-    private static final class Deadline implements ScheduledFuture<Object> {
+    static final class Deadline implements ScheduledFuture<Object> {
         final Runnable task;
         boolean cancelled;
         Deadline(Runnable task) { this.task = task; }

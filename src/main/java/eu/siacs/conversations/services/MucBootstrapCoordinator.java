@@ -146,6 +146,17 @@ public final class MucBootstrapCoordinator {
         });
     }
 
+    void joinNotAdmitted(Conversation room) {
+        final Request request = active.get(room.getUuid());
+        if (request != null) request.dispatch(() -> {
+            if (request.phase == Phase.START) request.finish(Reason.STALE);
+        });
+    }
+
+    void stopForServiceShutdown() {
+        for (Request request : active.values()) request.finish(Reason.STALE);
+    }
+
     void unavailable(Account account) {
         epochs.put(account.getUuid(), new Object());
         for (Request request : active.values()) if (request.account == account) {
@@ -194,7 +205,7 @@ public final class MucBootstrapCoordinator {
             dispatch(() -> finish(Reason.CANCELLED));
         }
         boolean current() {
-            return !invalidated.get() && epoch == epochs.get(account.getUuid())
+            return !service.isShuttingDown() && !invalidated.get() && epoch == epochs.get(account.getUuid())
                     && account.getStatus() == Account.State.ONLINE && connection != null
                     && account.getXmppConnection() == connection && accountJid.equals(account.getJid())
                     && roomJid.equals(room.getJid().asBareJid()) && room.getAccount() == account
@@ -342,6 +353,10 @@ public final class MucBootstrapCoordinator {
         }
         void dispatch(Runnable work) {
             if (isDone()) return;
+            if (service.isShuttingDown()) {
+                finish(Reason.STALE);
+                return;
+            }
             try { service.executeMucAffiliationPreflight(work); }
             catch (RejectedExecutionException closed) { finish(Reason.STALE); }
         }

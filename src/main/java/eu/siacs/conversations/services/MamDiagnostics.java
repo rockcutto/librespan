@@ -18,7 +18,7 @@ public final class MamDiagnostics {
         TIMEOUT_NO_RESULT, TIMEOUT_AWAITING_FIN, TIMEOUT_LOCAL_PROCESSING, SERVER_WAIT, GAP_COVERED, OLDER_RANGE_COVERED,
         GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED,
-        TRANSPORT_WRITE_PENDING, RESULT_REJECTED_BY_CLIENT,
+        TRANSPORT_WRITE_PENDING, RESULT_REJECTED_BY_CLIENT, SCHEDULER_REJECTED, SERVICE_SHUTDOWN,
         RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
         RESULT_REJECTED, RESULT_UNACKNOWLEDGED, RESULT_IN_FLIGHT, PARSER_FAILURE,
         SQL_INSERT_REJECTED, SQL_WRITE_FAILED, SQL_DUPLICATE_UPDATE, DUPLICATE_NOT_DURABLE,
@@ -47,6 +47,20 @@ public final class MamDiagnostics {
         RESULT_MEMBERSHIP_CHANGED, RESULT_PAGE_CLOSED, IQ_WRONG_SENDER, IQ_WRONG_GENERATION,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED
     }
+
+    public enum IdentityIssue {
+        NO_LOCAL_SERVER_IDS, MISSING_INCOMING_ROOM_ID, MISSING_LOCAL_ROOM_ID, NO_COMMON_SERVER_ID,
+        OCCUPANT_CONFLICT, MULTIPLE_CANDIDATES, RESIDENT_ONLY
+    }
+
+    public enum HistoricalRow { RECEIVED, OWN, CARBON, RETRACTED, MODERATED, DELETED }
+    public enum HistoricalStorage { LEGACY, PENDING, PROTECTED, UNAVAILABLE, UNKNOWN }
+
+    public record HistoricalIdentity(IdentityIssue issue, boolean incomingArchive, boolean incomingRoom,
+            boolean incomingOrigin, boolean incomingStanzaId, boolean localServer, boolean localRoom,
+            boolean sameArchive, boolean sameRoom, boolean sameNick, boolean incomingOccupant,
+            boolean localOccupant, boolean sameOccupant, HistoricalRow row, boolean edited,
+            HistoricalStorage storage) {}
 
     public enum Event { DEFERRED, STALE, UNSOLICITED, SPLIT, RETRY, JOIN_CONFIRMED, RECOVERY_RETRY }
     private static final AtomicLong IDS = new AtomicLong();
@@ -95,6 +109,17 @@ public final class MamDiagnostics {
 
         void transport(Transport stage, long attempt) {
             log("event=TRANSPORT stage=" + stage + " io=" + attempt);
+        }
+
+        void historicalIdentity(long attempt, HistoricalIdentity facts) {
+            log("event=HISTORICAL_IDENTITY io=" + attempt + " issue=" + facts.issue()
+                    + " in_archive=" + facts.incomingArchive() + " in_room=" + facts.incomingRoom()
+                    + " in_origin=" + facts.incomingOrigin() + " in_stanza=" + facts.incomingStanzaId()
+                    + " local_server=" + facts.localServer() + " local_room=" + facts.localRoom()
+                    + " archive_match=" + facts.sameArchive() + " room_match=" + facts.sameRoom()
+                    + " nick_match=" + facts.sameNick() + " in_occupant=" + facts.incomingOccupant()
+                    + " local_occupant=" + facts.localOccupant() + " occupant_match=" + facts.sameOccupant()
+                    + " row=" + facts.row() + " edited=" + facts.edited() + " scs=" + facts.storage());
         }
 
         void deadline(Reason reason, int admitted, int processing, long localMillis) {

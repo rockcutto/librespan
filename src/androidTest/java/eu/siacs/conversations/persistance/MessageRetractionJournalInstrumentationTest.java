@@ -280,4 +280,26 @@ public class MessageRetractionJournalInstrumentationTest {
         assertEquals(1, backend.getUnverifiedMucRetractions(room, "room-id-123").size());
         assertEquals("occupant-1", backend.getUnverifiedMucRetractions(room, "room-id-123").get(0).senderOccupantId);
     }
+
+    @Test
+    public void aWaitingRetractionCanBeVerifiedAfterHistoricalRoomIdIsBound() {
+        final var before = insertOriginal();
+        db.execSQL("UPDATE conversations SET mode=? WHERE uuid=?",
+                new Object[]{Conversation.MODE_MULTI, room.getUuid()});
+        db.execSQL("UPDATE messages SET serverMsgId=?,roomStanzaId=NULL WHERE uuid=?",
+                new String[]{"room-id-123", before.getUuid()});
+        assertTrue(record("request-before-link", "room-id-123", ALICE));
+        assertFalse(backend.verifyUnverifiedMucRetraction(room, "request-before-link"));
+
+        final var candidate = backend.getMessageWithServerMsgId(room, "room-id-123");
+        assertTrue(backend.linkHistoricalMamIdentity(room, candidate, "real-archive-id", "room-id-123"));
+        assertTrue(backend.verifyUnverifiedMucRetraction(room, "request-before-link"));
+        assertTrue(backend.hasVerifiedMucRetractionForRoomStanzaId(room, "room-id-123"));
+        assertFalse(backend.linkHistoricalMamIdentity(room, candidate, "real-archive-id", "room-id-123"));
+        final var after = backend.getMessageWithRoomStanzaId(room, "room-id-123");
+        assertEquals(before.getUuid(), after.getUuid());
+        assertTrue(after.isRetracted());
+        assertEquals("", after.getBody());
+        assertEquals("room-id-123", after.getServerMsgId());
+    }
 }

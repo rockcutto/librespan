@@ -3854,6 +3854,60 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
+    public List<Message> getHistoricalMamClientIdCandidates(Conversation room, String clientId,
+            String alternateId, Jid sender, String occupantId) {
+        final List<Message> candidates = new ArrayList<>();
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+                Message.CONVERSATION + "=?1 AND (" + Message.REMOTE_MSG_ID + "=nullif(?2,'') OR "
+                        + Message.REMOTE_MSG_ID + "=nullif(?3,'')) AND (" + Message.COUNTERPART + "=?4 OR "
+                        + Message.OCCUPANT_ID + "=nullif(?5,'')) AND "
+                        + Message.TYPE + " NOT IN (" + Message.TYPE_PRIVATE + "," + Message.TYPE_PRIVATE_FILE + ")",
+                new String[]{room.getUuid(), Strings.nullToEmpty(clientId), Strings.nullToEmpty(alternateId),
+                        sender.toString(), Strings.nullToEmpty(occupantId)}, null, null, null, "3")) {
+            while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
+        }
+        return candidates;
+    }
+
+    @Override
+    public boolean linkHistoricalMamIdentity(Conversation room, Message stored, String archiveId, String roomId) {
+        if (Strings.isNullOrEmpty(archiveId) || Strings.isNullOrEmpty(roomId) || stored.getCounterpart() == null) {
+            return false;
+        }
+        final String previousArchive = Strings.nullToEmpty(stored.getServerMsgId());
+        final String previousRoom = Strings.nullToEmpty(stored.getRoomStanzaId());
+        final String[] args = {stored.getUuid(), room.getUuid(), room.getAccount().getUuid(),
+                previousArchive, previousRoom, stored.getCounterpart().toString(),
+                Strings.nullToEmpty(stored.getRemoteMsgId()), Strings.nullToEmpty(stored.getOccupantId()),
+                archiveId, roomId};
+        try (final var statement = diagnosticWritable().compileStatement(historicalMamIdentitySql())) {
+            for (int i = 0; i < args.length; i++) statement.bindString(i + 1, args[i]);
+            return statement.executeUpdateDelete() == 1;
+        }
+    }
+
+    static String historicalMamIdentitySql() {
+        return "UPDATE messages SET serverMsgId=coalesce(nullif(serverMsgId,''),?9),"
+                + " roomStanzaId=coalesce(nullif(roomStanzaId,''),?10) WHERE " + historicalMamIdentitySelection();
+    }
+
+    private static String historicalMamIdentitySelection() {
+        return "uuid=?1 AND conversationUuid=?2 AND nullif(serverMsgId,'') IS nullif(?4,'')"
+                + " AND nullif(roomStanzaId,'') IS nullif(?5,'') AND counterpart=?6"
+                + " AND nullif(remoteMsgId,'') IS nullif(?7,'') AND nullif(occupantId,'') IS nullif(?8,'')"
+                // Require both a missing field and a server identity already present in this row.
+                + " AND (nullif(serverMsgId,'') IS NULL OR nullif(roomStanzaId,'') IS NULL)"
+                + " AND (roomStanzaId=?10 OR (nullif(roomStanzaId,'') IS NULL"
+                + " AND serverMsgId IN (?9,?10)))"
+                + " AND type NOT IN (" + Message.TYPE_PRIVATE + "," + Message.TYPE_PRIVATE_FILE + ")"
+                + " AND coalesce(deleted,0)=0 AND retracted=0 AND moderated=0"
+                + " AND EXISTS (SELECT 1 FROM conversations c WHERE c.uuid=?2 AND c.accountUuid=?3"
+                + " AND c.mode=" + Conversation.MODE_MULTI + ")"
+                + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=?2"
+                + " AND other.uuid<>?1 AND (other.serverMsgId IN (?9,?10) OR other.roomStanzaId=?10))";
+    }
+
+    @Override
     public boolean linkMamRoomStanzaId(Conversation room, Message stored, String roomStanzaId) {
         if (stored.getCounterpart() == null || stored.getServerMsgId() == null) return false;
         final ContentValues values = new ContentValues();

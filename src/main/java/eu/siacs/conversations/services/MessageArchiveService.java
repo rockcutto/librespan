@@ -103,6 +103,14 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         this.mXmppConnectionService = service;
     }
 
+    void stopForServiceShutdown() {
+        final List<Query> active;
+        synchronized (queries) {
+            active = new ArrayList<>(queries);
+        }
+        for (Query query : active) finishTerminalQuery(query, false);
+    }
+
     void cancelQueriesForReconnect(final Account account) {
         final List<Query> interrupted = new ArrayList<>();
         synchronized (this.queries) {
@@ -132,6 +140,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void catchup(final Account account) {
+        if (mXmppConnectionService.isShuttingDown()) return;
         cancelQueriesForReconnect(account);
         final MamReference durableReceived = mXmppConnectionService.databaseBackend.getLastMessageReceived(account);
         MamReference mamReference = MamReference.max(
@@ -168,6 +177,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 : MamNotificationDelivery.SILENT_UNSEEN;
         query.notificationGeneration = mXmppConnectionService.getNotificationService().notificationGeneration();
         synchronized (this.queries) {
+            if (mXmppConnectionService.isShuttingDown()) return;
             this.queries.add(query);
         }
         this.execute(query);
@@ -323,7 +333,8 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             return;
         }
         synchronized (queries) {
-            if (queries.stream().noneMatch(active -> active.conversation == room)) queries.add(query);
+            if (!mXmppConnectionService.isShuttingDown()
+                    && queries.stream().noneMatch(active -> active.conversation == room)) queries.add(query);
         }
         if (!isQueryActive(query)) {
             completed.accept(XmppConnectionService.HistoryActionResult.RECOVERY_INCOMPLETE);
@@ -427,6 +438,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
         synchronized (this.queries) {
             // Build outside the registry lock: constructors may acquire Conversation.
+            if (mXmppConnectionService.isShuttingDown()) return null;
             if (conversation.getMode() == Conversation.MODE_MULTI) {
                 for (Query active : queries) if (active.conversation == conversation) return null;
             }
@@ -484,6 +496,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void execute(final Query query) {
+        if (mXmppConnectionService.isShuttingDown()) return;
         synchronized (this.queries) {
             if (!this.queries.contains(query)) return;
         }
@@ -511,6 +524,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             final Iq packet = this.mXmppConnectionService.getIqGenerator().queryMessageArchiveManagement(query);
             query.diagnostics.sent(query.getPagingOrder() == PagingOrder.REVERSE, query.getRequestedPageSize());
             final java.util.function.Consumer<Iq> callback = p -> {
+                if (mXmppConnectionService.isShuttingDown()) return;
                 if (query.recovery != null && !query.recovery.ownsTransport(account)) {
                     query.observeTransport(MamDiagnostics.Transport.IQ_WRONG_GENERATION);
                     return;
@@ -557,13 +571,13 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                         query.recoveryActivity.acknowledged(android.os.SystemClock.elapsedRealtime());
                         return;
                     }
-                    query.finTimeout = mXmppConnectionService.scheduleMamFinTimeout(() -> {
-                        if (query.recovery != null && !query.recoveryFin.compareAndSet(false, true)) return;
+                    if (!isQueryActive(query)) return;
+                    if (!installFinTimeout(query, mXmppConnectionService.scheduleMamFinTimeout(() -> {
                         query.diagnosticReason = MamDiagnostics.Reason.TIMEOUT;
                         finishTerminalQuery(query, false);
-                    });
-                    synchronized (this.queries) {
-                        if (!queries.contains(query) && query.finTimeout != null) query.finTimeout.cancel(false);
+                    }))) {
+                        query.diagnosticReason = MamDiagnostics.Reason.SCHEDULER_REJECTED;
+                        finishTerminalQuery(query, false);
                     }
                 } else if (p.getType() == Iq.Type.ERROR && query.recovery != null
                         && "item-not-found".equals(p.getErrorCondition())) {
@@ -590,6 +604,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     finishTerminalQuery(query, false);
                 }
             };
+            if (mXmppConnectionService.isShuttingDown()) return;
             if (query.recovery == null) {
                 mXmppConnectionService.sendIqPacket(account, packet, callback);
             } else {
@@ -602,20 +617,26 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 if (!queued) {
                     stopRecoveryBeforeFin(query, query.transportFailure);
                 } else if (!query.recoveryWritten && !query.recoveryFin.get() && isQueryActive(query)) {
-                    query.writeDeadline = mXmppConnectionService.scheduleMamRecoveryTask(() -> {
+                    final var writeDeadline = mXmppConnectionService.scheduleMamRecoveryTask(() -> {
                         synchronized (query) {
                             if (query.recoveryWritten || !query.recoveryFin.compareAndSet(false, true)) return;
                             query.diagnosticReason = MamDiagnostics.Reason.TRANSPORT_WRITE_PENDING;
                         }
                         if (isQueryActive(query)) finishTerminalQuery(query, false);
                     }, RECOVERY_IDLE_MS);
+                    query.writeDeadline = writeDeadline;
+                    if (query.recoveryWritten || query.recoveryFin.get() || !isQueryActive(query)) {
+                        if (writeDeadline != null) writeDeadline.cancel(false);
+                    } else if (writeDeadline == null) {
+                        stopRecoveryBeforeFin(query, MamDiagnostics.Reason.SCHEDULER_REJECTED);
+                    }
                 }
                 if (!isQueryActive(query) || query.recoveryFin.get()) cancelRecoveryIq(query);
             }
         } else {
             query.diagnostics.event(MamDiagnostics.Event.DEFERRED);
             synchronized (this.pendingQueries) {
-                this.pendingQueries.add(query);
+                if (!mXmppConnectionService.isShuttingDown()) this.pendingQueries.add(query);
             }
         }
     }
@@ -628,8 +649,12 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             case TRANSPORT_WRITER_REJECTED -> page.transportFailure = MamDiagnostics.Reason.TRANSPORT_WRITER_REJECTED;
             case TRANSPORT_WRITE_FAILED -> {
                 page.transportFailure = MamDiagnostics.Reason.TRANSPORT_WRITE_FAILED;
-                mXmppConnectionService.scheduleMamRecoveryTask(
-                        () -> stopRecoveryBeforeFin(page, MamDiagnostics.Reason.TRANSPORT_WRITE_FAILED), 0);
+                if (mXmppConnectionService.scheduleMamRecoveryTask(
+                        () -> stopRecoveryBeforeFin(page, MamDiagnostics.Reason.TRANSPORT_WRITE_FAILED), 0) == null) {
+                    if (!mXmppConnectionService.isShuttingDown()) {
+                        stopRecoveryBeforeFin(page, MamDiagnostics.Reason.SCHEDULER_REJECTED);
+                    }
+                }
             }
             case IQ_WRITTEN -> {
                 synchronized (page) {
@@ -651,8 +676,17 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
     private void scheduleRecoveryDeadline(Query page, long delayMillis) {
         if (!isQueryActive(page) || page.recoveryFin.get()) return;
-        page.finTimeout = mXmppConnectionService.scheduleMamRecoveryTask(
-                () -> finishRecoveryDeadline(page, false), delayMillis);
+        if (!installFinTimeout(page, mXmppConnectionService.scheduleMamRecoveryTask(
+                () -> finishRecoveryDeadline(page, false), delayMillis))) {
+            stopRecoveryBeforeFin(page, MamDiagnostics.Reason.SCHEDULER_REJECTED);
+        }
+    }
+
+    private boolean installFinTimeout(Query page, java.util.concurrent.ScheduledFuture<?> future) {
+        if (future == null) return false;
+        page.finTimeout = future;
+        if (!isQueryActive(page)) future.cancel(false);
+        return true;
     }
 
     private void finishRecoveryDeadline(Query page, boolean transportEnded) {
@@ -695,7 +729,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         cancelRecoveryIq(page);
         final int attempt = ++recovery.retries;
         recovery.trace.retry(page.reportReason(), attempt);
-        page.finTimeout = mXmppConnectionService.scheduleMamRecoveryTask(() -> {
+        if (installFinTimeout(page, mXmppConnectionService.scheduleMamRecoveryTask(() -> {
             if (!isQueryActive(page)) return;
             final var current = page.currentRecoveryMarker();
             if (!recovery.ownsTransport(page.account) || current == null
@@ -706,8 +740,9 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 return;
             }
             continueRecovery(page, page.reference, true);
-        }, 2_000L * attempt);
-        return true;
+        }, 2_000L * attempt))) return true;
+        page.diagnosticReason = MamDiagnostics.Reason.SCHEDULER_REJECTED;
+        return false;
     }
 
     private void finishTerminalQuery(final Query query, final boolean done) {
@@ -715,10 +750,12 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void finishTerminalQuery(final Query query, final boolean done, final boolean complete) {
+        final boolean stopping = mXmppConnectionService.isShuttingDown()
+                || query.diagnosticReason == MamDiagnostics.Reason.SCHEDULER_REJECTED;
         final boolean locallyDurable = query.persistence.finishPage();
         cancelRecoveryIq(query);
         if (query.recovery != null && !locallyDurable) query.noteBarrierFailure();
-        if (query.recoveryPreview && query.diagnosticReason != MamDiagnostics.Reason.CANCEL
+        if (!stopping && query.recoveryPreview && query.diagnosticReason != MamDiagnostics.Reason.CANCEL
                 && query.diagnosticReason != MamDiagnostics.Reason.RECONNECT
                 && query.diagnosticReason != MamDiagnostics.Reason.CHECKPOINT
                 && query.diagnosticReason != MamDiagnostics.Reason.OWNER_CHANGED
@@ -744,6 +781,10 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
         if (query.finTimeout != null) query.finTimeout.cancel(false);
         synchronized (this.pendingQueries) { this.pendingQueries.remove(query); }
+        if (stopping || mXmppConnectionService.isShuttingDown()) {
+            finishStoppedQuery(query);
+            return;
+        }
         if (query.recovery != null) {
             final boolean blockedByGap = complete && !query.recovery.reconnectGap
                     && query.conversation.getMucReconnectGap() != null;
@@ -798,6 +839,33 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
     }
 
+    private void finishStoppedQuery(final Query query) {
+        if (mXmppConnectionService.isShuttingDown()) query.diagnosticReason = MamDiagnostics.Reason.SERVICE_SHUTDOWN;
+        query.recoveryFin.set(true);
+        query.actionResult = XmppConnectionService.HistoryActionResult.RECOVERY_INCOMPLETE;
+        query.takeNotificationCandidates();
+        final var reason = query.reportReason();
+        query.diagnostics.end(reason);
+        if (query.recovery != null) query.recovery.trace.stop(reason, false,
+                reason == query.diagnosticReason ? null : query.diagnosticReason);
+        try {
+            query.callback(false, true);
+        } finally {
+            final CatchupCompletion completed = query.mucCatchupCompleted;
+            query.mucCatchupCompleted = null;
+            if (completed != null) completed.accept(false, false);
+            if (query.recovery != null) {
+                query.recovery.completed.accept(XmppConnectionService.HistoryActionResult.RECOVERY_INCOMPLETE);
+            }
+            final Query following = query.followingRange;
+            query.followingRange = null;
+            if (following != null) {
+                following.diagnosticReason = query.diagnosticReason;
+                finishTerminalQuery(following, false);
+            }
+        }
+    }
+
     private void retryQueryWithoutReference(final Query query) {
         if (!query.persistence.finishPage()) {
             finishTerminalQuery(query, false);
@@ -806,9 +874,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final Query retry = query.retryWithoutReference();
         retry.diagnostics = query.diagnostics.retry();
         synchronized (this.queries) {
-            if (!this.queries.remove(query)) {
-                return;
-            }
+            if (mXmppConnectionService.isShuttingDown() || !this.queries.remove(query)) return;
             retry.mucCatchupCompleted = query.mucCatchupCompleted;
             query.mucCatchupCompleted = null;
             retry.followingRange = query.followingRange;
@@ -919,6 +985,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void processFin(Query query, Element fin) {
+        if (mXmppConnectionService.isShuttingDown()) return;
         query.diagnostics.fin();
         if (query.recovery != null) {
             processRecoveryFin(query, fin);
@@ -1005,7 +1072,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             }
             nextQuery.diagnostics = query.diagnostics.next();
             synchronized (this.queries) {
-                if (!this.queries.remove(query)) return;
+                if (mXmppConnectionService.isShuttingDown() || !this.queries.remove(query)) return;
                 nextQuery.mucCatchupCompleted = query.mucCatchupCompleted;
                 query.mucCatchupCompleted = null;
                 nextQuery.followingRange = query.followingRange;
@@ -1210,7 +1277,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
     private void switchRecoveryPage(Query page, Query next) {
         synchronized (queries) {
-            if (!queries.remove(page)) return;
+            if (mXmppConnectionService.isShuttingDown() || !queries.remove(page)) return;
             next.mucCatchupCompleted = page.mucCatchupCompleted;
             page.mucCatchupCompleted = null;
             queries.add(next);
@@ -1273,9 +1340,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     public Query findQuery(String id) {
-        if (id == null) {
-            return null;
-        }
+        if (id == null || mXmppConnectionService.isShuttingDown()) return null;
         synchronized (this.queries) {
             for (Query query : this.queries) {
                 if (query.getQueryId().equals(id)) {
@@ -1411,6 +1476,12 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         private MucHistoryPurpose mucHistoryPurpose = MucHistoryPurpose.MISSING_RANGE_RECOVERY;
         public MucHistoryPurpose getMucHistoryPurpose() { return mucHistoryPurpose; }
         public boolean isDurableMucRecovery() { return recovery != null; }
+        public boolean isHistoricalMucRecovery() {
+            return recovery != null && !recovery.reconnectGap && !recoveryPreview;
+        }
+        public void observeHistoricalIdentity(MamDiagnostics.HistoricalIdentity facts) {
+            if (isHistoricalMucRecovery()) recovery.trace.historicalIdentity(ioAttempt, facts);
+        }
         public boolean isRecoveryPreview() { return recoveryPreview; }
         public boolean isGapCursorLookup() { return gapCursorLookup; }
 

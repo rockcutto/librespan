@@ -293,6 +293,7 @@ public class XmppConnectionService extends Service {
     private static final Executor COPY_TO_DOWNLOAD_EXECUTOR = Executors.newSingleThreadExecutor();
     private final ScheduledExecutorService internalPingExecutor =
             Executors.newSingleThreadScheduledExecutor();
+    private final Object serviceWorkAdmission = new Object();
 
     private final AtomicReference<Network> mActiveNetwork = new AtomicReference<>();
     private final AtomicReference<Network> mRecoveredNetwork = new AtomicReference<>();
@@ -604,6 +605,7 @@ public class XmppConnectionService extends Service {
 
                 @Override
                 public void onStatusChanged(final Account account) {
+                    if (destroyed) return;
                     XmppConnection connection = account.getXmppConnection();
                     if (account.getStatus() != Account.State.ONLINE) {
                         freezeMucReconnectGaps(account);
@@ -741,7 +743,7 @@ public class XmppConnectionService extends Service {
                                                 + aggressive);
                                 scheduleWakeUpCall(next, account.getUuid().hashCode());
                                 if (aggressive) {
-                                    internalPingExecutor.schedule(
+                                    scheduleServiceTask(
                                             XmppConnectionService.this
                                                     ::manageAccountConnectionStatesInternal,
                                             (next * 1000L) + 50,
@@ -3329,7 +3331,6 @@ public class XmppConnectionService extends Service {
         mChannelDiscoveryService.initializeMuclumbusService();
         mForceDuringOnCreate.set(Compatibility.runsAndTargetsTwentySix(this));
         toggleForegroundService();
-        this.destroyed = false;
         OmemoSetting.load(this);
         try {
             Security.insertProviderAt(Conscrypt.newProvider(), 1);
@@ -3538,9 +3539,45 @@ public class XmppConnectionService extends Service {
         }
     }
 
+    boolean isShuttingDown() {
+        return destroyed;
+    }
+
+    // Hold the same lock as submission only while closing admission, never during room cleanup.
+    void stopMucAndMamForShutdown() {
+        synchronized (serviceWorkAdmission) {
+            if (destroyed) return;
+            destroyed = true;
+        }
+        synchronized (interruptedMucJoins) {
+            interruptedMucJoins.clear();
+        }
+        final List<PendingMucCatchup> interrupted = new ArrayList<>();
+        synchronized (pendingMucCatchups) {
+            interrupted.addAll(pendingMucCatchups.values());
+            interrupted.addAll(dispatchedMucCatchups.values());
+            pendingMucCatchups.clear();
+            unfinishedMucAnchors.clear();
+            dispatchedMucCatchups.clear();
+        }
+        for (Conversation room : getConversations()) {
+            if (room.getMode() != Conversation.MODE_MULTI) continue;
+            synchronized (room) {
+                cancelMembershipCheck(room);
+                cancelRoomRecovery(room);
+                cancelMucJoin(room);
+            }
+        }
+        mMessageArchiveService.stopForServiceShutdown();
+        mucBootstrapCoordinator.stopForServiceShutdown();
+        for (PendingMucCatchup request : interrupted) {
+            request.completeManual(HistoryActionResult.RECOVERY_INCOMPLETE);
+        }
+    }
+
     @Override
     public void onDestroy() {
-        destroyed = true;
+        stopMucAndMamForShutdown();
         fossPushWakeBudget.close();
         final List<Account> uiOwners = accounts == null ? Collections.emptyList() : new ArrayList<>(accounts);
         for (Account account : uiOwners) {
@@ -3548,17 +3585,6 @@ public class XmppConnectionService extends Service {
         }
         mOmemoUiTrustExecutor.close();
         mNotificationService.dispose();
-        synchronized (interruptedMucJoins) {
-            interruptedMucJoins.clear();
-        }
-        synchronized (pendingMucCatchups) {
-            for (PendingMucCatchup request : pendingMucCatchups.values()) request.completeManual(HistoryActionResult.RECOVERY_INCOMPLETE);
-            for (PendingMucCatchup request : dispatchedMucCatchups.values()) request.completeManual(HistoryActionResult.RECOVERY_INCOMPLETE);
-            pendingMucCatchups.clear(); unfinishedMucAnchors.clear(); dispatchedMucCatchups.clear();
-        }
-        for (Conversation room : getConversations()) {
-            synchronized (room) { cancelMembershipCheck(room); cancelRoomRecovery(room); }
-        }
         final android.app.Application application = getApplication();
         if (application instanceof Conversations) {
             ((Conversations) application).removeUiStateListener(mUiStateListener);
@@ -6109,7 +6135,7 @@ public class XmppConnectionService extends Service {
     }
 
     HistoryActionResult mucHistoryAvailability(final Conversation room) {
-        if (room.getAccount().getStatus() != Account.State.ONLINE) return HistoryActionResult.OFFLINE;
+        if (destroyed || room.getAccount().getStatus() != Account.State.ONLINE) return HistoryActionResult.OFFLINE;
         if (!confirmedRootMembership(room.getMucOptions())) return HistoryActionResult.MUC_NOT_JOINED;
         if (!room.getMucOptions().mamSupport()) return HistoryActionResult.MAM_UNSUPPORTED;
         return HistoryActionResult.STARTED;
@@ -7667,6 +7693,7 @@ public class XmppConnectionService extends Service {
                                 else cancelMembershipCheck(room);
                             }
                         });
+                        if (check.retry == null) cancelMembershipCheck(room);
                     } else cancelMembershipCheck(room);
                 } else {
                     cancelMembershipCheck(room);
@@ -7686,7 +7713,7 @@ public class XmppConnectionService extends Service {
     }
 
     ScheduledFuture<?> scheduleMucMembershipRetry(Runnable retry) {
-        return internalPingExecutor.schedule(retry, Config.CONNECT_DISCO_TIMEOUT, TimeUnit.SECONDS);
+        return scheduleServiceTask(retry, Config.CONNECT_DISCO_TIMEOUT, TimeUnit.SECONDS);
     }
 
     private void cancelMembershipCheck(Conversation room) {
@@ -7725,7 +7752,9 @@ public class XmppConnectionService extends Service {
                 && account.getStatus() != Account.State.LOGGED_OUT) {
             options.setOffline();
             onMucJoinStateChanged(options);
-            synchronized (interruptedMucJoins) { interruptedMucJoins.put(options, account); }
+            synchronized (interruptedMucJoins) {
+                if (!destroyed) interruptedMucJoins.put(options, account);
+            }
             dispatchMucJoinTimeout(() -> {
                 if (account.getStatus() == Account.State.ONLINE) recoverInterruptedMucJoins(account);
             });
@@ -7741,15 +7770,28 @@ public class XmppConnectionService extends Service {
                 && (options.getJoinAttempt().isPending() || options.online());
     }
 
+    private ScheduledFuture<?> scheduleServiceTask(Runnable work, long delay, TimeUnit unit) {
+        synchronized (serviceWorkAdmission) {
+            if (destroyed) return null;
+            try {
+                return internalPingExecutor.schedule(() -> {
+                    if (!destroyed) work.run();
+                }, delay, unit);
+            } catch (RejectedExecutionException closed) {
+                return null;
+            }
+        }
+    }
+
     ScheduledFuture<?> scheduleMucJoinTimeout(final Runnable timeout) {
         // Use the existing connection budget, not a short authentication-specific delay.
-        return internalPingExecutor.schedule(timeout, Config.CONNECT_TIMEOUT, TimeUnit.SECONDS);
+        return scheduleServiceTask(timeout, Config.CONNECT_TIMEOUT, TimeUnit.SECONDS);
     }
 
     void dispatchMucJoinTimeout(final Runnable timeout) {
-        // XmppConnection invokes IQ timeouts while holding its callback-table lock. Never
-        // acquire a Conversation monitor there: a UI join registers IQs in the opposite order.
-        internalPingExecutor.execute(timeout);
+        // Never process an IQ timeout inline: a UI join acquires its room monitor before the
+        // transport callback table. Shutdown owns cleanup if this dispatch is refused.
+        scheduleServiceTask(timeout, 0, TimeUnit.MILLISECONDS);
     }
 
     void timeoutMucJoin(final Conversation conversation, final MucOptions options) {
@@ -7951,6 +7993,7 @@ public class XmppConnectionService extends Service {
             generation = options.getJoinAttempt().getMembershipGeneration();
             if (options.mamSupport() && !options.getJoinAttempt().hasClaimedCatchup()) {
                 synchronized (pendingMucCatchups) {
+                    if (destroyed) return;
                     PendingMucCatchup previous = pendingMucCatchups.get(root);
                     if (previous == null || previous.options != options || previous.generation != generation
                             || previous.account != account || !previous.room.equals(roomJid)) {
@@ -8312,16 +8355,11 @@ public class XmppConnectionService extends Service {
     }
 
     ScheduledFuture<?> scheduleMamFinTimeout(final Runnable timeout) {
-        return internalPingExecutor.schedule(timeout, Config.CONNECT_DISCO_TIMEOUT, TimeUnit.SECONDS);
+        return scheduleServiceTask(timeout, Config.CONNECT_DISCO_TIMEOUT, TimeUnit.SECONDS);
     }
 
     void dispatchMucJoinCatchup(final Runnable catchup) {
-        if (destroyed) return;
-        try {
-            internalPingExecutor.execute(catchup);
-        } catch (RejectedExecutionException closed) {
-            if (!destroyed) throw closed;
-        }
+        scheduleServiceTask(catchup, 0, TimeUnit.MILLISECONDS);
     }
 
     void dispatchMucRecoveryWrite(final Runnable write) {
@@ -8329,13 +8367,13 @@ public class XmppConnectionService extends Service {
     }
 
     ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
-        return internalPingExecutor.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
+        return scheduleServiceTask(task, delayMillis, TimeUnit.MILLISECONDS);
     }
 
     boolean sendMucRecoveryIq(XmppConnection connection, long generation, Iq packet,
             java.util.function.Consumer<Iq> callback,
             java.util.function.Consumer<MamDiagnostics.Transport> trace) {
-        return connection.sendMamRecoveryIq(packet, generation, callback, trace);
+        return !destroyed && connection.sendMamRecoveryIq(packet, generation, callback, trace);
     }
 
     public void onMamStreamResumed(Account account, XmppConnection connection, long generation) {
@@ -8434,11 +8472,12 @@ public class XmppConnectionService extends Service {
                     }
                 }
             }, delay);
+            if (cycle.task == null) cancelRoomRecovery(room);
         }
     }
 
     ScheduledFuture<?> scheduleMucRoomRecovery(Runnable work, int seconds) {
-        return internalPingExecutor.schedule(work, seconds, TimeUnit.SECONDS);
+        return scheduleServiceTask(work, seconds, TimeUnit.SECONDS);
     }
 
     private void cancelRoomRecovery(Conversation room) {
@@ -8462,7 +8501,7 @@ public class XmppConnectionService extends Service {
                     // Creation/bootstrap callbacks are cancelled, never replayed as plain joins.
                     if (options.autoPushConfiguration()) {
                         synchronized (interruptedMucJoins) {
-                            interruptedMucJoins.put(options, account);
+                            if (!destroyed) interruptedMucJoins.put(options, account);
                         }
                     }
                 }
@@ -8509,8 +8548,8 @@ public class XmppConnectionService extends Service {
     }
 
     public void joinMuc(Conversation conversation) {
-        if (conversation != null
-                && conversation.getNextCounterpart() == null
+        if (destroyed || conversation == null) return;
+        if (conversation.getNextCounterpart() == null
                 && (conversation.isMucExplicitlyLeft()
                         || isMucExplicitlyLeft(conversation.getAccount(), conversation.getJid()))) {
             Log.d(
@@ -8520,20 +8559,19 @@ public class XmppConnectionService extends Service {
                             + conversation.getJid().asBareJid());
             return;
         }
-        if (conversation != null
-                && (conversation.getMucOptions().getError() == MucOptions.Error.PASSWORD_REQUIRED
+        if (conversation.getMucOptions().getError() == MucOptions.Error.PASSWORD_REQUIRED
                         || conversation.getMucOptions().getError() == MucOptions.Error.PASSWORD_INCORRECT
                         || conversation.getMucOptions().getError() == MucOptions.Error.MEMBERS_ONLY
                         || conversation.getMucOptions().getError() == MucOptions.Error.BANNED
                         || conversation.getMucOptions().getError() == MucOptions.Error.KICKED
-                        || conversation.getMucOptions().getError() == MucOptions.Error.DESTROYED)) {
+                        || conversation.getMucOptions().getError() == MucOptions.Error.DESTROYED) {
             return;
         }
         joinMuc(conversation, null, false);
     }
 
     public void joinMucExplicitly(final Conversation conversation) {
-        if (conversation == null) {
+        if (destroyed || conversation == null) {
             return;
         }
         clearMucExplicitLeave(conversation.getAccount(), conversation.getJid());
@@ -8549,7 +8587,7 @@ public class XmppConnectionService extends Service {
     }
 
     public void joinMuc(Conversation conversation, boolean followedInvite) {
-        if (conversation == null) {
+        if (destroyed || conversation == null) {
             return;
         }
         // Receiving an invitation is not user intent. A room left explicitly may only be revived
@@ -8591,8 +8629,8 @@ public class XmppConnectionService extends Service {
             final OnConferenceJoined onConferenceJoined,
             final boolean followedInvite,
             final RoomRecovery recovery) {
-        if (conversation != null
-                && conversation.getNextCounterpart() == null
+        if (destroyed || conversation == null) return;
+        if (conversation.getNextCounterpart() == null
                 && (conversation.isMucExplicitlyLeft()
                         || isMucExplicitlyLeft(conversation.getAccount(), conversation.getJid()))) {
             Log.d(
@@ -8604,6 +8642,7 @@ public class XmppConnectionService extends Service {
         }
         final Account account = conversation.getAccount();
         synchronized (conversation) {
+            if (destroyed) return;
             cancelMembershipCheck(conversation);
             if (recovery == null) cancelRoomRecovery(conversation);
             synchronized (interruptedMucJoins) {
@@ -8618,23 +8657,32 @@ public class XmppConnectionService extends Service {
         }
         if (account.getStatus() == Account.State.ONLINE) {
             synchronized (conversation) {
-                if (conversation.getMucOptions().getJoinAttempt().isPending()) {
-                    return;
-                }
+                final MucOptions previous = conversation.getMucOptions();
+                if (destroyed || previous.getJoinAttempt().isPending()) return;
                 synchronized (account.inProgressConferenceJoins) {
                     account.inProgressConferenceJoins.add(conversation);
-                }
-                if (Config.MUC_LEAVE_BEFORE_JOIN) {
-                    sendPresencePacket(account, mPresenceGenerator.leave(conversation.getMucOptions()));
                 }
                 conversation.resetMucOptions();
                 hydrateConversationSecrets(conversation);
                 final MucOptions joiningOptions = conversation.getMucOptions();
                 if (recovery != null) recovery.options = joiningOptions;
                 joiningOptions.getJoinAttempt().begin();
+                final var timeout = scheduleMucJoinTimeout(() -> timeoutMucJoin(conversation, joiningOptions));
+                if (timeout == null || destroyed) {
+                    if (timeout != null) timeout.cancel(false);
+                    cancelMucJoin(conversation);
+                    cancelRoomRecovery(conversation);
+                    if (!destroyed) {
+                        mucBootstrapCoordinator.joinNotAdmitted(conversation);
+                        updateConversationUi();
+                    }
+                    return;
+                }
+                joiningOptions.getJoinAttempt().setTimeout(timeout);
+                if (Config.MUC_LEAVE_BEFORE_JOIN) {
+                    sendPresencePacket(account, mPresenceGenerator.leave(previous));
+                }
                 mucBootstrapCoordinator.joinStarted(conversation, joiningOptions);
-                joiningOptions.getJoinAttempt().setTimeout(scheduleMucJoinTimeout(
-                        () -> timeoutMucJoin(conversation, joiningOptions)));
                 if (onConferenceJoined != null) {
                     conversation.getMucOptions().flagNoAutoPushConfiguration();
                 }
@@ -8795,14 +8843,30 @@ public class XmppConnectionService extends Service {
                 updateConversationUi();
             }
         } else {
-            synchronized (account.inProgressConferenceJoins) {
-                account.inProgressConferenceJoins.remove(conversation);
+            synchronized (conversation) {
+                if (destroyed) return;
+                synchronized (account.inProgressConferenceJoins) {
+                    account.inProgressConferenceJoins.remove(conversation);
+                }
+                synchronized (account.pendingConferenceJoins) {
+                    account.pendingConferenceJoins.add(conversation);
+                }
+                conversation.resetMucOptions();
+                updateConversationUi();
             }
-            synchronized (account.pendingConferenceJoins) {
-                account.pendingConferenceJoins.add(conversation);
-            }
-            conversation.resetMucOptions();
-            updateConversationUi();
+        }
+    }
+
+    // Caller owns the room monitor. This only releases transient join ownership.
+    private void cancelMucJoin(Conversation room) {
+        final MucOptions options = room.getMucOptions();
+        if (options.getJoinAttempt().isPending()) options.setOffline();
+        final Account account = room.getAccount();
+        synchronized (account.inProgressConferenceJoins) {
+            account.inProgressConferenceJoins.remove(room);
+        }
+        synchronized (account.pendingConferenceJoins) {
+            account.pendingConferenceJoins.remove(room);
         }
     }
 
@@ -9995,7 +10059,7 @@ public class XmppConnectionService extends Service {
             final String name,
             final Iterable<Jid> jids,
             final UiCallback<Conversation> callback) {
-        if (account.getStatus() != Account.State.ONLINE) {
+        if (destroyed || account.getStatus() != Account.State.ONLINE) {
             if (callback != null) callback.error(R.string.not_connected_try_again, null);
             return false;
         }
@@ -10101,12 +10165,14 @@ public class XmppConnectionService extends Service {
     private void fetchConferenceConfiguration(
             final Conversation conversation, final OnConferenceConfigurationFetched callback,
             final MucOptions expected) {
+        if (destroyed) return;
         final Iq request = mIqGenerator.queryDiscoInfo(conversation.getJid().asBareJid());
         final var account = conversation.getAccount();
         sendIqPacket(
                 account,
                 request,
                 response -> {
+                    if (destroyed) return;
                     if (response.getType() == Iq.Type.TIMEOUT) {
                         Log.d(Config.LOGTAG, "MUC configuration request timed out");
                         if (expected != null && callback != null) {
