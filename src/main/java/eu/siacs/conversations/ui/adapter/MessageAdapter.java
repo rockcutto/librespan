@@ -1047,8 +1047,16 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
             // Outgoing bubbles use the primary container, so the same alpha reads noticeably
             // louder than incoming metadata. Keep routine sent/delivered/read states quieter;
             // failures remain fully emphasized via the error color.
-            viewHolder.messageStatusRow.setAlpha(
-                    status == Message.STATUS_SEND_FAILED ? 1.0f : (sent ? 0.56f : 0.66f));
+            final float metadataAlpha =
+                    status == Message.STATUS_SEND_FAILED ? 1.0f : (sent ? 0.56f : 0.66f);
+            viewHolder.messageStatusRow.setAlpha(1.0f);
+            for (int i = 0; i < viewHolder.messageStatusRow.getChildCount(); i++) {
+                final View child = viewHolder.messageStatusRow.getChildAt(i);
+                child.setAlpha(
+                        child == viewHolder.indicatorReceived
+                                && status == Message.STATUS_SEND_DISPLAYED
+                                ? 1.0f : metadataAlpha);
+            }
             return;
         }
 
@@ -1069,6 +1077,9 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
                     dpToPx(7), dpToPx(3), dpToPx(7), dpToPx(3));
         }
         viewHolder.messageStatusRow.setAlpha(1.0f);
+        for (int i = 0; i < viewHolder.messageStatusRow.getChildCount(); i++) {
+            viewHolder.messageStatusRow.getChildAt(i).setAlpha(1.0f);
+        }
 
         final boolean sendFailed = message.getStatus() == Message.STATUS_SEND_FAILED;
         final int overlayMetadataColor = calmMediaOverlayMetadataColor();
@@ -4206,7 +4217,7 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
         final int primary =
                 MaterialColors.getColor(
                         view, androidx.appcompat.R.attr.colorPrimary);
-        return ColorUtils.blendARGB(baseColor, primary, 0.18f);
+        return primary;
     }
 
     private static @ColorInt int calmMediaOverlayMetadataColor() {
