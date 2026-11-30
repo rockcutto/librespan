@@ -3425,8 +3425,8 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
     private void loadMoreMessages(Conversation conversation) {
         if (conversation.getMode() == Conversation.MODE_MULTI) {
             long oldest = eu.siacs.conversations.entities.HistoryPageBoundary.timestamp(conversation, false);
-            activity.xmppConnectionService.loadMoreMessages(
-                    conversation, oldest, false,
+            activity.xmppConnectionService.loadMoreMessagesFromButton(
+                    conversation, oldest,
                     new eu.siacs.conversations.services.XmppConnectionService.OnMoreMessagesLoaded() {
                         @Override public void onMoreMessagesLoaded(int count, Conversation room) {
                             activity.xmppConnectionService.updateConversationUi();
@@ -3434,8 +3434,9 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
                         @Override public void onHistoryActionResult(
                                 eu.siacs.conversations.services.XmppConnectionService.HistoryActionResult result,
                                 Conversation room) {
-                            if (eu.siacs.conversations.ui.ConversationFragment
-                                    .shouldShowHistoryActionResult(result, true)) {
+                            if (result == eu.siacs.conversations.services.XmppConnectionService.HistoryActionResult.HISTORY_EXHAUSTED
+                                    || eu.siacs.conversations.ui.ConversationFragment
+                                            .shouldShowHistoryActionResult(result, true)) {
                                 activity.runOnUiThread(() -> android.widget.Toast.makeText(activity,
                                         eu.siacs.conversations.ui.ConversationFragment.historyActionText(result),
                                         android.widget.Toast.LENGTH_LONG).show());

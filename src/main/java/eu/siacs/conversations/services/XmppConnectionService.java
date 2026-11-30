@@ -540,6 +540,8 @@ public class XmppConnectionService extends Service {
         }
     }
     private final Map<Conversation, FrozenMucAnchor> unfinishedMucAnchors = new HashMap<>();
+    // Guarded by pendingMucCatchups. Only explicit older-history requests from an empty MUC wait.
+    private final Map<Conversation, OnMoreMessagesLoaded> waitingMucHistoryPages = new HashMap<>();
     private final Map<Conversation, PendingMucCatchup> dispatchedMucCatchups = new HashMap<>();
     private final Map<Conversation, FrozenMucAnchor> pendingMucGapWrites = new java.util.concurrent.ConcurrentHashMap<>();
     private static final class PendingMucCatchup {
@@ -3553,7 +3555,10 @@ public class XmppConnectionService extends Service {
             interruptedMucJoins.clear();
         }
         final List<PendingMucCatchup> interrupted = new ArrayList<>();
+        final Map<Conversation, OnMoreMessagesLoaded> waitingPages;
         synchronized (pendingMucCatchups) {
+            waitingPages = new HashMap<>(waitingMucHistoryPages);
+            waitingMucHistoryPages.clear();
             interrupted.addAll(pendingMucCatchups.values());
             interrupted.addAll(dispatchedMucCatchups.values());
             pendingMucCatchups.clear();
@@ -3573,6 +3578,7 @@ public class XmppConnectionService extends Service {
         for (PendingMucCatchup request : interrupted) {
             request.completeManual(HistoryActionResult.RECOVERY_INCOMPLETE);
         }
+        waitingPages.forEach((room, callback) -> finishHistoryAction(room, callback, HistoryActionResult.OFFLINE));
     }
 
     @Override
@@ -6153,11 +6159,25 @@ public class XmppConnectionService extends Service {
             final long timestamp,
             boolean isForward,
             final OnMoreMessagesLoaded callback) {
+        loadMoreMessages(conversation, timestamp, isForward, callback, false);
+    }
+
+    public void loadMoreMessagesFromButton(Conversation conversation, long timestamp, OnMoreMessagesLoaded callback) {
+        loadMoreMessages(conversation, timestamp, false, callback,
+                timestamp <= 0 && isRootMucConversation(conversation));
+    }
+
+    private void loadMoreMessages(Conversation conversation, long timestamp, boolean isForward,
+            OnMoreMessagesLoaded callback, boolean mayWaitForRecovery) {
         if (timestamp <= 0 && isForward) {
             finishHistoryAction(conversation, callback, HistoryActionResult.NO_LOCAL_BOUNDARY);
             return;
         }
         final Runnable runnable = () -> {
+            if (destroyed) {
+                finishHistoryAction(conversation, callback, HistoryActionResult.OFFLINE);
+                return;
+            }
             final List<Message> messages;
             try {
                 // An empty timeline has no paging boundary. Read the latest local page first.
@@ -6182,7 +6202,7 @@ public class XmppConnectionService extends Service {
             }
             // Local pagination is independent; only the network request needs admission.
             if (getMessageArchiveService().queryInProgress(conversation)) {
-                finishHistoryAction(conversation, callback, HistoryActionResult.QUERY_IN_PROGRESS);
+                finishOrWaitForRecovery(conversation, callback, mayWaitForRecovery);
                 return;
             }
             final Account account = conversation.getAccount();
@@ -6202,13 +6222,23 @@ public class XmppConnectionService extends Service {
                 blocked = HistoryActionResult.MAM_UNSUPPORTED;
             }
             if (blocked != null) {
-                finishHistoryAction(conversation, callback, blocked);
+                if (blocked == HistoryActionResult.QUERY_IN_PROGRESS) {
+                    finishOrWaitForRecovery(conversation, callback, mayWaitForRecovery);
+                } else {
+                    finishHistoryAction(conversation, callback, blocked);
+                }
                 return;
             }
+            // With no displayed MUC message, ask the archive for its latest page.
+            final long end = timestamp > 0 ? timestamp
+                    : (conversation.getMode() == Conversation.MODE_MULTI ? 0 : System.currentTimeMillis());
             final MessageArchiveService.Query query = getMessageArchiveService().queryHistoryPage(
-                    conversation, timestamp > 0 ? timestamp : System.currentTimeMillis(), timestamp > 0, callback);
+                    conversation, end, timestamp > 0, callback);
             if (query == null) {
-                finishHistoryAction(conversation, callback, HistoryActionResult.QUERY_IN_PROGRESS);
+                // A null query can also mean invalid bounds; do not endlessly retry it as busy.
+                final boolean recovering = mayWaitForRecovery
+                        && getMucHistoryRecoveryState(conversation) == MucHistoryRecoveryState.SYNCING;
+                finishOrWaitForRecovery(conversation, callback, recovering);
             }
         };
         try {
@@ -6216,6 +6246,24 @@ public class XmppConnectionService extends Service {
         } catch (RejectedExecutionException closed) {
             finishHistoryAction(conversation, callback, HistoryActionResult.OFFLINE);
         }
+    }
+
+    private void finishOrWaitForRecovery(Conversation room, OnMoreMessagesLoaded callback, boolean mayWait) {
+        if (mayWait && (getMucHistoryRecoveryState(room) == MucHistoryRecoveryState.SYNCING
+                || !getMessageArchiveService().queryInProgress(room))) {
+            final boolean queued;
+            synchronized (pendingMucCatchups) {
+                queued = !destroyed && waitingMucHistoryPages.putIfAbsent(room, callback) == null;
+            }
+            if (queued) {
+                MamDiagnostics.action(HistoryActionResult.QUERY_IN_PROGRESS);
+                callback.onHistoryActionResult(HistoryActionResult.QUERY_IN_PROGRESS, room);
+                // Recovery may have released ownership between the check and registration.
+                onMucHistoryQueryFinished(room);
+                return;
+            }
+        }
+        finishHistoryAction(room, callback, destroyed ? HistoryActionResult.OFFLINE : HistoryActionResult.QUERY_IN_PROGRESS);
     }
 
     public List<Account> getAccounts() {
@@ -7978,6 +8026,10 @@ public class XmppConnectionService extends Service {
 
     public void onMucJoinConfirmed(final MucOptions options) {
         MamDiagnostics.event(MamDiagnostics.Event.JOIN_CONFIRMED);
+        onMucJoinConfirmed(options, options.getJoinAttempt().getMembershipGeneration());
+    }
+
+    private void onMucJoinConfirmed(final MucOptions options, long expectedGeneration) {
         final Conversation root = options.getConversation();
         final long generation;
         final Account account;
@@ -7986,12 +8038,19 @@ public class XmppConnectionService extends Service {
         FrozenMucAnchor probeAnchor = null;
         long probeTimelineRevision = 0;
         synchronized (root) {
-            if (!confirmedRootMembership(options)) return;
+            if (!confirmedRootMembership(options)
+                    || options.getJoinAttempt().getMembershipGeneration() != expectedGeneration) return;
             cancelRoomRecovery(root);
             account = root.getAccount();
             roomJid = root.getJid().asBareJid();
-            generation = options.getJoinAttempt().getMembershipGeneration();
-            if (options.mamSupport() && !options.getJoinAttempt().hasClaimedCatchup()) {
+            generation = expectedGeneration;
+            final var attempt = options.getJoinAttempt();
+            if (!options.mamSupport()) {
+                final MamReference floor = root.getLastMessageTransmitted();
+                attempt.rememberHistoryBeforeDisco(floor);
+                MamDiagnostics.mucHistoryJoin(root, MamDiagnostics.AnchorSource.DISCOVERY_WAIT,
+                        floor.getTimestamp() > 0, floor.getReference() != null);
+            } else if (!attempt.hasClaimedCatchup()) {
                 synchronized (pendingMucCatchups) {
                     if (destroyed) return;
                     PendingMucCatchup previous = pendingMucCatchups.get(root);
@@ -8003,7 +8062,24 @@ public class XmppConnectionService extends Service {
                         final MamReference savedFloor = mucRecoveryStart(root);
                         if (anchor == null || anchor.account != account
                                 || !anchor.room.equals(roomJid) || savedFloor == null) {
-                            MamReference start = savedFloor == null ? root.getLastMessageTransmitted() : savedFloor;
+                            final MamReference beforeDisco = attempt.takeHistoryBeforeDisco();
+                            final MamReference lastClear = root.getLastClearHistory();
+                            final MamReference startAtJoin = beforeDisco == null
+                                    ? root.getLastMessageTransmitted() : MamReference.max(beforeDisco, lastClear);
+                            MamReference start = savedFloor == null ? startAtJoin : savedFloor;
+                            final MamDiagnostics.AnchorSource source;
+                            if (savedFloor != null) {
+                                source = root.getMucRecoveryAnchor() == null
+                                        ? MamDiagnostics.AnchorSource.SAVED_GAP : MamDiagnostics.AnchorSource.SAVED_RECOVERY;
+                            } else if (lastClear.getTimestamp() > 0 && sameRecoveryFloor(startAtJoin, lastClear)) {
+                                source = MamDiagnostics.AnchorSource.HISTORY_CLEAR;
+                            } else if (beforeDisco != null) {
+                                source = MamDiagnostics.AnchorSource.BEFORE_DISCOVERY;
+                            } else {
+                                source = start.getTimestamp() <= 0 ? MamDiagnostics.AnchorSource.EMPTY
+                                        : MamDiagnostics.AnchorSource.LOCAL_TAIL;
+                            }
+                            MamDiagnostics.mucHistoryJoin(root, source, start.getTimestamp() > 0, start.getReference() != null);
                             if (start.getTimestamp() < 0 && root.countMessages() == 0) start = new MamReference(0);
                             probeFreshHistory = savedFloor == null && start.getTimestamp() == 0
                                     && root.countMessages() == 0 && root.getLastClearHistory().getTimestamp() == 0;
@@ -8030,13 +8106,15 @@ public class XmppConnectionService extends Service {
         if (historyProbe != null) {
             // The conservative floor and request already exist before any live message can
             // race this unlocked read. A concurrent dispatcher may only claim strict recovery.
-            boolean knownEmptyHistory = false;
+            var localProbe = MamDiagnostics.LocalHistoryProbe.UNAVAILABLE;
             try {
                 final List<Message> previousRows = databaseBackend.getMessages(root, 1);
-                knownEmptyHistory = previousRows != null && previousRows.isEmpty();
+                if (previousRows != null) localProbe = previousRows.isEmpty()
+                        ? MamDiagnostics.LocalHistoryProbe.EMPTY : MamDiagnostics.LocalHistoryProbe.NONEMPTY;
             } catch (RuntimeException failed) {
                 Log.w(Config.LOGTAG, "MAM initial history probe failed; keeping strict recovery");
             }
+            MamDiagnostics.mucHistoryProbe(root, localProbe);
             synchronized (root) {
                 if (root.getAccount() != account || !root.getJid().asBareJid().equals(roomJid)
                         || !confirmedRootMembership(options)
@@ -8045,7 +8123,8 @@ public class XmppConnectionService extends Service {
                     final MamReference currentFloor = root.getMucRecoveryAnchor();
                     // Only the unchanged, unclaimed request that froze an empty room may be
                     // promoted. Live/resident changes, a new floor or a new owner stay strict.
-                    if (knownEmptyHistory && pendingMucCatchups.get(root) == historyProbe
+                    if (localProbe == MamDiagnostics.LocalHistoryProbe.EMPTY
+                            && pendingMucCatchups.get(root) == historyProbe
                             && unfinishedMucAnchors.get(root) == probeAnchor
                             && !dispatchedMucCatchups.containsKey(root)
                             && !options.getJoinAttempt().hasClaimedCatchup()
@@ -8188,6 +8267,7 @@ public class XmppConnectionService extends Service {
             updateConversationUi();
             request.completeManual(recoveryWriteFailed ? HistoryActionResult.PERSISTENCE_FAILURE
                     : recoveryCleared ? HistoryActionResult.RECOVERY_COMPLETED : HistoryActionResult.RECOVERY_INCOMPLETE);
+            drainWaitingMucHistoryPage(room);
         }));
         } catch (RuntimeException failure) {
             archive.kill(room);
@@ -8258,6 +8338,7 @@ public class XmppConnectionService extends Service {
         updateConversationUi();
         request.completeManual(cleared || outcome == HistoryActionResult.PERSISTENCE_FAILURE
                 ? outcome : HistoryActionResult.RECOVERY_INCOMPLETE);
+        drainWaitingMucHistoryPage(room);
     }
 
     void resumeMucRecoveryAfterReconnect(Account account) {
@@ -8351,7 +8432,28 @@ public class XmppConnectionService extends Service {
 
     public void onMucHistoryQueryFinished(Conversation room) {
         // IQ completion can hold the transport callback lock: acquire no room monitor here.
-        dispatchMucJoinCatchup(() -> drainPendingMucCatchup(room));
+        dispatchMucJoinCatchup(() -> {
+            drainPendingMucCatchup(room);
+            drainWaitingMucHistoryPage(room);
+        });
+    }
+
+    private void drainWaitingMucHistoryPage(Conversation room) {
+        synchronized (pendingMucCatchups) {
+            if (!waitingMucHistoryPages.containsKey(room)
+                    || pendingMucCatchups.containsKey(room) || dispatchedMucCatchups.containsKey(room)) return;
+        }
+        // Do not acquire the archive registry lock while holding pendingMucCatchups.
+        if (getMessageArchiveService().queryInProgress(room)) return;
+        final OnMoreMessagesLoaded callback;
+        synchronized (pendingMucCatchups) {
+            if (pendingMucCatchups.containsKey(room) || dispatchedMucCatchups.containsKey(room)) return;
+            callback = waitingMucHistoryPages.remove(room);
+        }
+        if (callback != null) {
+            final long oldest = eu.siacs.conversations.entities.HistoryPageBoundary.timestamp(room, false);
+            loadMoreMessages(room, oldest, false, callback, true);
+        }
     }
 
     ScheduledFuture<?> scheduleMamFinTimeout(final Runnable timeout) {
@@ -8742,14 +8844,11 @@ public class XmppConnectionService extends Service {
                                         // Use MAM instead of the limited muc history to get history
                                         x.addChild("history").setAttribute("maxchars", "0");
                                     } else {
-                                        // Fallback to muc history
-                                        x.addChild("history")
-                                                .setAttribute(
-                                                        "since",
-                                                        PresenceGenerator.getTimestamp(
-                                                                conversation
-                                                                        .getLastMessageTransmitted()
-                                                                        .getTimestamp()));
+                                        // Freeze the floor before fallback history can be delivered.
+                                        final MamReference floor = conversation.getLastMessageTransmitted();
+                                        mucOptions.getJoinAttempt().rememberHistoryBeforeDisco(floor);
+                                        x.addChild("history").setAttribute("since",
+                                                PresenceGenerator.getTimestamp(floor.getTimestamp()));
                                     }
                                     sendPresencePacket(account, packet);
                                     if (onConferenceJoined != null) {
@@ -10166,13 +10265,20 @@ public class XmppConnectionService extends Service {
             final Conversation conversation, final OnConferenceConfigurationFetched callback,
             final MucOptions expected) {
         if (destroyed) return;
-        final Iq request = mIqGenerator.queryDiscoInfo(conversation.getJid().asBareJid());
+        final Jid roomJid = conversation.getJid().asBareJid();
+        final Iq request = mIqGenerator.queryDiscoInfo(roomJid);
         final var account = conversation.getAccount();
+        final var owner = expected == null ? conversation.getMucOptions() : expected;
+        final var connection = account.getXmppConnection();
+        final long transport = connection == null ? -1 : connection.getConnectionAttemptGeneration();
         sendIqPacket(
                 account,
                 request,
                 response -> {
-                    if (destroyed) return;
+                    if (destroyed || conversation.getAccount() != account
+                            || account.getXmppConnection() != connection
+                            || (connection != null && connection.getConnectionAttemptGeneration() != transport)
+                            || !roomJid.equals(conversation.getJid().asBareJid())) return;
                     if (response.getType() == Iq.Type.TIMEOUT) {
                         Log.d(Config.LOGTAG, "MUC configuration request timed out");
                         if (expected != null && callback != null) {
@@ -10189,7 +10295,9 @@ public class XmppConnectionService extends Service {
                         }
                         return;
                     }
+                    long discoveredMamAt = -1;
                     synchronized (conversation) {
+                        if (conversation.getMucOptions() != owner) return;
                         if (expected != null && !isCurrentMucJoin(conversation, expected)) {
                             if (!interruptMucJoinIfOffline(conversation, expected)) {
                                 expected.getJoinAttempt().finish();
@@ -10205,6 +10313,7 @@ public class XmppConnectionService extends Service {
                                             bookmark == null ? null : bookmark.getBookmarkName(),
                                             mucOptions.getName());
 
+                            final boolean hadMam = mucOptions.mamSupport();
                             if (mucOptions.updateConfiguration(new ServiceDiscoveryResult(response))) {
                                 Log.d(
                                         Config.LOGTAG,
@@ -10222,6 +10331,10 @@ public class XmppConnectionService extends Service {
                                 }
                             }
 
+                            if (!hadMam && mucOptions.mamSupport()
+                                    && mucOptions.getJoinAttempt().hasConfirmedMembership()) {
+                                discoveredMamAt = mucOptions.getJoinAttempt().getMembershipGeneration();
+                            }
                             if (callback != null) {
                                 callback.onConferenceConfigurationFetched(conversation);
                             }
@@ -10233,7 +10346,25 @@ public class XmppConnectionService extends Service {
                             }
                         }
                     }
+                    if (discoveredMamAt >= 0) {
+                        onMucMamDiscovered(owner, discoveredMamAt, connection, transport);
+                    }
                 }, expected == null ? null : (long) Config.CONNECT_DISCO_TIMEOUT);
+    }
+
+    void onMucMamDiscovered(MucOptions options, long membership, XmppConnection connection, long transport) {
+        dispatchMucJoinCatchup(() -> {
+            final Conversation room = options.getConversation();
+            if (room.getAccount().getXmppConnection() != connection
+                    || (connection != null && connection.getConnectionAttemptGeneration() != transport)) return;
+            synchronized (room) {
+                if (!confirmedRootMembership(options) || !options.mamSupport()
+                        || !options.getJoinAttempt().hasConfirmedMembership()
+                        || options.getJoinAttempt().getMembershipGeneration() != membership) return;
+            }
+            MamDiagnostics.mucMamDiscovered(room);
+            onMucJoinConfirmed(options, membership);
+        });
     }
 
     public void pushNodeConfiguration(

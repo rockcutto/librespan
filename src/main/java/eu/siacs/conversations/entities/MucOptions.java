@@ -51,7 +51,7 @@ public class MucOptions {
     public OnRenameListener onRenameListener = null;
     private boolean mAutoPushConfiguration = true;
     private final Account account;
-    private ServiceDiscoveryResult serviceDiscoveryResult;
+    private volatile ServiceDiscoveryResult serviceDiscoveryResult;
     private boolean isOnline = false;
     private Error error = Error.NONE;
     private User self;
@@ -233,6 +233,10 @@ public class MucOptions {
                 user.chatState = Config.DEFAULT_CHAT_STATE;
             }
         }
+    }
+
+    public boolean hasDiscoveredConfiguration() {
+        return serviceDiscoveryResult != null;
     }
 
     public boolean mamSupport() {

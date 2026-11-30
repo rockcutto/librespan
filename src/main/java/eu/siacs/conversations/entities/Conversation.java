@@ -224,7 +224,7 @@ public class Conversation extends AbstractEntity
     private ChatState mOutgoingChatState = Config.DEFAULT_CHAT_STATE;
     private ChatState mIncomingChatState = Config.DEFAULT_CHAT_STATE;
     private String mLastReceivedOtrMessageId = null;
-    private String mFirstMamReference = null;
+    private volatile String mFirstMamReference = null;
     private String displayState = null;
     protected Message replyTo = null;
     protected int mCurrentTab = -1;

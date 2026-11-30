@@ -3843,6 +3843,20 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
+    public List<Message> getHistoricalMamIdentityCandidates(Conversation room, String archiveId, String roomId) {
+        final List<Message> candidates = new ArrayList<>();
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+                Message.CONVERSATION + "=?1 AND (" + Message.SERVER_MSG_ID + "=?2 OR"
+                        + " (nullif(?3,'') IS NOT NULL AND (" + Message.ROOM_STANZA_ID + "=?3 OR"
+                        + " (nullif(" + Message.ROOM_STANZA_ID + ",'') IS NULL AND " + Message.SERVER_MSG_ID + "=?3))))",
+                new String[]{room.getUuid(), archiveId, Strings.nullToEmpty(roomId)}, null, null, null,
+                Integer.toString(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT))) {
+            while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
+        }
+        return candidates;
+    }
+
+    @Override
     public List<Message> getMamMucClientIdCandidates(Conversation room, String clientId, Jid sender) {
         final List<Message> candidates = new ArrayList<>();
         try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
@@ -3904,7 +3918,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 + " AND EXISTS (SELECT 1 FROM conversations c WHERE c.uuid=?2 AND c.accountUuid=?3"
                 + " AND c.mode=" + Conversation.MODE_MULTI + ")"
                 + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=?2"
-                + " AND other.uuid<>?1 AND (other.serverMsgId IN (?9,?10) OR other.roomStanzaId=?10))";
+                + " AND other.uuid<>?1 AND (other.serverMsgId=?9 OR other.roomStanzaId=?10"
+                + " OR (other.serverMsgId=?10 AND (?5<>?10 OR coalesce(other.deleted,0)<>0"
+                + " OR other.retracted<>0 OR other.moderated<>0))))";
     }
 
     @Override

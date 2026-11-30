@@ -169,6 +169,7 @@ public final class MucBootstrapCoordinator {
         final Conversation room;
         final Account account;
         final XmppConnection connection;
+        final long connectionGeneration;
         final Jid roomJid, accountJid;
         final Object epoch;
         final String name;
@@ -192,6 +193,7 @@ public final class MucBootstrapCoordinator {
             this.room = room; this.account = room.getAccount(); this.name = name;
             this.callback = Objects.requireNonNull(callback);
             connection = account.getXmppConnection(); accountJid = account.getJid();
+            connectionGeneration = connection == null ? -1 : connection.getConnectionAttemptGeneration();
             roomJid = room.getJid().asBareJid(); epoch = epochs.get(account.getUuid());
             for (Jid jid : jids) {
                 if (jid == null || jid instanceof Jid.Invalid || jid.getLocal() == null) {
@@ -282,7 +284,12 @@ public final class MucBootstrapCoordinator {
                     || disco.getFeatures().contains("muc_open")
                     || !disco.getFeatures().contains("muc_nonanonymous")) { finish(Reason.REJECTED); return; }
             if (!live()) return;
+            final boolean hadMam = options.mamSupport();
             options.updateConfiguration(disco);
+            if (!hadMam && options.mamSupport()) {
+                service.onMucMamDiscovered(options, options.getJoinAttempt().getMembershipGeneration(),
+                        connection, connectionGeneration);
+            }
             room.setAttribute("accept_non_anonymous", true);
             service.updateConversation(room);
             roomState = RoomState.CONFIGURED; phase = Phase.ADMISSION;

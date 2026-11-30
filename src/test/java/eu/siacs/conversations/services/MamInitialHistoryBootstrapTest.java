@@ -6,10 +6,14 @@ import static eu.siacs.conversations.services.MessageArchiveService.MucHistoryPu
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.utils.SerialSingleThreadExecutor;
+import eu.siacs.conversations.xml.Namespace;
+import eu.siacs.conversations.xmpp.XmppConnection;
 import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.mam.MamReference;
+import im.conversations.android.xmpp.model.forward.Forwarded;
 import im.conversations.android.xmpp.model.stanza.Iq;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -49,6 +53,134 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(1, h.service.mamRequests.size()); assertEquals(10, h.service.writes);
         assertFalse(h.service.retryMucHistoryRecovery(h.f.room));
     }
+    @Test public void firstPageCanLoadMessagesOlderThanFiveDays() throws Exception {
+        final var h = fresh();
+        h.join();
+        final var query = h.query(0);
+        assertEquals(INITIAL_RECENT_BOOTSTRAP, query.getMucHistoryPurpose());
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, query.getPagingOrder());
+        assertEquals(0, query.getStart());
+        assertEquals(0, query.getEnd());
+        assertNull(query.getReference());
+        final var form = h.service.mamRequests.get(0).findChild("query", MAM).findChild("x", Namespace.DATA);
+        assertFalse(form.getChildren().stream()
+                .anyMatch(field -> List.of("start", "end").contains(field.getAttribute("var"))));
+        h.parser.accept(h.envelope(h.id(0), 1, System.currentTimeMillis() - TimeUnit.DAYS.toMillis(6)));
+        h.finishMessages(0, true, 1, 1);
+
+        assertEquals(1, h.service.writes);
+        assertEquals(1, h.f.room.countMessages());
+        assertNull(h.f.room.getMucRecoveryAnchor());
+        final String report = MamDiagnostics.recoveryReport();
+        assertTrue(report.contains("purpose=INITIAL_RECENT_BOOTSTRAP direction=REVERSE preview=false"
+                + " version=MAM_2 start=false end=false cursor=false"));
+        assertTrue(report.contains("event=MUC_MAM_RESULT io=1 received=1 stored_new=1 durable=true"));
+        assertFalse(report.contains("archive-1"));
+        assertFalse(report.contains("conference.example"));
+    }
+
+    @Test public void discoAfterConfirmedEmptyJoinStartsOnlyOneBootstrap() throws Exception {
+        final var h = fresh();
+        joinWithoutMam(h);
+        h.service.fetchConferenceConfiguration(h.f.room);
+        h.service.fetchConferenceConfiguration(h.f.room);
+        final Iq disco = mamDisco();
+        h.service.iqs.get(1).accept(disco);
+        h.service.iqs.get(2).accept(disco);
+        h.drain();
+
+        assertEquals(1, h.service.mamRequests.size());
+        assertEquals(INITIAL_RECENT_BOOTSTRAP, h.query(0).getMucHistoryPurpose());
+        assertEquals(0, h.f.room.getMucRecoveryAnchor().getTimestamp());
+        h.finish(0, true, null, null);
+        assertTrue(MamDiagnostics.recoveryReport().contains("event=MUC_MAM_DISCOVERED"));
+    }
+
+    @Test public void lateDiscoveryKeepsZeroFloorEvenAfterLiveDelivery() throws Exception {
+        final var h = fresh();
+        joinWithoutMam(h);
+        h.parser.accept(h.live(10, h.floorTime + 10_000));
+        assertEquals(1, h.f.room.countMessages());
+        assertTrue(h.f.room.getLastMessageTransmitted().getTimestamp() > 0);
+        h.service.fetchConferenceConfiguration(h.f.room);
+        h.service.iqs.get(1).accept(mamDisco());
+        h.drain();
+
+        assertEquals(1, h.service.mamRequests.size());
+        assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());
+        assertEquals(0, h.f.room.getMucRecoveryAnchor().getTimestamp());
+        assertNull(h.query(0).getReference());
+        assertTrue(MamDiagnostics.recoveryReport().contains("source=BEFORE_DISCOVERY anchor_time=false"
+                + " anchor_cursor=false resident=1"));
+    }
+
+    @Test public void lateDiscoveryKeepsAnExistingArchiveCursorWhenTimelineIsEmpty() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.joinMuc(h.f.room);
+        h.f.disco(0);
+        h.f.selfPresence();
+        h.drain();
+        assertTrue(h.service.mamRequests.isEmpty());
+
+        h.service.fetchConferenceConfiguration(h.f.room);
+        h.service.iqs.get(1).accept(mamDisco());
+        h.drain();
+
+        assertEquals(1, h.service.mamRequests.size());
+        assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
+        assertEquals("floor:opaque:z", h.f.room.getMucRecoveryAnchor().getReference());
+        assertEquals("floor:opaque:z", h.query(0).getReference());
+        assertTrue(MamDiagnostics.recoveryReport().contains("source=SAVED_RECOVERY anchor_time=true"
+                + " anchor_cursor=true resident=0"));
+    }
+
+    @Test public void oldDiscoResultCannotStartHistoryAfterOptionsOrConnectionIsReplaced() throws Exception {
+        for (boolean replaceConnection : List.of(false, true)) {
+            final var h = fresh();
+            joinWithoutMam(h);
+            h.service.fetchConferenceConfiguration(h.f.room);
+            if (replaceConnection) h.f.account.setXmppConnection(new XmppConnection(h.f.account, h.service));
+            else h.f.room.resetMucOptions();
+            h.service.iqs.get(1).accept(mamDisco());
+            h.drain();
+
+            assertTrue(h.service.mamRequests.isEmpty());
+            assertNull(h.f.room.getMucRecoveryAnchor());
+            assertFalse(h.f.options().mamSupport());
+        }
+    }
+
+    @Test public void emptyRoomWithDurableClearKeepsItsTimeFloor() throws Exception {
+        final var h = fresh();
+        h.f.room.setLastClearHistory(h.floorTime, null);
+        h.join();
+
+        assertEquals(0, h.f.room.countMessages());
+        assertEquals(h.floorTime, h.f.room.getMucRecoveryAnchor().getTimestamp());
+        assertEquals(h.floorTime, h.query(0).getStart());
+        assertTrue(MamDiagnostics.recoveryReport().contains("source=HISTORY_CLEAR anchor_time=true"
+                + " anchor_cursor=false resident=0"));
+    }
+
+    private static void joinWithoutMam(MamTestHarness h) {
+        h.service.joinMuc(h.f.room);
+        h.f.disco(0);
+        h.f.selfPresence();
+        h.drain();
+        assertTrue(h.f.options().getJoinAttempt().hasConfirmedMembership());
+        assertTrue(h.service.mamRequests.isEmpty());
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    private static Iq mamDisco() {
+        final var iq = new Iq(Iq.Type.RESULT);
+        final var features = iq.addChild("query", Namespace.DISCO_INFO);
+        features.addChild("feature").setAttribute("var", MAM);
+        features.addChild("feature").setAttribute("var", Namespace.STANZA_IDS);
+        return iq;
+    }
+
     @Test public void freshBootstrapAndItsFailedRetryCannotReuseStaleScrollCursor() throws Exception {
         var h = fresh(); h.f.room.setFirstMamReference("stale:scroll"); h.join();
         assertEquals(INITIAL_RECENT_BOOTSTRAP, h.query(0).getMucHistoryPurpose());
@@ -76,6 +208,117 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE, h.service.getMucHistoryRecoveryState(h.f.room));
         assertEquals(2, h.service.writes); assertEquals(1, h.service.mamRequests.size());
     }
+    @Test public void twoInvisiblePagesLeadToOrdinaryMessagesOnTheThirdPage() throws Exception {
+        final var h = fresh();
+        h.join();
+        archivedControl(h, 0, 31, false);
+        h.finishMessages(0, false, 31, 31);
+        assertEquals(0, h.f.room.countMessages());
+        assertEquals("archive-31", h.cursor(1, "before"));
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+
+        archivedControl(h, 1, 21, true);
+        h.finishMessages(1, false, 21, 21);
+        assertEquals(0, h.f.room.countMessages());
+        assertEquals("archive-21", h.cursor(2, "before"));
+
+        h.result(2, 11);
+        h.result(2, 12);
+        h.finishMessages(2, false, 11, 12);
+        assertEquals(3, h.service.mamRequests.size());
+        assertEquals(2, h.f.room.countMessages());
+        assertEquals(2, h.service.writes);
+        assertEquals("archive-11", h.f.room.getFirstMamReference());
+        assertNull(h.f.room.getMucRecoveryAnchor());
+        assertTrue(h.f.room.hasMessagesLeftOnServer());
+        final String report = MamDiagnostics.recoveryReport();
+        assertTrue(report.contains("io=1 received=1 stored_new=0 durable=true reason=NEXT visible_new=0 dispositions=CONTROL"));
+        assertTrue(report.contains("io=2 received=1 stored_new=0 durable=true reason=NEXT visible_new=0 dispositions=RETRACTED_OR_MODERATED"));
+        assertTrue(report.contains("io=3 received=2 stored_new=2 durable=true reason=CAP visible_new=2"));
+        assertFalse(report.contains("archive-21"));
+        assertFalse(report.contains("synthetic 11"));
+    }
+
+    @Test public void invisiblePageBudgetLeavesManualCursorEvenWithoutATimeline() throws Exception {
+        final var h = fresh();
+        h.join();
+        for (int page = 0; page < 3; page++) {
+            final int n = 31 - 10 * page;
+            archivedControl(h, page, n, true);
+            h.finishMessages(page, false, n, n);
+        }
+        assertEquals(3, h.service.mamRequests.size());
+        assertEquals(0, h.f.room.countMessages());
+        assertTrue(h.f.room.hasMessagesLeftOnServer());
+        assertEquals("archive-11", h.f.room.getFirstMamReference());
+
+        inlineReader(h);
+        final var loaded = new AtomicInteger();
+        h.service.loadMoreMessages(h.f.room, 0, false, (count, room) -> loaded.addAndGet(count));
+        assertEquals(4, h.service.mamRequests.size());
+        assertEquals(MANUAL_PAGE, h.query(3).getMucHistoryPurpose());
+        assertEquals("archive-11", h.cursor(3, "before"));
+        archivedControl(h, 3, 1, true);
+        h.finishMessages(3, false, 1, 1);
+        assertEquals(0, loaded.get());
+        assertEquals("archive-1", h.cursor(4, "before"));
+        h.result(4, 0);
+        h.finishMessages(4, true, 0, 0);
+        assertEquals(1, loaded.get());
+        assertFalse(h.f.room.hasMessagesLeftOnServer());
+    }
+
+    @Test public void failedPersistenceOnSecondPageLeavesTheLastProvenCursor() throws Exception {
+        final var h = fresh();
+        h.join();
+        archivedControl(h, 0, 31, false);
+        h.finishMessages(0, false, 31, 31);
+        h.service.failureAt = 1;
+        h.service.realScsFailure = true;
+        h.result(1, 21);
+        h.finishMessages(1, false, 21, 21);
+
+        assertIncomplete(h);
+        assertEquals(2, h.service.mamRequests.size());
+        assertEquals("archive-31", h.f.room.getFirstMamReference());
+        assertEquals(0, h.f.room.countMessages());
+    }
+
+    @Test public void repeatedCursorCannotAuthorizeAnotherEmptyPage() throws Exception {
+        final var h = fresh();
+        h.join();
+        archivedControl(h, 0, 31, false);
+        h.finishMessages(0, false, 31, 31);
+        archivedControl(h, 1, 21, false);
+        h.finishMessages(1, false, 21, 21);
+        archivedControl(h, 2, 31, false);
+        h.finishMessages(2, true, 31, 31);
+
+        assertIncomplete(h);
+        assertEquals("archive-21", h.f.room.getFirstMamReference());
+        assertTrue(h.f.room.hasMessagesLeftOnServer());
+    }
+
+    @Test public void archiveFinAfterHistoryClearCannotMoveTheCursor() throws Exception {
+        final var h = fresh();
+        h.join();
+        archivedControl(h, 0, 31, false);
+        h.f.room.setLastClearHistory(h.floorTime + 60_000, null);
+        h.finishMessages(0, false, 31, 31);
+        assertNull(h.f.room.getFirstMamReference());
+        assertEquals(1, h.service.mamRequests.size());
+    }
+
+    private static void archivedControl(MamTestHarness h, int page, int n, boolean tombstone) {
+        final var envelope = h.envelope(h.id(page), n, h.floorTime + n * 1000L);
+        final var forwarded = (Forwarded) envelope.findChild("result", MAM).findChild("forwarded", Namespace.FORWARD);
+        final var stanza = forwarded.getMessage();
+        stanza.removeChild(stanza.findChild("body"));
+        if (tombstone) stanza.addChild("retracted", Namespace.MESSAGE_RETRACT);
+        else stanza.addChild("subject").setContent("synthetic historical subject");
+        h.parser.accept(envelope);
+    }
+
     @Test public void serverMayReturnFiveDurableResultsForRequestedMaxTen() throws Exception {
         var h = fresh(); h.join(); assertEquals(10, h.query(0).getRequestedPageSize());
         for (int n = 1; n <= 5; n++) h.result(0, n);

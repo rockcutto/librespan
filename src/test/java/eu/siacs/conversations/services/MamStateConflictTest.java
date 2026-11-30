@@ -83,6 +83,62 @@ public class MamStateConflictTest {
         assertEquals(1, h.service.mamRequests.size());
         assertNull(h.service.getMessageArchiveService().query(h.f.room, new MamReference(0), 0, false));
     }
+    @Test public void explicitEmptyHistoryButtonWaitsThenLoadsAnOlderPage() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        inlineReader(h);
+        final var firstClick = new Result();
+        final var secondClick = new Result();
+        h.service.loadMoreMessagesFromButton(h.f.room, 0, firstClick);
+        h.service.loadMoreMessagesFromButton(h.f.room, 0, secondClick);
+        h.drain();
+        assertEquals(List.of(QUERY_IN_PROGRESS), firstClick.reasons);
+        assertEquals(0, firstClick.callbacks);
+        assertEquals(1, secondClick.callbacks);
+        assertEquals(1, h.service.mamRequests.size());
+
+        h.finish(0, true, null, null); // No messages after the recovery anchor.
+        assertEquals(2, h.service.mamRequests.size());
+        assertEquals(MessageArchiveService.MucHistoryPurpose.MANUAL_PAGE, h.query(1).getMucHistoryPurpose());
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(1).getPagingOrder());
+        assertEquals(0, h.query(1).getEnd());
+        assertNull(h.query(1).getReference());
+        h.result(1, 1);
+        h.finish(1, true, "archive-1", "archive-1");
+        assertEquals(1, firstClick.callbacks);
+        assertEquals(1, firstClick.count);
+        assertEquals(1, h.f.room.countMessages());
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void emptyInitialArchiveCompletesTheWaitingButtonWithoutAnotherRequest() throws Exception {
+        final var h = initialBootstrap();
+        h.join();
+        inlineReader(h);
+        final var click = new Result();
+        h.service.loadMoreMessagesFromButton(h.f.room, 0, click);
+        assertEquals(0, click.callbacks);
+        h.finish(0, true, null, null);
+        assertEquals(1, click.callbacks);
+        assertEquals(List.of(QUERY_IN_PROGRESS, HISTORY_EXHAUSTED), click.reasons);
+        assertEquals(1, h.service.mamRequests.size());
+    }
+
+    @Test public void shutdownCompletesTheWaitingHistoryButtonWithoutSending() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        inlineReader(h);
+        final var click = new Result();
+        h.service.loadMoreMessagesFromButton(h.f.room, 0, click);
+        assertEquals(0, click.callbacks);
+        h.service.stopMucAndMamForShutdown();
+        h.drain();
+        assertEquals(1, click.callbacks);
+        assertEquals(List.of(QUERY_IN_PROGRESS, OFFLINE), click.reasons);
+        assertEquals(1, h.service.mamRequests.size());
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+    }
+
     @Test public void timeoutAndIqErrorReleaseOwnersForSafeExplicitRetry() throws Exception {
         for (boolean timeout : new boolean[]{false, true}) {
             var h = new MamTestHarness(); h.join();

@@ -86,6 +86,15 @@ final class MamTestHarness {
             @Override public boolean linkHistoricalMamIdentity(Conversation c, Message stored, String archiveId, String roomId) {
                 return updateMessage(stored, false);
             }
+            @Override public List<Message> getHistoricalMamIdentityCandidates(
+                    Conversation c, String archive, String roomId) {
+                return service.rows.values().stream().filter(m -> c.getUuid().equals(m.getConversationUuid())
+                        && (archive.equals(m.getServerMsgId()) || (roomId != null
+                            && (roomId.equals(m.getRoomStanzaId())
+                                || ((m.getRoomStanzaId() == null || m.getRoomStanzaId().isEmpty())
+                                    && roomId.equals(m.getServerMsgId()))))))
+                        .limit(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT).toList();
+            }
             @Override public List<Message> getHistoricalMamClientIdCandidates(
                     Conversation c, String id, String alternate, Jid sender, String occupant) {
                 return service.rows.values().stream().filter(m -> !m.isPrivateMessage()
@@ -99,6 +108,9 @@ final class MamTestHarness {
                 final var rows = service.rows.values().stream().filter(m -> id.equals(m.getRoomStanzaId())
                         && c.getUuid().equals(m.getConversationUuid())).limit(2).toList();
                 return rows.size() == 1 ? rows.get(0) : null;
+            }
+            @Override public Moderation getMessageModeration(Conversation c, String roomId) {
+                return c.getUuid().equals(f.room.getUuid()) ? service.moderations.get(roomId) : null;
             }
             @Override public ArrayList<Message> getMessages(Conversation c, int limit) {
                 service.historyProbeReads++;
@@ -208,6 +220,8 @@ final class MamTestHarness {
         final Map<String, Message> rows = new LinkedHashMap<>();
         final Set<String> simulatedCommitted = new HashSet<>();
         final Map<String, Boolean> readAtInsert = new LinkedHashMap<>();
+        final Map<String, eu.siacs.conversations.persistance.DatabaseBackend.Moderation> moderations =
+                new HashMap<>();
         @Override public void updateUnreadCountBadge() {}
 
         int calls, writes, failureAt = -1, failures, updates;

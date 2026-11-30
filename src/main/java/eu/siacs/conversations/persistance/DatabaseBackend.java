@@ -84,6 +84,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
         return live == null || archive.getUuid().equals(live.getUuid()) ? List.of(archive) : List.of(archive, live);
     }
 
+    default List<Message> getHistoricalMamIdentityCandidates(Conversation room, String archiveId, String roomId) {
+        return getMamMucIdentityCandidates(room, archiveId, roomId);
+    }
+
     default List<Message> getMamMucClientIdCandidates(Conversation room, String clientId, Jid sender) {
         final Message candidate = getMessageWithRemoteMsgId(room, clientId);
         return candidate != null && sender.equals(candidate.getCounterpart()) ? List.of(candidate) : List.of();

@@ -9979,6 +9979,10 @@ public class ConversationFragment extends XmppFragment
             return false;
         }
         final boolean mam = hasMamSupport(c) && !c.getContact().isBlocked();
+        if (c.getMode() == Conversation.MODE_MULTI && c.getNextCounterpart() == null) {
+            return mam && c.getLastClearHistory().getTimestamp() == 0
+                    && c.countMessages() == 0 && c.hasMessagesLeftOnServer();
+        }
         final MessageArchiveService service =
                 activity.xmppConnectionService.getMessageArchiveService();
         return mam

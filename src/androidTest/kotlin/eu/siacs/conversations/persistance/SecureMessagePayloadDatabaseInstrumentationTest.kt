@@ -474,6 +474,37 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertNull(databaseBackend.findSecureMessagePayloadReference(account, row.uuid))
     }
 
+    @Test
+    fun archiveUidBindingFinalizesTheOriginalPendingObjectAndItsReplayIsIdempotent() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        publishStoreObject(store, account, row.uuid, journal.contentId, "historical".toByteArray())
+        databaseBackend.writableDatabase.execSQL(
+            "UPDATE messages SET serverMsgId=NULL, roomStanzaId=?, remoteMsgId=?, read=0 WHERE uuid=?",
+            arrayOf("archive", "client", row.uuid),
+        )
+        val existing = databaseBackend.getHistoricalMamIdentityCandidates(room, "archive", "archive").single()
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, existing, "archive", "archive"))
+        val repository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        val replay = mamReplay(room).also { it.roomStanzaId = "archive"; it.remoteMsgId = "client" }
+        assertNull(repository.retryInitialFromMam(replay, row.uuid))
+        val current = databaseBackend.findSecureMessagePayloadReference(account, row.uuid)
+            ?: error("Missing current object")
+        assertEquals(journal.contentId, current.contentId)
+        assertEquals(SecureMessagePayloadMode.PROTECTED, databaseBackend.getSecureMessagePayloadMode(account, row.uuid))
+        assertTrue(databaseBackend.getSecureMessagePayloadPublications(account, row.uuid).isEmpty())
+        val after = databaseBackend.getMessageWithServerMsgId(room, "archive")
+        assertEquals(row.uuid, after.uuid)
+        assertFalse(after.isRead)
+        assertFalse(databaseBackend.linkHistoricalMamIdentity(room, after, "archive", "archive"))
+        assertEquals(current, databaseBackend.findSecureMessagePayloadReference(account, row.uuid))
+    }
+
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):
         Triple<Conversation, Message, SecureMessagePayloadPublicationRecord> {
         val account = Account(Jid.of("owner@example"), "")

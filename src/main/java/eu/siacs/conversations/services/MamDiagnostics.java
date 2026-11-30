@@ -4,6 +4,7 @@ import android.os.SystemClock;
 import android.util.Log;
 import eu.siacs.conversations.BuildConfig;
 import eu.siacs.conversations.entities.Conversation;
+import eu.siacs.conversations.xmpp.MamArchiveIdentity;
 import java.util.ArrayDeque;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -12,6 +13,10 @@ import java.util.function.LongSupplier;
 
 /** Aggregate debug metrics only. Never accepts JIDs, archive IDs, payloads or exceptions. */
 public final class MamDiagnostics {
+
+    public enum Disposition {
+        CONTROL, DUPLICATE, CORRECTION, RETRACTED_OR_MODERATED, POLICY, PREVIEW_FILTERED
+    }
     public static final String TAG = "LibreSpanMAM";
     public enum Reason {
         NEXT, COMPLETE, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
@@ -30,7 +35,7 @@ public final class MamDiagnostics {
         SCS_ROW_RETIRED, SCS_ROW_CLASSIFICATION, SCS_ROW_MODE, SCS_ROW_REFERENCE,
         SCS_ROW_JOURNAL, SCS_ROW_ID_COLLISION, MUC_DUPLICATE_IDENTITY,
         MUC_ID_CLIENT_ONLY, MUC_ID_MULTIPLE_CLIENT_MATCHES, MUC_ID_RESIDENT_ONLY,
-        MUC_ID_ROOM_CONFLICT, MUC_ID_REFLECTION_CONFLICT, MUC_ID_LEGACY_PROOF_MISSING, GAP_IDENTITY_CONFLICT,
+        MUC_ID_ROOM_CONFLICT, MUC_ID_ARCHIVE_MAPPING_REQUIRED, MUC_ID_REFLECTION_CONFLICT, MUC_ID_LEGACY_PROOF_MISSING, GAP_IDENTITY_CONFLICT,
         MODERATION_NOT_DURABLE, RETRACTION_NOT_DURABLE, RETRACTION_INVALID,
         RETRACTION_ID_CONFLICT, RETRACTION_TARGET_CONFLICT, RETRACTION_SENDER_CONFLICT,
         RETRACTION_OCCUPANT_CONFLICT, RETRACTION_CAPACITY, RETRACTION_WRITE, REFLECTION_NOT_DURABLE,
@@ -46,6 +51,12 @@ public final class MamDiagnostics {
         RESULT_MISSING_QUERY_ID, RESULT_WRONG_QUERY_ID, RESULT_WRONG_GENERATION,
         RESULT_MEMBERSHIP_CHANGED, RESULT_PAGE_CLOSED, IQ_WRONG_SENDER, IQ_WRONG_GENERATION,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED
+    }
+
+    public enum ArchiveIdentityOutcome {
+        ROOM_ID_CONFLICT, CLIENT_ONLY, COLLISION_BLOCKED, PROOF_REJECTED, ARCHIVE_UID_MATCH, EXACT_MATCH,
+        ROOM_ID_DISAMBIGUATED, LINKED, PERSISTED, SCS_RECOVERED, NOT_DURABLE, LINK_REJECTED,
+        TOMBSTONE, TOMBSTONE_PROOF_REQUIRED
     }
 
     public enum IdentityIssue {
@@ -92,6 +103,22 @@ public final class MamDiagnostics {
     }
 
     record RecoveryTrace(long room, long pass, boolean reconnectGap) {
+        void mucQuery(MessageArchiveService.Query query, long attempt) {
+            if (!BuildConfig.DEBUG) return;
+            log("event=MUC_MAM_QUERY io=" + attempt + " purpose=" + query.getMucHistoryPurpose()
+                    + " direction=" + query.getPagingOrder() + " preview=" + query.isRecoveryPreview()
+                    + " version=" + query.version + " start=" + (query.getStart() != 0)
+                    + " end=" + (query.getEnd() != 0) + " cursor=" + (query.getReference() != null)
+                    + " max=" + query.getRequestedPageSize() + " " + mucCapabilities(query.getConversation()));
+        }
+
+        void mucQueryResult(long attempt, int received, int stored, boolean durable, Reason reason,
+                            int visible, String dispositions) {
+            log("event=MUC_MAM_RESULT io=" + attempt + " received=" + received + " stored_new=" + stored
+                    + " durable=" + durable + " reason=" + reason + " visible_new=" + visible
+                    + (received > 0 && stored == 0 ? " dispositions=" + dispositions : ""));
+        }
+
         void start(long savedPages, boolean recent) {
             log("event=START saved_pages=" + savedPages + " recent_first=" + recent);
         }
@@ -109,6 +136,17 @@ public final class MamDiagnostics {
 
         void transport(Transport stage, long attempt) {
             log("event=TRANSPORT stage=" + stage + " io=" + attempt);
+        }
+
+        void archiveIdentity(long attempt, MessageArchiveService.Version version, MamArchiveIdentity.RoomId wire,
+                MamArchiveIdentity.Selection candidates, ArchiveIdentityOutcome outcome) {
+            log("event=ARCHIVE_IDENTITY io=" + attempt + " mam=" + version + " room_id=" + wire.status()
+                    + " raw=" + wire.raw() + " room_issuer=" + wire.roomIssuer() + " sid_support=" + wire.advertised()
+                    + (candidates == null ? "" : " candidates=" + candidates.matches().size()
+                        + " saturated=" + (candidates.collision() == MamArchiveIdentity.Collision.SATURATED)
+                        + " matches=" + candidates.matches() + " collision=" + candidates.collision()
+                        + " archive_claimed_elsewhere=" + candidates.archiveClaimedElsewhere())
+                    + " outcome=" + outcome);
         }
 
         void historicalIdentity(long attempt, HistoricalIdentity facts) {
@@ -160,6 +198,31 @@ public final class MamDiagnostics {
             if (RECOVERY_HISTORY.isEmpty()) return "";
             return "\nMAM recovery\n" + String.join("\n", RECOVERY_HISTORY) + "\n";
         }
+    }
+
+    enum AnchorSource { DISCOVERY_WAIT, EMPTY, LOCAL_TAIL, HISTORY_CLEAR, BEFORE_DISCOVERY, SAVED_RECOVERY, SAVED_GAP }
+
+    static void mucHistoryJoin(Conversation room, AnchorSource source, boolean hasTime, boolean hasCursor) {
+        if (!BuildConfig.DEBUG) return;
+        recoveryTrace(room, false).log("event=MUC_HISTORY_JOIN source=" + source
+                + " anchor_time=" + hasTime + " anchor_cursor=" + hasCursor
+                + " resident=" + room.countMessages() + " " + mucCapabilities(room));
+    }
+
+    enum LocalHistoryProbe { EMPTY, NONEMPTY, UNAVAILABLE }
+
+    static void mucHistoryProbe(Conversation room, LocalHistoryProbe result) {
+        if (BuildConfig.DEBUG) recoveryTrace(room, false).log("event=MUC_HISTORY_PROBE local=" + result);
+    }
+
+    static void mucMamDiscovered(Conversation room) {
+        if (BuildConfig.DEBUG) recoveryTrace(room, false).log("event=MUC_MAM_DISCOVERED " + mucCapabilities(room));
+    }
+
+    private static String mucCapabilities(Conversation room) {
+        final var options = room.getMucOptions();
+        return "disco=" + options.hasDiscoveredConfiguration() + " mam=" + options.mamSupport()
+                + " sid=" + options.hasFeature(eu.siacs.conversations.xml.Namespace.STANZA_IDS) + " occupant=" + options.occupantId();
     }
 
     /** Measures synchronous adapter notification only, not layout, draw or frame time. */

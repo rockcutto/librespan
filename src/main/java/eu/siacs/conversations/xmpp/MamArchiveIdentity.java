@@ -1,0 +1,124 @@
+package eu.siacs.conversations.xmpp;
+
+import com.google.common.base.Strings;
+import eu.siacs.conversations.entities.Message;
+import eu.siacs.conversations.xml.Element;
+import eu.siacs.conversations.xml.Namespace;
+import java.util.Collections;
+import java.util.List;
+
+/** Server identity evidence for one result in a chronological MUC archive pass. */
+public final class MamArchiveIdentity {
+    public static final int CANDIDATE_LIMIT = 5; // The final slot signals saturation.
+
+    private MamArchiveIdentity() {}
+
+    public enum RoomIdStatus {
+        ACCEPTED, ABSENT, BY_MISMATCH, INVALID_BY, INVALID_ID, CONFLICT, SUPPORT_UNCONFIRMED
+    }
+
+    public record RoomId(String id, RoomIdStatus status, int raw, int roomIssuer, boolean advertised) {
+        public boolean permitsArchiveUid() {
+            return advertised && (status == RoomIdStatus.ABSENT || status == RoomIdStatus.BY_MISMATCH);
+        }
+    }
+
+    public static RoomId inspect(Element message, Jid room, boolean advertised) {
+        String id = null;
+        int raw = 0;
+        int issuer = 0;
+        boolean invalidBy = false;
+        boolean invalidId = false;
+        boolean conflict = false;
+        for (Element child : message.getChildren()) {
+            if (!"stanza-id".equals(child.getName()) || !Namespace.STANZA_IDS.equals(child.getNamespace())) continue;
+            raw++;
+            final Jid by = Jid.Invalid.getNullForInvalid(child.getAttributeAsJid("by"));
+            if (by == null) invalidBy = true;
+            if (!room.equals(by)) continue;
+            issuer++;
+            final String value = child.getAttribute("id");
+            if (value == null || value.isBlank()) invalidId = true;
+            else if (id != null && !id.equals(value)) conflict = true;
+            else id = value;
+        }
+        final RoomIdStatus status = conflict ? RoomIdStatus.CONFLICT
+                : invalidId ? RoomIdStatus.INVALID_ID
+                : id != null ? advertised ? RoomIdStatus.ACCEPTED : RoomIdStatus.SUPPORT_UNCONFIRMED
+                : raw == 0 ? RoomIdStatus.ABSENT : invalidBy ? RoomIdStatus.INVALID_BY : RoomIdStatus.BY_MISMATCH;
+        return new RoomId(status == RoomIdStatus.ACCEPTED ? id : null, status, raw, issuer, advertised);
+    }
+
+    public enum Match { ARCHIVE, ROOM, ARCHIVE_AND_ROOM, LEGACY_ROOM, CLIENT, RESIDENT, NONE }
+
+    public enum Collision {
+        NONE, SATURATED, DUPLICATE_ID_PAIR, MULTIPLE_ARCHIVE, MULTIPLE_ROOM,
+        ARCHIVE_VS_ROOM, LEGACY_SERVER_ID, MULTIPLE_CLIENT
+    }
+
+    public record Selection(Message row, Collision collision, List<Match> matches,
+                            boolean archiveClaimedElsewhere) {}
+
+    public static Selection weakCandidates(int count, boolean multiple, boolean saturated, Match match) {
+        final Collision collision = saturated ? Collision.SATURATED : multiple ? Collision.MULTIPLE_CLIENT : Collision.NONE;
+        return new Selection(null, collision, Collections.nCopies(count, match), false);
+    }
+
+    public static Selection select(List<Message> candidates, String archive, String room, boolean explicitRoom) {
+        final List<Match> matches = candidates.stream().map(row -> match(row, archive, room)).toList();
+        if (matches.size() >= CANDIDATE_LIMIT) return new Selection(null, Collision.SATURATED, matches, false);
+        if (matches.isEmpty()) return new Selection(null, Collision.NONE, matches, false);
+        if (matches.size() == 1) {
+            final Message candidate = matches.get(0) == Match.NONE ? null : candidates.get(0);
+            return new Selection(candidate, Collision.NONE, matches, false);
+        }
+        int archives = 0;
+        int rooms = 0;
+        int pairs = 0;
+        Message roomOwner = null;
+        for (int i = 0; i < matches.size(); ++i) {
+            final Match match = matches.get(i);
+            if (match == Match.ARCHIVE || match == Match.ARCHIVE_AND_ROOM) archives++;
+            if (match == Match.ROOM || match == Match.ARCHIVE_AND_ROOM) {
+                rooms++;
+                roomOwner = candidates.get(i);
+            }
+            if (match == Match.ARCHIVE_AND_ROOM) pairs++;
+        }
+        final Collision collision = pairs > 1 ? Collision.DUPLICATE_ID_PAIR
+                : rooms > 1 ? Collision.MULTIPLE_ROOM
+                : archives > 1 ? Collision.MULTIPLE_ARCHIVE
+                : archives > 0 && rooms > 0 && pairs == 0 ? Collision.ARCHIVE_VS_ROOM
+                : Collision.LEGACY_SERVER_ID;
+
+        if (explicitRoom && rooms == 1) {
+            boolean archiveClaim = false;
+            for (int i = 0; i < matches.size(); ++i) {
+                final Message other = candidates.get(i);
+                if (other == roomOwner) continue;
+                final Match match = matches.get(i);
+                final boolean historicalAlias = match == Match.ARCHIVE && archive.equals(other.getRoomStanzaId());
+                // A retired shadow can require additional disposition evidence. Keep all rows intact.
+                if ((match != Match.LEGACY_ROOM && !historicalAlias)
+                        || other.isDeleted() || other.isRetracted() || other.isModerated()) {
+                    return new Selection(null, collision, matches, false);
+                }
+                archiveClaim |= historicalAlias;
+            }
+            return new Selection(roomOwner, collision, matches, archiveClaim);
+        }
+        return new Selection(null, collision, matches, false);
+    }
+
+    private static Match match(Message row, String archive, String room) {
+        final boolean sameArchive = archive.equals(row.getServerMsgId());
+        if (room != null && room.equals(row.getRoomStanzaId())) {
+            return sameArchive ? Match.ARCHIVE_AND_ROOM : Match.ROOM;
+        }
+        if (sameArchive) return Match.ARCHIVE;
+        if (room != null && Strings.isNullOrEmpty(row.getRoomStanzaId()) && room.equals(row.getServerMsgId())) {
+            return Match.LEGACY_ROOM;
+        }
+        return Match.NONE;
+    }
+}

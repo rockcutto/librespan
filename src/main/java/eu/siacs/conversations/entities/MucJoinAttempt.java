@@ -1,5 +1,6 @@
 package eu.siacs.conversations.entities;
 
+import eu.siacs.conversations.xmpp.mam.MamReference;
 import java.util.UUID;
 import java.util.concurrent.Future;
 
@@ -29,6 +30,17 @@ public final class MucJoinAttempt {
     private boolean catchupClaimed;
     private Future<?> timeout;
     private boolean discoRetried;
+    private MamReference historyBeforeDisco;
+
+    public synchronized void rememberHistoryBeforeDisco(MamReference floor) {
+        if (historyBeforeDisco == null) historyBeforeDisco = floor;
+    }
+
+    public synchronized MamReference takeHistoryBeforeDisco() {
+        final MamReference floor = historyBeforeDisco;
+        historyBeforeDisco = null;
+        return floor;
+    }
 
     public synchronized boolean claimDiscoRetry() {
         if (!pending || sent || discoRetried) return false;
