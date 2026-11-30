@@ -570,6 +570,12 @@ public class MucRecoverySystemTest {
             return repository;
         }
         @Override public boolean persistIncomingMessage(Message m) {
+            return persistIncomingMessage(m, ignored -> {});
+        }
+
+        @Override protected boolean persistIncomingMessage(
+                Message m,
+                java.util.function.Consumer<MamDiagnostics.Reason> failure) {
             if (m == null || m.getUuid() == null || m.getConversationUuid() == null) return false;
             final String committedConversation = committedMessageConversations.get(m.getUuid());
             if (committedConversation != null && !committedConversation.equals(m.getConversationUuid())) return false;

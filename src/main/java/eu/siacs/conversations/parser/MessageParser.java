@@ -1787,13 +1787,15 @@ public class MessageParser extends AbstractParser
                         query != null || message.getServerMsgId() != null
                                 || message.getRemoteMsgId() != null
                                 || account.getXmppConnection().isWaitingForSmCatchup();
+                if (needsDurableIdentityCheck && message.getServerMsgId() != null
+                        && (duplicate == null || (query != null && query.isDurableMucRecovery()
+                            && !message.getServerMsgId().equals(duplicate.getServerMsgId())))) {
+                    final Message archived = mXmppConnectionService.databaseBackend.getMessageWithServerMsgId(
+                            conversation, message.getServerMsgId());
+                    if (archived != null) duplicate = archived;
+                }
                 if (duplicate == null && needsDurableIdentityCheck) {
-                    if (message.getServerMsgId() != null) {
-                        duplicate =
-                                mXmppConnectionService.databaseBackend.getMessageWithServerMsgId(
-                                        conversation, message.getServerMsgId());
-                    }
-                    if (duplicate == null && message.getRemoteMsgId() != null) {
+                    if (message.getRemoteMsgId() != null) {
                         final Message archivedCandidate =
                                 mXmppConnectionService.databaseBackend.getMessageWithRemoteMsgId(
                                         conversation, message.getRemoteMsgId());
@@ -1826,6 +1828,7 @@ public class MessageParser extends AbstractParser
                         if (!roomIdSaved && (mamResult != null ||
                                 eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation())) {
                             duplicate.setRoomStanzaId(null); // Retry must not trust an unsaved resident mutation.
+                            if (query != null) query.noteRecoveryFailure(MamDiagnostics.Reason.SQL_DUPLICATE_UPDATE);
                             mamOutcome(mamResult, false);
                             return;
                         }
@@ -1842,6 +1845,7 @@ public class MessageParser extends AbstractParser
                         } else {
                             serverMsgIdUpdated = false;
                             if (mamResult != null) duplicate.setServerMsgId(null);
+                            if (query != null) query.noteRecoveryFailure(MamDiagnostics.Reason.SQL_DUPLICATE_UPDATE);
                             mamOutcome(mamResult, false);
                             Log.e(Config.LOGTAG, "failed to update message");
                         }
@@ -1857,12 +1861,12 @@ public class MessageParser extends AbstractParser
                     if (mamResult != null ||
                             eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                         boolean durable = mXmppConnectionService.isMamMessagePersisted(duplicate);
-                        if (!durable && query != null && query.isDurableMucRecovery()
-                                && !query.isRecoveryPreview()) {
-                            durable = mXmppConnectionService.retryMamProtectedOriginal(message, duplicate);
-                        }
                         if (!durable && query != null && query.isDurableMucRecovery()) {
-                            query.noteRecoveryFailure(mXmppConnectionService.mamRecoveryContentFailure(message));
+                            final var failure = query.isRecoveryPreview()
+                                    ? MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE
+                                    : mXmppConnectionService.retryMamProtectedOriginal(message, duplicate);
+                            durable = failure == null;
+                            if (!durable) query.noteRecoveryFailure(failure);
                         }
                         mamOutcome(mamResult, durable);
                     }
@@ -1881,17 +1885,18 @@ public class MessageParser extends AbstractParser
             final long mamPersistStarted = query == null ? 0 : query.diagnostics.begin();
             boolean mamPersisted = false;
             try {
-                mamPersisted = query == null
-                        ? mXmppConnectionService.persistIncomingMessage(message)
-                        : mXmppConnectionService.persistIncomingMamMessage(message);
+                if (query == null) {
+                    mamPersisted = mXmppConnectionService.persistIncomingMessage(message);
+                } else if (query.isDurableMucRecovery()) {
+                    mamPersisted = mXmppConnectionService.persistIncomingMamMessage(message, query::noteRecoveryFailure);
+                } else {
+                    mamPersisted = mXmppConnectionService.persistIncomingMamMessage(message);
+                }
             } finally {
                 if (query != null) query.diagnostics.persisted(mamPersistStarted, mamPersisted);
             }
             mamOutcome(mamResult, mamPersisted);
             if (!mamPersisted) {
-                if (query != null && query.isDurableMucRecovery()) {
-                    query.noteRecoveryFailure(mXmppConnectionService.mamRecoveryContentFailure(message));
-                }
                 // Fail closed: transient parser plaintext must never surface when protected
                 // publication failed or remains ambiguous.
                 return;
@@ -2348,8 +2353,9 @@ public class MessageParser extends AbstractParser
             }
         }
         } catch (RuntimeException | Error failure) {
-            if (query != null && failure instanceof eu.siacs.conversations.storage.secure.OmemoSessionVaultException) {
-                query.noteRecoveryFailure(MamDiagnostics.Reason.OMEMO_VAULT);
+            if (query != null) {
+                query.noteRecoveryFailure(failure instanceof eu.siacs.conversations.storage.secure.OmemoSessionVaultException
+                        ? MamDiagnostics.Reason.OMEMO_VAULT : MamDiagnostics.Reason.PARSER_FAILURE);
             }
             mamOutcome(mamResult, false); // Latch before transport can process a subsequent fin.
             throw failure;

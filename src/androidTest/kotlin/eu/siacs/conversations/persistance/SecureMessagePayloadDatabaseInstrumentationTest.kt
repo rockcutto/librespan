@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import eu.siacs.conversations.entities.Account
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
+import eu.siacs.conversations.services.MamDiagnostics.Reason
 import eu.siacs.conversations.storage.secure.DatabaseSecureMessagePayloadCoordinator
 import eu.siacs.conversations.storage.secure.MessagePayloadClassification
 import eu.siacs.conversations.storage.secure.RuntimeSecureContentStore
@@ -20,6 +21,8 @@ import eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationReco
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadRetirementPhase
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadRetirementRecord
 import eu.siacs.conversations.storage.secure.SecureOutgoingTextPayloadContext
+import eu.siacs.conversations.storage.secure.SecureMessageTextRepository
+import eu.siacs.conversations.xmpp.Jid
 import java.io.IOException
 import java.util.UUID
 import org.junit.After
@@ -320,6 +323,102 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         )
         expectIOException { coordinator.open(reference) }
     }
+
+    @Test
+    fun mamFinalizesTheSameCommittedObjectAfterInterruptedJournalRemoval() {
+        for (mode in listOf(SecureMessagePayloadMode.PENDING, SecureMessagePayloadMode.UNAVAILABLE)) {
+            val (room, row, journal) = mamOriginal(
+                SecureMessagePayloadPublicationPhase.STORE_COMMITTED, mode,
+            )
+            val store = RuntimeSecureContentStore(context, registeredRegistry(room.account.uuid))
+            publishStoreObject(store, room.account.uuid, row.uuid, journal.contentId, "historical".toByteArray())
+            val repository = SecureMessageTextRepository(
+                DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+            )
+            assertEquals(Reason.SCS_REPLAY_MISMATCH, repository.retryInitialFromMam(mamReplay(room, "wrong"), row.uuid))
+            assertNull(databaseBackend.findSecureMessagePayloadReference(room.account.uuid, row.uuid))
+
+            val db = databaseBackend.writableDatabase
+            db.execSQL("CREATE TRIGGER interrupt_mam_finalization BEFORE DELETE ON secure_message_payload_publication" +
+                " BEGIN SELECT RAISE(ABORT,'interrupted'); END")
+            try {
+                assertEquals(Reason.SCS_JOURNAL_FINALIZE, repository.retryInitialFromMam(mamReplay(room), row.uuid))
+                assertEquals(journal.contentId,
+                    databaseBackend.findSecureMessagePayloadReference(room.account.uuid, row.uuid)?.contentId)
+            } finally {
+                db.execSQL("DROP TRIGGER interrupt_mam_finalization")
+            }
+
+            val restarted = SecureMessageTextRepository(
+                DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+            )
+            val retry = mamReplay(room)
+            assertNull(restarted.retryInitialFromMam(retry, row.uuid))
+            assertEquals(row.uuid, retry.uuid)
+            assertEquals("historical", retry.body)
+            assertEquals(journal.contentId,
+                databaseBackend.findSecureMessagePayloadReference(room.account.uuid, row.uuid)?.contentId)
+            assertEquals(1, store.findByMessage(room.account.uuid, row.uuid).size)
+            assertTrue(databaseBackend.getSecureMessagePayloadPublications(room.account.uuid, row.uuid).isEmpty())
+            assertEquals("", databaseBackend.getMessageWithServerMsgId(room, "archive").body)
+        }
+    }
+
+    @Test
+    fun mamReplacesAProvenAbortedAttemptOnlyForTheExactOriginal() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.FAILED, SecureMessagePayloadMode.PENDING,
+        )
+        val store = RuntimeSecureContentStore(context, registeredRegistry(room.account.uuid))
+        val abandoned = store.allocate(SecureContentMetadata(
+            accountUuid = room.account.uuid, contentId = journal.contentId,
+            namespace = journal.namespace, messageUuid = row.uuid,
+        ))
+        val writer = store.beginWrite(abandoned)
+        val repository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        assertEquals(Reason.SCS_STORE_UNRESOLVED, repository.retryInitialFromMam(mamReplay(room), row.uuid))
+        writer.abort()
+
+        val wrongSender = mamReplay(room).also { it.counterpart = Jid.of("room@example/other") }
+        assertEquals(Reason.SCS_JOURNAL_CONFLICT, repository.retryInitialFromMam(wrongSender, row.uuid))
+        assertEquals(journal, databaseBackend.getSecureMessagePayloadPublications(room.account.uuid, row.uuid).single())
+        assertNull(databaseBackend.findSecureMessagePayloadReference(room.account.uuid, row.uuid))
+        val retry = mamReplay(room)
+        assertNull(repository.retryInitialFromMam(retry, row.uuid))
+        assertEquals(row.uuid, retry.uuid)
+        assertEquals("historical", retry.body)
+        assertNull(store.find(room.account.uuid, journal.contentId))
+        assertTrue(databaseBackend.getSecureMessagePayloadPublications(room.account.uuid, row.uuid).isEmpty())
+        assertEquals("", databaseBackend.getMessageWithServerMsgId(room, "archive").body)
+    }
+
+    private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):
+        Triple<Conversation, Message, SecureMessagePayloadPublicationRecord> {
+        val account = Account(Jid.of("owner@example"), "")
+        val room = Conversation(freshId("room"), "test", null, account.uuid, Jid.of("room@example"),
+            1L, 0, Conversation.MODE_MULTI, "{}", null).also { it.account = account }
+        val db = databaseBackend.writableDatabase
+        db.execSQL("INSERT INTO accounts(uuid) VALUES(?)", arrayOf(account.uuid))
+        db.execSQL("INSERT INTO conversations(uuid,accountUuid,mode) VALUES(?,?,?)",
+            arrayOf(room.uuid, account.uuid, Conversation.MODE_MULTI))
+        val row = mamReplay(room)
+        assertTrue(databaseBackend.createProtectedTextMessage(row, account.uuid))
+        assertTrue(databaseBackend.updateSecureMessagePayloadMode(account.uuid, row.uuid, mode))
+        val journal = SecureMessagePayloadPublicationRecord(
+            freshId("publication"), account.uuid, row.uuid, freshId("content"),
+            SecureMessagePayloadContext.NAMESPACE, phase, 1L, 1L,
+        )
+        assertTrue(databaseBackend.createSecureMessagePayloadPublication(journal))
+        return Triple(room, row, journal)
+    }
+
+    private fun mamReplay(room: Conversation, body: String = "historical"): Message =
+        Message(room, body, Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED).also {
+            it.counterpart = Jid.of("room@example/peer")
+            it.serverMsgId = "archive"
+        }
 
     private fun publishStoreObject(
         store: RuntimeSecureContentStore,

@@ -6,6 +6,7 @@ import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRunt
 import eu.siacs.conversations.entities.Account
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
+import eu.siacs.conversations.services.MamDiagnostics.Reason
 import eu.siacs.conversations.entities.OwnEditOpening
 import im.conversations.android.xmpp.model.correction.Replace
 import im.conversations.android.xmpp.model.stanza.Message as Packet
@@ -330,7 +331,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 val head = store.find(ref.accountUuid, ref.contentId)
                 if (head == null || head.messageUuid != ref.messageUuid || head.namespace != ref.namespace ||
                     head.accountUuid != ref.accountUuid || head.contentId != ref.contentId ||
-                    head.state != SecureContentState.COMMITTED) null else verifyEditObject(head)
+                    head.state != SecureContentState.COMMITTED) null else verifyCommittedText(head)
             } else {
                 matchesLocalBody(ref, echo.body)
             }
@@ -357,7 +358,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             snapshot.state != SecureContentState.COMMITTED) return null
         val expected = SecureTextPayload.encodeUtf8(text)
         try {
-            return verifyEditObject(snapshot, expected)
+            return verifyCommittedText(snapshot, expected)
         } finally {
             expected.fill(0)
         }
@@ -849,6 +850,96 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         return repaired
     }
 
+    /**
+     * Runs under the same monitor as publication recovery and retirement. A journal stays
+     * authoritative until the original object has been verified or its absence proved.
+     */
+    @Synchronized
+    internal fun recoverMamOriginal(
+        replay: Message,
+        journal: SecureMessagePayloadPublicationRecord,
+        expected: ByteArray,
+    ): Reason? {
+        val generation = privacyGeneration()
+        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            return Reason.SCS_UNAVAILABLE
+        }
+        val runtime = store as? RuntimeSecureContentStore
+        if (journal.hasEditIntent || journal.previousContentId != null ||
+            journal.namespace != SecureMessagePayloadContext.NAMESPACE
+        ) return Reason.SCS_JOURNAL_CONFLICT
+
+        fun snapshot(): SecureContentObject? =
+            if (runtime != null) runtime.findForPublicationRecovery(journal.accountUuid, journal.contentId)
+            else store.find(journal.accountUuid, journal.contentId)
+
+        val candidate = try {
+            snapshot()
+        } catch (_: Exception) {
+            return Reason.SCS_STORE_UNRESOLVED
+        }
+        if (candidate != null && (candidate.accountUuid != journal.accountUuid ||
+                candidate.contentId != journal.contentId || candidate.messageUuid != journal.messageUuid ||
+                candidate.namespace != journal.namespace)
+        ) return Reason.SCS_JOURNAL_CONFLICT
+
+        if (candidate?.state == SecureContentState.COMMITTED) {
+            try {
+                if (!databaseBackend.canResolveMamProtectedOriginalPublication(replay, journal, false)) {
+                    return Reason.SCS_JOURNAL_CONFLICT
+                }
+            } catch (_: RuntimeException) {
+                return Reason.SCS_RESERVATION_WRITE
+            }
+            try {
+                if (!verifyCommittedText(candidate, expected)) return Reason.SCS_REPLAY_MISMATCH
+            } catch (_: Exception) {
+                return Reason.SCS_PAYLOAD_VERIFY
+            }
+            if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                return Reason.SCS_UNAVAILABLE
+            }
+            try {
+                if (!databaseBackend.resolveMamProtectedOriginalPublication(replay, journal, false)) {
+                    return Reason.SCS_JOURNAL_CONFLICT
+                }
+                val reference = SecureMessagePayloadReference(
+                    journal.accountUuid, journal.messageUuid, journal.contentId, journal.namespace,
+                )
+                indexPublishedPlaintext(reference, expected)
+                check(promoteOutgoingTextModeIfTracked(journal))
+                retirePublicationEvidence(journal)
+            } catch (_: Exception) {
+                return Reason.SCS_JOURNAL_FINALIZE
+            }
+            return null
+        }
+
+        if (candidate != null && candidate.state != SecureContentState.ABORTED &&
+            candidate.state != SecureContentState.FAILED
+        ) return Reason.SCS_STORE_UNRESOLVED
+        // Only the runtime's strict lookup distinguishes absence from unreadable metadata.
+        if (runtime == null) return Reason.SCS_STORE_UNRESOLVED
+        try {
+            if (!databaseBackend.canResolveMamProtectedOriginalPublication(replay, journal, true)) {
+                return Reason.SCS_JOURNAL_CONFLICT
+            }
+            if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                return Reason.SCS_UNAVAILABLE
+            }
+            if (candidate != null) {
+                runtime.delete(journal.accountUuid, journal.contentId)
+                if (snapshot() != null) return Reason.SCS_JOURNAL_CLEANUP
+            }
+            if (!databaseBackend.resolveMamProtectedOriginalPublication(replay, journal, true)) {
+                return Reason.SCS_JOURNAL_CONFLICT
+            }
+        } catch (_: Exception) {
+            return Reason.SCS_JOURNAL_CLEANUP
+        }
+        return null
+    }
+
     @Synchronized
     override fun recoverInterruptedPublications() {
         databaseBackend.getSecureMessagePayloadPublications().forEach { publication ->
@@ -935,7 +1026,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
-    private fun verifyEditObject(snapshot: SecureContentObject, expected: ByteArray? = null): Boolean {
+    private fun verifyCommittedText(snapshot: SecureContentObject, expected: ByteArray? = null): Boolean {
         store.open(snapshot.handle).use { session ->
             val buffer = ByteArray(8192)
             try {
@@ -946,7 +1037,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                         val count = input.read(buffer)
                         if (count < 0) break
                         if (count == 0 || count > MAXIMUM_TEXT_BYTES - total) {
-                            throw IOException("Invalid protected edit payload")
+                            throw IOException("Invalid committed protected payload")
                         }
                         if (matches && expected != null && (count > expected.size - total ||
                                 (0 until count).any { buffer[it] != expected[total + it] })) {
@@ -958,7 +1049,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 val terminal = session.verifyTerminal()
                 if (terminal.handle != snapshot.handle || terminal.messageUuid != snapshot.messageUuid ||
                     terminal.namespace != snapshot.namespace || terminal.state != SecureContentState.COMMITTED) {
-                    throw IOException("Protected edit terminal identity changed")
+                    throw IOException("Committed protected payload terminal identity changed")
                 }
                 return expected == null || (matches && expected.size == total)
             } finally {
@@ -1017,9 +1108,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     check(old != null && old.accountUuid == previous.accountUuid &&
                         old.contentId == previous.contentId && old.messageUuid == previous.messageUuid &&
                         old.namespace == previous.namespace && old.state == SecureContentState.COMMITTED)
-                    verifyEditObject(old)
+                    verifyCommittedText(old)
                 }
-                verifyEditObject(objectSnapshot)
+                verifyCommittedText(objectSnapshot)
                 requireEditAccess(generation)
                 databaseBackend.acceptCommittedEdit(publication.publicationId, newReference) {
                     SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
@@ -1061,6 +1152,10 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 "Previous secure message payload remains available"
             }
         }
+        retirePublicationEvidence(publication)
+    }
+
+    private fun retirePublicationEvidence(publication: SecureMessagePayloadPublicationRecord) {
         check(
             databaseBackend.updateSecureMessagePayloadPublication(
                 publication.publicationId,

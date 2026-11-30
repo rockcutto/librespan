@@ -51,6 +51,24 @@ public class MamProtectedOriginalReservationTest {
         }
     }
 
+    @Test public void absentClientIdRequiresAnExactUniqueArchiveIdentity() {
+        for (String absent : new String[] {"NULL", "''"}) {
+            try (var db = schema()) {
+                db.execSQL("UPDATE messages SET remoteMsgId=" + absent);
+                assertEquals(0, reserve(db, "archive", "remote"));
+                assertEquals(0, reserve(db, "wrong-archive", ""));
+                assertEquals(1, reserve(db, "archive", ""));
+                db.execSQL("INSERT INTO messages SELECT 'collision',conversationUuid,serverMsgId,"
+                        + "remoteMsgId,counterpart,encryption,axolotl_fingerprint,status,type,"
+                        + "carbon,body,edited,deleted,retracted,moderated FROM messages WHERE uuid='target'");
+                assertEquals(0, reserve(db, "archive", ""));
+            }
+        }
+        try (var db = schema()) {
+            assertEquals(0, reserve(db, "archive", ""));
+        }
+    }
+
     private static SQLiteDatabase schema() {
         final SQLiteDatabase db = SQLiteDatabase.create(null);
         db.execSQL("CREATE TABLE conversations(uuid TEXT, accountUuid TEXT, mode INTEGER)");
@@ -72,7 +90,6 @@ public class MamProtectedOriginalReservationTest {
         final var values = new ContentValues();
         values.put("mode", "pending");
         return db.update("secure_message_payload_mode", values, DatabaseBackendImpl.mamProtectedOriginalReservation(),
-                new String[] {"account", "target", "room", archive, remote, "room@example/nick", "0", "",
-                        "account", "target", "account", "target", "account", "target"});
+                new String[] {"account", "target", "room", archive, remote, "room@example/nick", "0", ""});
     }
 }

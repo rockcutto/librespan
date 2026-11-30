@@ -197,7 +197,8 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     interface RecoveryWriter {
-        boolean write(MucRecoveryState expected, long floor, String namespace, MucRecoveryProgress progress);
+        boolean write(MucRecoveryState expected, long floor, String namespace,
+                MucRecoveryProgress progress, MamDiagnostics.RecoveryTrace trace);
     }
 
     private static final class Recovery {
@@ -210,11 +211,13 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final java.util.function.Consumer<XmppConnectionService.HistoryActionResult> completed;
         final HashSet<String> cursors = new HashSet<>();
         final String initialCursor;
+        final MamDiagnostics.RecoveryTrace trace;
         boolean resetCursor;
 
-        Recovery(MucRecoveryState marker, long floor, MucRecoveryProgress saved, XmppConnection connection,
+        Recovery(Conversation room, MucRecoveryState marker, long floor, MucRecoveryProgress saved, XmppConnection connection,
                  RecoveryWriter writer, java.util.function.Consumer<XmppConnectionService.HistoryActionResult> completed) {
             this.marker = marker;
+            this.trace = MamDiagnostics.recoveryTrace(room);
             this.floor = floor;
             this.connection = connection;
             this.connectionGeneration = connection.getConnectionAttemptGeneration();
@@ -246,7 +249,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 mXmppConnectionService.getAutomaticMessageDeletionDate()));
         final Query query = new Query(room, new MamReference(floor), 0, true);
         final var saved = marker.progress(floor, query.version.namespace);
-        final var recovery = new Recovery(marker, floor, saved, room.getAccount().getXmppConnection(), writer, completed);
+        final var recovery = new Recovery(room, marker, floor, saved, room.getAccount().getXmppConnection(), writer, completed);
         query.recovery = recovery;
         query.recoveryResults = new MamRecoveryPage();
         final long anchorTime = marker.anchor().getTimestamp();
@@ -261,7 +264,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             completed.accept(XmppConnectionService.HistoryActionResult.RECOVERY_INCOMPLETE);
             return;
         }
-        MamDiagnostics.recoveryStart(saved == null ? 0 : saved.pages(), query.recoveryPreview);
+        recovery.trace.start(saved == null ? 0 : saved.pages(), query.recoveryPreview);
         execute(query);
     }
 
@@ -519,7 +522,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 && query.diagnosticReason != MamDiagnostics.Reason.SCS_UNAVAILABLE) {
             // A speculative newest page can contain an edit whose original is still missing.
             // Its barrier never becomes the barrier of the chronological recovery.
-            MamDiagnostics.recoveryStop(query.diagnosticReason, false);
+            query.recovery.trace.previewStop(query.diagnosticReason);
             mXmppConnectionService.dispatchMucJoinCatchup(() -> continueRecovery(query, query.recovery.progress.after()));
             return;
         }
@@ -535,7 +538,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
         if (query.finTimeout != null) query.finTimeout.cancel(false);
         synchronized (this.pendingQueries) { this.pendingQueries.remove(query); }
-        if (query.recovery != null) MamDiagnostics.recoveryStop(query.diagnosticReason, complete && locallyDurable);
+        if (query.recovery != null) query.recovery.trace.stop(query.diagnosticReason, complete && locallyDurable);
         try {
             publishQuery(query, done && locallyDurable, true);
         } finally {
@@ -813,8 +816,13 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final String finQueryId = fin.getAttribute("queryid");
         final boolean durable = page.persistence.finishPage();
         if (!durable) {
-            if (page.diagnosticReason == MamDiagnostics.Reason.ERROR)
-                page.diagnosticReason = MamDiagnostics.Reason.CONTENT_PERSISTENCE;
+            if (page.diagnosticReason == MamDiagnostics.Reason.ERROR) {
+                page.noteRecoveryFailure(switch (page.persistence.failure()) {
+                    case REJECTED -> MamDiagnostics.Reason.RESULT_REJECTED;
+                    case UNACKNOWLEDGED -> MamDiagnostics.Reason.RESULT_UNACKNOWLEDGED;
+                    case IN_FLIGHT -> MamDiagnostics.Reason.RESULT_IN_FLIGHT;
+                });
+            }
             finishTerminalQuery(page, false);
             return;
         }
@@ -878,7 +886,8 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             boolean written = false;
             if (recovery.ownsTransport(page.account)) {
                 try {
-                    written = recovery.writer.write(recovery.marker, recovery.floor, page.version.namespace, progress);
+                    written = recovery.writer.write(recovery.marker, recovery.floor, page.version.namespace,
+                            progress, recovery.trace);
                 } catch (RuntimeException failed) {
                     // Leave the previous checkpoint authoritative.
                 }
@@ -895,7 +904,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     return;
                 }
                 page.diagnosticReason = reason;
-                MamDiagnostics.recoveryPage(reason, page.pageResultCount, progress == null
+                recovery.trace.page(reason, page.pageResultCount, progress == null
                         ? recovery.progress.pages() + (page.pageResultCount == 0 ? 0 : 1) : progress.pages());
                 if (progress == null) {
                     finishTerminalQuery(page, false, true);
@@ -1107,9 +1116,11 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         public void noteRecoveryFailure(MamDiagnostics.Reason reason) {
             if (recovery != null && (diagnosticReason == MamDiagnostics.Reason.ERROR
                     || (diagnosticReason == MamDiagnostics.Reason.RECENT_FILTERED && reason != diagnosticReason)
+                    || (reason == MamDiagnostics.Reason.OMEMO_PERSISTENCE
+                        && diagnosticReason == MamDiagnostics.Reason.PARSER_FAILURE)
                     || (reason == MamDiagnostics.Reason.OMEMO_VAULT && reason != diagnosticReason))) {
                 diagnosticReason = reason;
-                MamDiagnostics.recoveryContentFailure(reason);
+                recovery.trace.contentFailure(reason);
             }
         }
         private HashSet<ReceiptRequest> pendingReceiptRequests = new HashSet<>();

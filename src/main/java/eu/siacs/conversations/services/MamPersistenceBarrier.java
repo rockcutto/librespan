@@ -6,8 +6,14 @@ package eu.siacs.conversations.services;
  * No I/O, retained payload, waiting, automatic retry or durable checkpoint is introduced.
  */
 public final class MamPersistenceBarrier {
+    enum Failure { REJECTED, UNACKNOWLEDGED, IN_FLIGHT }
+
     private static final class Chain {
-        boolean failed;
+        Failure failure;
+
+        void fail(Failure reason) {
+            if (failure == null) failure = reason;
+        }
     }
 
     private final Chain chain;
@@ -38,14 +44,20 @@ public final class MamPersistenceBarrier {
     public boolean finishPage() {
         synchronized (chain) {
             sealed = true;
-            if (pending != 0) chain.failed = true;
-            return !chain.failed;
+            if (pending != 0) chain.fail(Failure.IN_FLIGHT);
+            return chain.failure == null;
         }
     }
 
     public boolean canFallback() {
         synchronized (chain) {
-            return pending == 0 && !chain.failed;
+            return pending == 0 && chain.failure == null;
+        }
+    }
+
+    Failure failure() {
+        synchronized (chain) {
+            return chain.failure;
         }
     }
 
@@ -57,7 +69,7 @@ public final class MamPersistenceBarrier {
         public void complete(final boolean durableOrPolicySkip) {
             synchronized (chain) {
                 if (closed) return;
-                if (!durableOrPolicySkip) chain.failed = true;
+                if (!durableOrPolicySkip) chain.fail(Failure.REJECTED);
                 acknowledged |= durableOrPolicySkip;
             }
         }
@@ -67,7 +79,7 @@ public final class MamPersistenceBarrier {
             synchronized (chain) {
                 if (closed) return;
                 closed = true;
-                if (!acknowledged) chain.failed = true;
+                if (!acknowledged) chain.fail(Failure.UNACKNOWLEDGED);
                 --pending;
             }
         }

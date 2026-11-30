@@ -986,6 +986,11 @@ public class XmppConnectionService extends Service {
      * Publication failures remain unavailable and never fall back to Message.body persistence.
      */
     public boolean persistIncomingMessage(final Message message) {
+        return persistIncomingMessage(message, ignored -> {});
+    }
+
+    protected boolean persistIncomingMessage(final Message message,
+            final java.util.function.Consumer<MamDiagnostics.Reason> failure) {
         if (!isProtectedTextCandidate(message)) {
             // A void insert cannot authorize visible publication after an SQLite failure.
             try {
@@ -996,18 +1001,21 @@ public class XmppConnectionService extends Service {
             }
         }
         if (!isSecureContentAccountAvailableForMutation(message)) {
+            failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
             return false;
         }
         final SecureMessageTextRepository repository = getSecureMessageTextRepository();
         if (repository == null) {
+            failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
             return false;
         }
         synchronized (repository) {
             if (!isSecureContentAccountAvailableForMutation(message)) {
+                failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
                 return false;
             }
             try {
-                repository.publishInitial(message);
+                repository.publishInitial(message, failure);
                 return true;
             } catch (IOException | RuntimeException e) {
                 Log.w(Config.LOGTAG, "unable to publish incoming protected text", e);
@@ -1028,37 +1036,55 @@ public class XmppConnectionService extends Service {
                 || SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(getApplicationContext());
     }
 
-    public MamDiagnostics.Reason mamRecoveryContentFailure(final Message message) {
-        if (isProtectedTextCandidate(message) && !mamSecureStorageAvailable()) {
-            return MamDiagnostics.Reason.SCS_UNAVAILABLE;
-        }
-        return MamDiagnostics.Reason.CONTENT_PERSISTENCE;
-    }
-
-    public boolean retryMamProtectedOriginal(Message replay, Message duplicate) {
-        if (!isProtectedTextCandidate(replay) || !mamSecureStorageAvailable()
-                || !(replay.getConversation() instanceof Conversation room)
-                || !room.getUuid().equals(duplicate.getConversationUuid())
-                || !isSecureContentAccountAvailableForMutation(replay)) return false;
-        final SecureMessageTextRepository repository = getSecureMessageTextRepository();
-        if (repository == null) return false;
-        synchronized (repository) {
-            if (!isSecureContentAccountAvailableForMutation(replay)) return false;
-            try {
-                if (!repository.retryInitialFromMam(replay, duplicate.getUuid())) return false;
-                final Message resident = room.findMessageWithUuid(replay.getUuid());
-                if (resident == null) {
-                    restoreReplyForMessage(room, replay);
-                    room.addMucCatchupMessage(replay);
-                } else if (!resident.isDeleted() && !resident.isRetracted() && !resident.isModerated()) {
-                    resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                    repository.hydrate(resident);
-                    markTimelineChanged(resident);
-                }
-                return true;
-            } catch (IOException | RuntimeException unavailable) {
+    public boolean persistIncomingMamMessage(final Message message,
+            final java.util.function.Consumer<MamDiagnostics.Reason> failure) {
+        if (isProtectedTextCandidate(message)) {
+            if (!mamSecureStorageAvailable()) {
+                failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
                 return false;
             }
+            return persistIncomingMessage(message, failure);
+        }
+        try {
+            final boolean written = databaseBackend.createMessageForMam(message);
+            if (!written) failure.accept(MamDiagnostics.Reason.SQL_INSERT_REJECTED);
+            return written;
+        } catch (RuntimeException error) {
+            failure.accept(MamDiagnostics.Reason.SQL_WRITE_FAILED);
+            throw error;
+        }
+    }
+
+    public MamDiagnostics.Reason retryMamProtectedOriginal(Message replay, Message duplicate) {
+        if (!isProtectedTextCandidate(replay) || !(replay.getConversation() instanceof Conversation room)
+                || !room.getUuid().equals(duplicate.getConversationUuid())) {
+            return MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE;
+        }
+        if (!mamSecureStorageAvailable() || !isSecureContentAccountAvailableForMutation(replay)) {
+            return MamDiagnostics.Reason.SCS_UNAVAILABLE;
+        }
+        final SecureMessageTextRepository repository = getSecureMessageTextRepository();
+        if (repository == null) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
+        synchronized (repository) {
+            if (!isSecureContentAccountAvailableForMutation(replay)) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
+            final var failure = repository.retryInitialFromMam(replay, duplicate.getUuid());
+            if (failure != null) return failure;
+            final Message resident = room.findMessageWithUuid(replay.getUuid());
+            if (resident == null) {
+                restoreReplyForMessage(room, replay);
+                room.addMucCatchupMessage(replay);
+            } else if (!resident.isDeleted() && !resident.isRetracted() && !resident.isModerated()) {
+                // The retry already verified the durable payload. A transient presentation
+                // failure cannot revoke that proof or keep the recovery cursor on this page.
+                resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                try {
+                    repository.hydrate(resident);
+                } catch (IOException | RuntimeException unavailable) {
+                    resident.clearVerifiedProtectedBody();
+                }
+                markTimelineChanged(resident);
+            }
+            return null;
         }
     }
 
@@ -7989,8 +8015,8 @@ public class XmppConnectionService extends Service {
                 return;
             }
             archive.catchupMUCRecovery(room, marker,
-                    (expected, floor, namespace, progress) ->
-                            writeMucRecoveryPage(room, request, expected, floor, namespace, progress),
+                    (expected, floor, namespace, progress, trace) ->
+                            writeMucRecoveryPage(room, request, expected, floor, namespace, progress, trace),
                     outcome -> dispatchMucJoinCatchup(() -> finishDurableMucRecovery(room, request, outcome)));
             return;
         }
@@ -8057,7 +8083,7 @@ public class XmppConnectionService extends Service {
 
     private boolean writeMucRecoveryPage(Conversation room, PendingMucCatchup request,
             Conversation.MucRecoveryState expected, long floor, String namespace,
-            Conversation.MucRecoveryProgress progress) {
+            Conversation.MucRecoveryProgress progress, MamDiagnostics.RecoveryTrace trace) {
         synchronized (room) {
             synchronized (pendingMucCatchups) {
                 final FrozenMucAnchor anchor = unfinishedMucAnchors.get(room);
@@ -8068,7 +8094,7 @@ public class XmppConnectionService extends Service {
                         || request.options.getJoinAttempt().getMembershipGeneration() != request.generation
                         || anchor == null || anchor.start != request.start
                         || !sameRecoveryFloor(request.start, expected.anchor())) {
-                    MamDiagnostics.recoveryOwnerChanged();
+                    trace.checkpointRejected();
                     return false;
                 }
             }

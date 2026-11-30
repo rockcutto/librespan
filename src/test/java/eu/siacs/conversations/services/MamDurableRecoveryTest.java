@@ -45,6 +45,36 @@ public class MamDurableRecoveryTest {
         assertNull(h.f.room.getMucRecoveryAnchor());
     }
 
+    @Test public void aContentFailureKeepsTheSavedCursorAndCorrelatesRetryInTheReport() throws Exception {
+        var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        h.service.failureAt = 2;
+        h.service.realScsFailure = true;
+        h.result(1, 2); h.finishMessages(1, true, 2, 2);
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
+        assertEquals("archive-1", h.cursor(2, "after"));
+        h.result(2, 2); h.finishMessages(2, true, 2, 2);
+        assertNull(h.f.room.getMucRecoveryAnchor());
+
+        var logs = MamDiagnostics.recoveryReport();
+        var failure = java.util.regex.Pattern.compile(
+                "(room=\\d+ pass=\\d+) event=RESULT_FAILURE reason=SCS_STORE_BEGIN").matcher(logs);
+        var firstPass = failure.results().map(match -> match.group(1)).reduce((older, newer) -> newer).orElse(null);
+        assertNotNull(logs, firstPass);
+        assertTrue(logs.contains(firstPass + " event=PAGE phase=NEXT results=1 saved_pages=1"));
+        assertTrue(logs.contains(firstPass + " event=STOP reason=SCS_STORE_BEGIN complete=false"));
+        var room = firstPass.split(" ")[0];
+        var nextPass = java.util.regex.Pattern.compile(
+                "(" + room + " pass=\\d+) event=START saved_pages=1").matcher(logs);
+        assertTrue(logs, nextPass.find());
+        assertNotEquals(firstPass, nextPass.group(1));
+        assertTrue(logs.contains(nextPass.group(1) + " event=STOP reason=COMPLETE complete=true"));
+        assertFalse(logs.contains(h.f.room.getJid().toString()));
+        assertFalse(logs.contains("archive-1"));
+        assertFalse(logs.contains("synthetic 2"));
+    }
+
     @Test public void clearOrDisconnectAfterFinFencesPendingCheckpoint() throws Exception {
         for (boolean clear : List.of(false, true)) {
             var h = new MamTestHarness(); h.join(); h.service.holdRecoveryWrites = true;

@@ -5,6 +5,7 @@ import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRunt
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
 import eu.siacs.conversations.persistance.DatabaseBackend
+import eu.siacs.conversations.services.MamDiagnostics.Reason
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.lang.ref.WeakReference
@@ -13,6 +14,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.LinkedHashMap
 import java.util.function.BooleanSupplier
+import java.util.function.Consumer
 
 data class SecureMessageSearchHydrationResult(
     val attempted: Int,
@@ -97,21 +99,34 @@ class SecureMessageTextRepository @JvmOverloads constructor(
      * and verifies the exact protected payload. The caller may send/render only after success.
      */
     @Synchronized
+    @JvmOverloads
     @Throws(IOException::class)
-    fun publishInitial(message: Message): SecureMessagePayloadReference {
+    fun publishInitial(message: Message, failure: Consumer<Reason>? = null): SecureMessagePayloadReference {
         check(!message.hasProtectedTextPayload()) {
             "Protected text was already selected"
         }
-        val plaintext = message.bodyForSecurePublication
-            ?: throw IOException("Protected text plaintext is unavailable")
-        val utf8 = encodeForPublication(plaintext)
+        val utf8 = try {
+            val plaintext = message.bodyForSecurePublication
+                ?: throw IOException("Protected text plaintext is unavailable")
+            encodeForPublication(plaintext)
+        } catch (error: IOException) {
+            failure?.accept(Reason.SCS_REPLAY_BODY)
+            throw error
+        }
         val accountUuid = message.conversation.account.uuid
         try {
-            check(databaseBackend.createProtectedTextMessage(message, accountUuid)) {
+            val created = try {
+                databaseBackend.createProtectedTextMessage(message, accountUuid)
+            } catch (error: RuntimeException) {
+                failure?.accept(Reason.SCS_METADATA_WRITE)
+                throw error
+            }
+            check(created) {
+                failure?.accept(Reason.SCS_METADATA_REJECTED)
                 "Unable to persist protected text metadata"
             }
             return try {
-                publishAndVerify(message, utf8)
+                publishAndVerify(message, utf8, failure)
             } catch (error: Exception) {
                 message.secureMessagePayloadMode =
                     databaseBackend.getSecureMessagePayloadMode(accountUuid, message.uuid)
@@ -127,18 +142,51 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         }
     }
 
-    /** Retry only the unlinked original selected by the checked MAM reservation. */
+    /** Resolve existing evidence first, or reserve a new write for the exact historical row. */
     @Synchronized
-    @Throws(IOException::class)
-    fun retryInitialFromMam(replay: Message, uuid: String): Boolean {
-        val plaintext = replay.bodyForSecurePublication ?: return false
-        val utf8 = encodeForPublication(plaintext)
+    fun retryInitialFromMam(replay: Message, uuid: String): Reason? {
+        val plaintext = replay.bodyForSecurePublication ?: return Reason.SCS_REPLAY_BODY
+        val utf8 = try {
+            encodeForPublication(plaintext)
+        } catch (_: IOException) {
+            return Reason.SCS_REPLAY_BODY
+        }
+        val account = replay.conversation.account.uuid
         try {
-            if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid)) return false
-            replay.uuid = uuid
-            invalidate(replay.conversation.account.uuid, uuid)
-            publishAndVerify(replay, utf8)
-            return true
+            synchronized(coordinator) {
+                val journals = databaseBackend.getSecureMessagePayloadPublications(account, uuid)
+                if (journals.isNotEmpty()) {
+                    val journal = journals.singleOrNull() ?: return Reason.SCS_JOURNAL_CONFLICT
+                    val databaseCoordinator = coordinator as? DatabaseSecureMessagePayloadCoordinator
+                        ?: return Reason.SCS_UNAVAILABLE
+                    val failure = databaseCoordinator.recoverMamOriginal(replay, journal, utf8)
+                    if (failure != null) return failure
+                }
+                if (databaseBackend.getSecureMessagePayloadMode(account, uuid) == SecureMessagePayloadMode.PROTECTED) {
+                    if (journals.isEmpty()) return Reason.SCS_PAYLOAD_VERIFY
+                    replay.uuid = uuid
+                    replay.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+                    invalidate(account, uuid)
+                    return try {
+                        readAndCache(replay)
+                        null
+                    } catch (_: Exception) {
+                        Reason.SCS_PAYLOAD_VERIFY
+                    }
+                }
+                if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid)) return Reason.SCS_RESERVATION_REJECTED
+                replay.uuid = uuid
+                invalidate(account, uuid)
+                var failedStage = Reason.SCS_STORE_WRITE
+                return try {
+                    publishAndVerify(replay, utf8) { failedStage = it }
+                    null
+                } catch (_: Exception) {
+                    failedStage
+                }
+            }
+        } catch (_: RuntimeException) {
+            return Reason.SCS_RESERVATION_WRITE
         } finally {
             utf8.fill(0)
         }
@@ -171,11 +219,18 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private fun publishAndVerify(
         message: Message,
         plaintext: ByteArray,
+        failure: Consumer<Reason>? = null,
     ): SecureMessagePayloadReference {
         val context = contextOf(message)
-        val session = coordinator.beginProtectedTextWrite(context)
+        val session = try {
+            coordinator.beginProtectedTextWrite(context)
+        } catch (error: Exception) {
+            failure?.accept(Reason.SCS_STORE_BEGIN)
+            throw error
+        }
         val publishStartedAt = SystemClock.elapsedRealtime()
         var completed = false
+        var failedStage = Reason.SCS_STORE_WRITE
         try {
             val writeStartedAt = SystemClock.elapsedRealtime()
             session.openPlaintextOutputStream().use { output ->
@@ -186,12 +241,15 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             }
             SecureTextPayload.logStage(plaintext.size, "store_write", writeStartedAt)
             val commitStartedAt = SystemClock.elapsedRealtime()
+            failedStage = Reason.SCS_PUBLICATION_COMMIT
             session.commitAndPublish(plaintext)
             SecureTextPayload.logStage(plaintext.size, "store_commit", commitStartedAt)
             completed = true
+            failedStage = Reason.SCS_PAYLOAD_VERIFY
             message.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
             return readAndCache(message)
         } catch (error: Exception) {
+            failure?.accept(failedStage)
             val category = if (error is IOException) "io" else "runtime"
             SecureTextPayload.logStage(plaintext.size, "store_publish", publishStartedAt, category)
             throw error

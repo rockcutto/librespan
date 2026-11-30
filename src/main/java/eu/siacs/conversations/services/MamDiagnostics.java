@@ -3,6 +3,9 @@ package eu.siacs.conversations.services;
 import android.os.SystemClock;
 import android.util.Log;
 import eu.siacs.conversations.BuildConfig;
+import eu.siacs.conversations.entities.Conversation;
+import java.util.ArrayDeque;
+import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -12,14 +15,21 @@ public final class MamDiagnostics {
     public static final String TAG = "LibreSpanMAM";
     public enum Reason {
         NEXT, COMPLETE, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
-        RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT, CONTENT_PERSISTENCE,
-        SCS_UNAVAILABLE, OMEMO_VAULT, OMEMO_PERSISTENCE
+        RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
+        RESULT_REJECTED, RESULT_UNACKNOWLEDGED, RESULT_IN_FLIGHT, PARSER_FAILURE,
+        SQL_INSERT_REJECTED, SQL_WRITE_FAILED, SQL_DUPLICATE_UPDATE, DUPLICATE_NOT_DURABLE,
+        SCS_UNAVAILABLE, SCS_REPLAY_BODY, SCS_METADATA_REJECTED, SCS_METADATA_WRITE,
+        SCS_STORE_BEGIN, SCS_STORE_WRITE, SCS_PUBLICATION_COMMIT, SCS_PAYLOAD_VERIFY,
+        SCS_RESERVATION_REJECTED, SCS_RESERVATION_WRITE, SCS_JOURNAL_CONFLICT,
+        SCS_STORE_UNRESOLVED, SCS_REPLAY_MISMATCH, SCS_JOURNAL_CLEANUP, SCS_JOURNAL_FINALIZE,
+        OMEMO_VAULT, OMEMO_PERSISTENCE
     }
     public enum Event { DEFERRED, STALE, UNSOLICITED, SPLIT, RETRY, JOIN_CONFIRMED, RECOVERY_RETRY }
     private static final AtomicLong IDS = new AtomicLong();
     private static final Page OFF = new Page(null, 0, 0, 0);
-    private static final int RECOVERY_HISTORY_LIMIT = 32;
-    private static final java.util.ArrayDeque<String> RECOVERY_HISTORY = new java.util.ArrayDeque<>();
+    private static final int RECOVERY_HISTORY_LIMIT = 96;
+    private static final ArrayDeque<String> RECOVERY_HISTORY = new ArrayDeque<>();
+    private static final WeakHashMap<Conversation, Long> RECOVERY_ROOMS = new WeakHashMap<>();
 
     private MamDiagnostics() {}
 
@@ -35,35 +45,48 @@ public final class MamDiagnostics {
         if (BuildConfig.DEBUG) Log.d(TAG, "event=" + event + " t_us=" + now() / 1000);
     }
 
-    static void recoveryStart(long savedPages, boolean recent) {
-        if (BuildConfig.DEBUG)
-            recovery("event=START saved_pages=" + savedPages + " recent_first=" + recent);
-    }
-
-    static void recoveryPage(Reason reason, int results, long savedPages) {
-        if (BuildConfig.DEBUG)
-            recovery("event=PAGE phase=" + reason + " results=" + results + " saved_pages=" + savedPages);
-    }
-
-    static void recoveryStop(Reason reason, boolean complete) {
-        if (BuildConfig.DEBUG) recovery("event=STOP reason=" + reason + " complete=" + complete);
-    }
-
-    static void recoveryOwnerChanged() {
-        if (BuildConfig.DEBUG) recovery("event=CHECKPOINT_REJECTED reason=OWNER_CHANGED");
-    }
-
-    static void recoveryContentFailure(Reason reason) {
-        if (BuildConfig.DEBUG) recovery("event=RESULT_FAILURE reason=" + reason);
-    }
-
-    private static void recovery(String event) {
-        final String line = "t_us=" + now() / 1000 + " " + event;
-        synchronized (RECOVERY_HISTORY) {
-            if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
-            RECOVERY_HISTORY.addLast(line);
+    static RecoveryTrace recoveryTrace(Conversation room) {
+        if (!BuildConfig.DEBUG) return new RecoveryTrace(0, 0);
+        synchronized (RECOVERY_ROOMS) {
+            return new RecoveryTrace(RECOVERY_ROOMS.computeIfAbsent(room, ignored -> IDS.incrementAndGet()),
+                    IDS.incrementAndGet());
         }
-        Log.d(TAG, line);
+    }
+
+    record RecoveryTrace(long room, long pass) {
+        void start(long savedPages, boolean recent) {
+            log("event=START saved_pages=" + savedPages + " recent_first=" + recent);
+        }
+
+        void page(Reason reason, int results, long savedPages) {
+            log("event=PAGE phase=" + reason + " results=" + results + " saved_pages=" + savedPages);
+        }
+
+        void stop(Reason reason, boolean complete) {
+            log("event=STOP reason=" + reason + " complete=" + complete);
+        }
+
+        void previewStop(Reason reason) {
+            log("event=PREVIEW_STOP reason=" + reason);
+        }
+
+        void checkpointRejected() {
+            log("event=CHECKPOINT_REJECTED reason=" + Reason.OWNER_CHANGED);
+        }
+
+        void contentFailure(Reason reason) {
+            log("event=RESULT_FAILURE reason=" + reason);
+        }
+
+        private void log(String event) {
+            if (!BuildConfig.DEBUG) return;
+            final String line = "t_us=" + now() / 1000 + " room=" + room + " pass=" + pass + " " + event;
+            synchronized (RECOVERY_HISTORY) {
+                if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
+                RECOVERY_HISTORY.addLast(line);
+            }
+            Log.d(TAG, line);
+        }
     }
 
     public static String recoveryReport() {

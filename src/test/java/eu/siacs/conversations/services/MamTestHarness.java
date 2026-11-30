@@ -224,10 +224,14 @@ final class MamTestHarness {
             return failingRepository;
         }
         @Override public boolean persistIncomingMessage(Message m) {
+            return persistIncomingMessage(m, ignored -> {});
+        }
+        @Override protected boolean persistIncomingMessage(Message m,
+                Consumer<MamDiagnostics.Reason> reason) {
             calls++;
             if (calls == failureAt) {
                 failures++;
-                if (realScsFailure) return super.persistIncomingMessage(m);
+                if (realScsFailure) return super.persistIncomingMessage(m, reason);
                 if (throwWrite) throw new IllegalStateException("injected DB exception");
                 return false;
             }

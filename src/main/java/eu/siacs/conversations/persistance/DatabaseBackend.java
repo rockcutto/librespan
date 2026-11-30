@@ -70,6 +70,13 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     /** Only an exact archive replay can retry an unlinked initial protected payload. */
     default boolean reserveMamProtectedOriginal(Message replay, String uuid) { return false; }
 
+    default boolean canResolveMamProtectedOriginalPublication(
+            Message replay, SecureMessagePayloadPublicationRecord publication, boolean discard) { return false; }
+
+    /** Apply an exact journal transition while the historical identity and ownership still match. */
+    default boolean resolveMamProtectedOriginalPublication(
+            Message replay, SecureMessagePayloadPublicationRecord publication, boolean discard) { return false; }
+
     /** Applies durable classification metadata without opening or decrypting Store content. */
     void loadSecureMessagePayloadModes(String accountUuid, List<Message> messages);
     void createAccount(Account account);
@@ -446,6 +453,12 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
         return false;
     }
     List<SecureMessagePayloadPublicationRecord> getSecureMessagePayloadPublications();
+    default List<SecureMessagePayloadPublicationRecord> getSecureMessagePayloadPublications(
+            String account, String message) {
+        return getSecureMessagePayloadPublications().stream()
+                .filter(row -> account.equals(row.getAccountUuid()) && message.equals(row.getMessageUuid()))
+                .collect(java.util.stream.Collectors.toList());
+    }
     boolean updateSecureMessagePayloadPublication(
             String publicationId,
             eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationPhase phase);

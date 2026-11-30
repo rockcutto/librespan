@@ -1875,38 +1875,131 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return true;
     }
 
-    @Override
-    public boolean reserveMamProtectedOriginal(final Message replay, final String uuid) {
+    private static final String MAM_PROTECTED_ORIGINAL =
+            "account_uuid=? AND message_uuid=?"
+                + " AND EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
+                + " WHERE m.uuid=secure_message_payload_mode.message_uuid"
+                + " AND c.accountUuid=secure_message_payload_mode.account_uuid AND c.mode=" + Conversation.MODE_MULTI
+                + " AND c.uuid=? AND m.serverMsgId=? AND nullif(m.remoteMsgId,'') IS nullif(?,'')"
+                + " AND m.counterpart=? AND m.encryption=? AND coalesce(m.axolotl_fingerprint,'')=?"
+                + " AND m.status=" + Message.STATUS_RECEIVED + " AND m.type=" + Message.TYPE_TEXT
+                + " AND coalesce(m.carbon,0)=0 AND m.body='' AND (m.edited IS NULL OR m.edited='[]')"
+                + " AND coalesce(m.deleted,0)=0 AND m.retracted=0 AND m.moderated=0"
+                + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=m.conversationUuid"
+                + " AND other.serverMsgId=m.serverMsgId AND other.uuid<>m.uuid))"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement"
+                + " WHERE account_uuid=secure_message_payload_mode.account_uuid"
+                + " AND message_uuid=secure_message_payload_mode.message_uuid)";
+
+    private static String[] mamProtectedOriginalArgs(final Message replay, final String uuid) {
         if (!(replay.getConversation() instanceof Conversation room) || room.getMode() != Conversation.MODE_MULTI
                 || room.getNextCounterpart() != null || replay.getStatus() != Message.STATUS_RECEIVED
                 || replay.getType() != Message.TYPE_TEXT || replay.isCarbon() || replay.edited()
                 || replay.isRetracted() || replay.isModerated() || replay.isDeleted()
-                || Strings.isNullOrEmpty(replay.getServerMsgId()) || Strings.isNullOrEmpty(replay.getRemoteMsgId())
-                || replay.getCounterpart() == null) return false;
-        final String account = room.getAccount().getUuid();
+                || Strings.isNullOrEmpty(replay.getServerMsgId()) || replay.getCounterpart() == null
+                || uuid == null) return null;
+        return new String[] {room.getAccount().getUuid(), uuid, room.getUuid(),
+                replay.getServerMsgId(), Strings.nullToEmpty(replay.getRemoteMsgId()),
+                replay.getCounterpart().toString(), Integer.toString(replay.getEncryption()),
+                Strings.nullToEmpty(replay.getFingerprint())};
+    }
+
+    private static ContentValues mamPayloadMode(SecureMessagePayloadMode mode) {
         final ContentValues values = new ContentValues();
-        values.put(SECURE_MESSAGE_PAYLOAD_MODE, SecureMessagePayloadMode.PENDING.getPersistedValue());
+        values.put(SECURE_MESSAGE_PAYLOAD_MODE, mode.getPersistedValue());
         values.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
-        return diagnosticWritable().update(SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME, values,
-                mamProtectedOriginalReservation(), new String[] {account, uuid, room.getUuid(),
-                    replay.getServerMsgId(), replay.getRemoteMsgId(), replay.getCounterpart().toString(),
-                    Integer.toString(replay.getEncryption()), Strings.nullToEmpty(replay.getFingerprint()),
-                    account, uuid, account, uuid, account, uuid}) == 1;
+        return values;
+    }
+
+    @Override
+    public boolean reserveMamProtectedOriginal(final Message replay, final String uuid) {
+        final String[] args = mamProtectedOriginalArgs(replay, uuid);
+        return args != null && diagnosticWritable().update(SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME,
+                mamPayloadMode(SecureMessagePayloadMode.PENDING), mamProtectedOriginalReservation(), args) == 1;
     }
 
     static String mamProtectedOriginalReservation() {
-        return "account_uuid=? AND message_uuid=? AND mode IN ('pending','unavailable')"
-                + " AND EXISTS (SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
-                + " WHERE m.uuid=secure_message_payload_mode.message_uuid"
-                + " AND c.accountUuid=secure_message_payload_mode.account_uuid AND c.mode=" + Conversation.MODE_MULTI
-                + " AND c.uuid=? AND m.serverMsgId=? AND m.remoteMsgId=? AND m.counterpart=?"
-                + " AND m.encryption=? AND coalesce(m.axolotl_fingerprint,'')=?"
-                + " AND m.status=" + Message.STATUS_RECEIVED + " AND m.type=" + Message.TYPE_TEXT
-                + " AND coalesce(m.carbon,0)=0 AND m.body='' AND (m.edited IS NULL OR m.edited='[]')"
-                + " AND coalesce(m.deleted,0)=0 AND m.retracted=0 AND m.moderated=0)"
-                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_reference WHERE account_uuid=? AND message_uuid=?)"
-                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication WHERE account_uuid=? AND message_uuid=?)"
-                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement WHERE account_uuid=? AND message_uuid=?)";
+        return MAM_PROTECTED_ORIGINAL + " AND mode IN ('pending','unavailable')"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_reference"
+                + " WHERE account_uuid=secure_message_payload_mode.account_uuid"
+                + " AND message_uuid=secure_message_payload_mode.message_uuid)"
+                + " AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication"
+                + " WHERE account_uuid=secure_message_payload_mode.account_uuid"
+                + " AND message_uuid=secure_message_payload_mode.message_uuid)";
+    }
+
+    private static final String MAM_ORIGINAL_JOURNAL =
+            "publication_id=? AND account_uuid=? AND message_uuid=? AND content_id=? AND namespace=?"
+                + " AND phase=? AND previous_content_id IS NULL AND edit_intent IS NULL";
+
+    private static String[] mamOriginalJournalArgs(SecureMessagePayloadPublicationRecord journal) {
+        return new String[] {journal.getPublicationId(), journal.getAccountUuid(), journal.getMessageUuid(),
+                journal.getContentId(), journal.getNamespace(), journal.getPhase().name()};
+    }
+
+    private SecureMessagePayloadMode mamOriginalJournalMode(SQLiteDatabase db, Message replay,
+            SecureMessagePayloadPublicationRecord journal, boolean discard) {
+        final String[] args = mamProtectedOriginalArgs(replay, journal.getMessageUuid());
+        if (args == null || !args[0].equals(journal.getAccountUuid()) || journal.getHasEditIntent()
+                || journal.getPreviousContentId() != null
+                || !SecureMessagePayloadContext.NAMESPACE.equals(journal.getNamespace())) return null;
+        try (final Cursor cursor = db.query(SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME,
+                new String[] {SECURE_MESSAGE_PAYLOAD_MODE},
+                MAM_PROTECTED_ORIGINAL + " AND mode IN ('pending','unavailable','protected')",
+                args, null, null, null)) {
+            if (!cursor.moveToFirst()) return null;
+            final var mode = SecureMessagePayloadMode.fromPersistedValue(cursor.getString(0));
+            final var journals = getSecureMessagePayloadPublications(args[0], args[1]);
+            if (journals.size() != 1 || !journal.equals(journals.get(0))) return null;
+            final var current = findSecureMessagePayloadReference(args[0], args[1]);
+            if (discard) {
+                if (mode == SecureMessagePayloadMode.PROTECTED || current != null
+                        || (journal.getPhase() != SecureMessagePayloadPublicationPhase.PREPARED
+                            && journal.getPhase() != SecureMessagePayloadPublicationPhase.FAILED)
+                        || !isPublicationObjectUnclaimed(journal, journal.getContentId())) return null;
+            } else if (current == null ? mode == SecureMessagePayloadMode.PROTECTED
+                    : !current.getContentId().equals(journal.getContentId())) {
+                return null;
+            }
+            return mode;
+        }
+    }
+
+    @Override
+    public boolean canResolveMamProtectedOriginalPublication(
+            Message replay, SecureMessagePayloadPublicationRecord journal, boolean discard) {
+        return mamOriginalJournalMode(getReadableDatabase(), replay, journal, discard) != null;
+    }
+
+    @Override
+    public boolean resolveMamProtectedOriginalPublication(
+            Message replay, SecureMessagePayloadPublicationRecord journal, boolean discard) {
+        final SQLiteDatabase db = diagnosticWritable();
+        db.beginTransaction();
+        try {
+            final var mode = mamOriginalJournalMode(db, replay, journal, discard);
+            if (mode == null) return false;
+            final String account = journal.getAccountUuid();
+            final String message = journal.getMessageUuid();
+            if (discard) {
+                if (db.delete(SECURE_MESSAGE_PAYLOAD_PUBLICATION_TABLENAME, MAM_ORIGINAL_JOURNAL,
+                        mamOriginalJournalArgs(journal)) != 1) return false;
+                if (mode == SecureMessagePayloadMode.PENDING && !updateSecureMessagePayloadMode(
+                        account, message, SecureMessagePayloadMode.UNAVAILABLE)) return false;
+            } else {
+                final var reference = new SecureMessagePayloadReference(
+                        account, message, journal.getContentId(), journal.getNamespace());
+                if (!linkSecureMessagePayloadReference(reference)
+                        || !updateSecureMessagePayloadPublication(journal.getPublicationId(),
+                                SecureMessagePayloadPublicationPhase.MESSAGE_LINKED)) return false;
+                if (mode == SecureMessagePayloadMode.UNAVAILABLE && !updateSecureMessagePayloadMode(
+                        account, message, SecureMessagePayloadMode.PENDING)) return false;
+            }
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
     }
 
     @Override
@@ -7023,6 +7116,18 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public List<SecureMessagePayloadPublicationRecord> getSecureMessagePayloadPublications() {
+        return readSecureMessagePayloadPublications(null, null);
+    }
+
+    @Override
+    public List<SecureMessagePayloadPublicationRecord> getSecureMessagePayloadPublications(
+            String account, String message) {
+        return readSecureMessagePayloadPublications("account_uuid=? AND message_uuid=?",
+                new String[] {account, message});
+    }
+
+    private List<SecureMessagePayloadPublicationRecord> readSecureMessagePayloadPublications(
+            String selection, String[] args) {
         final List<SecureMessagePayloadPublicationRecord> records = new ArrayList<>();
         try (final Cursor cursor =
                 getReadableDatabase()
@@ -7040,8 +7145,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                     SECURE_MESSAGE_PAYLOAD_PREVIOUS_CONTENT_ID,
                                     "edit_intent IS NOT NULL AS has_edit_intent"
                                 },
-                                null,
-                                null,
+                                selection,
+                                args,
                                 null,
                                 null,
                                 SECURE_MESSAGE_PAYLOAD_CREATED_AT + " ASC")) {
@@ -7108,7 +7213,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public boolean canRetirePublicationObject(SecureMessagePayloadPublicationRecord publication, String contentId) {
-        if (!managedEditWrites || !publication.getHasEditIntent()) return false;
+        return managedEditWrites && publication.getHasEditIntent()
+                && isPublicationObjectUnclaimed(publication, contentId);
+    }
+
+    private boolean isPublicationObjectUnclaimed(SecureMessagePayloadPublicationRecord publication, String contentId) {
         String account = publication.getAccountUuid();
         try (Cursor cursor = getReadableDatabase().rawQuery(UNCLAIMED_PUBLICATION_OBJECT,
                 new String[]{account, contentId, account, publication.getPublicationId(), contentId,
