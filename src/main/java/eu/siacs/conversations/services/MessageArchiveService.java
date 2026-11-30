@@ -112,7 +112,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             this.pendingQueries.removeIf(query -> query.getAccount() == account);
         }
         for (Query query : interrupted) {
-            query.diagnosticReason = MamDiagnostics.Reason.RECONNECT;
+            query.diagnosticReason = query.disconnectReason();
             finishTerminalQuery(query, false);
         }
     }
@@ -125,7 +125,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
         for (Query page : candidates) {
             if (!page.recovery.ownsTransport(account)) {
-                page.diagnosticReason = MamDiagnostics.Reason.RECONNECT;
+                page.diagnosticReason = page.disconnectReason();
                 finishTerminalQuery(page, false);
             }
         }
@@ -207,12 +207,15 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     // results and local work, without changing the connection's stream-reader ordering.
     private static final class RecoveryActivity {
         private long sent, progress, busySince, localMillis;
-        private int admitted, processing;
+        private int admitted, processing, rejected;
         private boolean acknowledged;
 
         synchronized void sent(long now) {
-            sent = progress = now;
+            sent = now;
+            progress = Math.max(progress, now);
         }
+
+        synchronized void rejected() { rejected++; }
 
         synchronized void acknowledged(long now) {
             acknowledged = true;
@@ -234,6 +237,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             final long idleRemaining = RECOVERY_IDLE_MS - (now - progress);
             final long wait = Math.min(hardRemaining, processing > 0 ? 1_000 : idleRemaining);
             final var reason = processing > 0 ? MamDiagnostics.Reason.TIMEOUT_LOCAL_PROCESSING
+                    : admitted == 0 && rejected != 0 ? MamDiagnostics.Reason.RESULT_REJECTED_BY_CLIENT
                     : admitted == 0 && !acknowledged ? MamDiagnostics.Reason.TIMEOUT_NO_RESULT
                     : MamDiagnostics.Reason.TIMEOUT_AWAITING_FIN;
             return new Deadline(transportEnded ? 0 : wait, reason, admitted, processing,
@@ -263,6 +267,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final boolean reconnectGap;
         boolean resetCursor;
         int retries;
+        final java.util.concurrent.atomic.AtomicLong ioAttempts = new java.util.concurrent.atomic.AtomicLong();
         int gapLookupPages;
         String gapLookupRoomId;
         Jid gapLookupSender;
@@ -506,7 +511,21 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             final Iq packet = this.mXmppConnectionService.getIqGenerator().queryMessageArchiveManagement(query);
             query.diagnostics.sent(query.getPagingOrder() == PagingOrder.REVERSE, query.getRequestedPageSize());
             final java.util.function.Consumer<Iq> callback = p -> {
+                if (query.recovery != null && !query.recovery.ownsTransport(account)) {
+                    query.observeTransport(MamDiagnostics.Transport.IQ_WRONG_GENERATION);
+                    return;
+                }
                 final Element fin = p.findChild("fin", query.version.namespace);
+                if (query.recovery != null && p.getType() != Iq.Type.TIMEOUT) {
+                    if (!query.ownsRecoveryMembership()) {
+                        stopRecoveryBeforeFin(query, MamDiagnostics.Reason.OWNER_CHANGED);
+                        return;
+                    }
+                    query.observeTransport(p.getType() == Iq.Type.ERROR ? MamDiagnostics.Transport.IQ_ERROR
+                            : fin != null ? MamDiagnostics.Transport.IQ_FIN
+                            : query.isLegacy() ? MamDiagnostics.Transport.IQ_LEGACY_ACK
+                            : MamDiagnostics.Transport.IQ_UNEXPECTED);
+                }
                 if (p.getType() == Iq.Type.TIMEOUT) {
                     if (query.recovery != null) {
                         finishRecoveryDeadline(query, true);
@@ -575,9 +594,22 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 mXmppConnectionService.sendIqPacket(account, packet, callback);
             } else {
                 query.recoveryIq = packet;
-                query.recoveryActivity.sent(android.os.SystemClock.elapsedRealtime());
-                mXmppConnectionService.sendMucRecoveryIq(account, packet, callback);
-                scheduleRecoveryDeadline(query, RECOVERY_IDLE_MS);
+                query.ioAttempt = query.recovery.ioAttempts.incrementAndGet();
+                query.observeTransport(MamDiagnostics.Transport.IQ_CREATED);
+                final boolean queued = mXmppConnectionService.sendMucRecoveryIq(query.recovery.connection,
+                        query.recovery.connectionGeneration, packet, callback,
+                        stage -> onRecoveryTransport(query, stage));
+                if (!queued) {
+                    stopRecoveryBeforeFin(query, query.transportFailure);
+                } else if (!query.recoveryWritten && !query.recoveryFin.get() && isQueryActive(query)) {
+                    query.writeDeadline = mXmppConnectionService.scheduleMamRecoveryTask(() -> {
+                        synchronized (query) {
+                            if (query.recoveryWritten || !query.recoveryFin.compareAndSet(false, true)) return;
+                            query.diagnosticReason = MamDiagnostics.Reason.TRANSPORT_WRITE_PENDING;
+                        }
+                        if (isQueryActive(query)) finishTerminalQuery(query, false);
+                    }, RECOVERY_IDLE_MS);
+                }
                 if (!isQueryActive(query) || query.recoveryFin.get()) cancelRecoveryIq(query);
             }
         } else {
@@ -588,6 +620,35 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
     }
 
+    private void onRecoveryTransport(Query page, MamDiagnostics.Transport stage) {
+        page.observeTransport(stage);
+        switch (stage) {
+            case TRANSPORT_STALE -> page.transportFailure = MamDiagnostics.Reason.TRANSPORT_STALE;
+            case TRANSPORT_NOT_BOUND -> page.transportFailure = MamDiagnostics.Reason.TRANSPORT_NOT_BOUND;
+            case TRANSPORT_WRITER_REJECTED -> page.transportFailure = MamDiagnostics.Reason.TRANSPORT_WRITER_REJECTED;
+            case TRANSPORT_WRITE_FAILED -> {
+                page.transportFailure = MamDiagnostics.Reason.TRANSPORT_WRITE_FAILED;
+                mXmppConnectionService.scheduleMamRecoveryTask(
+                        () -> stopRecoveryBeforeFin(page, MamDiagnostics.Reason.TRANSPORT_WRITE_FAILED), 0);
+            }
+            case IQ_WRITTEN -> {
+                synchronized (page) {
+                    page.recoveryActivity.sent(android.os.SystemClock.elapsedRealtime());
+                    page.recoveryWritten = true;
+                    if (page.writeDeadline != null) page.writeDeadline.cancel(false);
+                }
+                scheduleRecoveryDeadline(page, RECOVERY_IDLE_MS);
+            }
+            default -> { }
+        }
+    }
+
+    private void stopRecoveryBeforeFin(Query page, MamDiagnostics.Reason reason) {
+        if (!isQueryActive(page) || !page.recoveryFin.compareAndSet(false, true)) return;
+        page.diagnosticReason = reason;
+        finishTerminalQuery(page, false);
+    }
+
     private void scheduleRecoveryDeadline(Query page, long delayMillis) {
         if (!isQueryActive(page) || page.recoveryFin.get()) return;
         page.finTimeout = mXmppConnectionService.scheduleMamRecoveryTask(
@@ -596,6 +657,10 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
     private void finishRecoveryDeadline(Query page, boolean transportEnded) {
         if (!isQueryActive(page) || page.recoveryFin.get()) return;
+        if (transportEnded && !page.recoveryWritten) {
+            stopRecoveryBeforeFin(page, page.disconnectReason());
+            return;
+        }
         final var deadline = page.recoveryActivity.deadline(
                 android.os.SystemClock.elapsedRealtime(), transportEnded);
         if (deadline.waitMillis() > 0) {
@@ -615,6 +680,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
     private void cancelRecoveryIq(Query page) {
         if (page.recovery != null && page.recoveryIq != null) {
+            if (page.writeDeadline != null) page.writeDeadline.cancel(false);
             page.recovery.connection.cancelMamRecoveryIq(page.recoveryIq);
         }
     }
@@ -656,6 +722,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 && query.diagnosticReason != MamDiagnostics.Reason.RECONNECT
                 && query.diagnosticReason != MamDiagnostics.Reason.CHECKPOINT
                 && query.diagnosticReason != MamDiagnostics.Reason.OWNER_CHANGED
+                && (query.recoveryWritten || query.recoveryIq == null)
                 && query.reportReason() != MamDiagnostics.Reason.OMEMO_VAULT
                 && query.reportReason() != MamDiagnostics.Reason.OMEMO_PERSISTENCE
                 && query.reportReason() != MamDiagnostics.Reason.SCS_UNAVAILABLE) {
@@ -843,9 +910,10 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         return queryInProgress(conversation, null);
     }
 
-    public void processFinLegacy(Element fin, Jid from) {
+    public void processFinLegacy(Element fin, Account source, Jid from, boolean ownsInboundStream) {
         Query query = findQuery(fin.getAttribute("queryid"));
-        if (query != null && query.validFrom(from)) {
+        if (query != null && query.admitsRecoveryEnvelope(source, from, ownsInboundStream, true)) {
+            query.observeTransport(MamDiagnostics.Transport.IQ_FIN);
             processFin(query, fin);
         }
     }
@@ -958,6 +1026,10 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private void processRecoveryFin(final Query page, final Element fin) {
+        if (!page.ownsRecoveryMembership()) {
+            stopRecoveryBeforeFin(page, MamDiagnostics.Reason.OWNER_CHANGED);
+            return;
+        }
         if (!page.recoveryFin.compareAndSet(false, true) || !isQueryActive(page)) return;
         if (page.finTimeout != null) page.finTimeout.cancel(false);
         final String finQueryId = fin.getAttribute("queryid");
@@ -1214,6 +1286,17 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         }
     }
 
+    public void observeUnmatchedRecoveryResult(Account account, Jid sender, boolean missingId) {
+        final Query owner;
+        synchronized (queries) {
+            owner = queries.stream().filter(query -> query.recovery != null && query.account == account
+                    && query.validFrom(sender)).findFirst().orElse(null);
+        }
+        // The matching room can diagnose an unmatched wrapper, but its page does not own it.
+        if (owner != null) owner.observeTransport(missingId ? MamDiagnostics.Transport.RESULT_MISSING_QUERY_ID
+                : MamDiagnostics.Transport.RESULT_WRONG_QUERY_ID);
+    }
+
     @Override
     public void onAdvancedStreamFeaturesAvailable(Account account) {
         if (account.getXmppConnection() != null && account.getXmppConnection().getFeatures().mam()) {
@@ -1311,7 +1394,13 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         private volatile java.util.concurrent.ScheduledFuture<?> finTimeout;
         private long membershipGeneration;
         private Recovery recovery;
-        private Iq recoveryIq;
+        private volatile Iq recoveryIq;
+        private volatile long ioAttempt;
+        private volatile boolean recoveryWritten;
+        private volatile java.util.concurrent.ScheduledFuture<?> writeDeadline;
+        private volatile MamDiagnostics.Reason transportFailure = MamDiagnostics.Reason.TRANSPORT_WRITER_REJECTED;
+        private final java.util.EnumSet<MamDiagnostics.Transport> observedTransport =
+                java.util.EnumSet.noneOf(MamDiagnostics.Transport.class);
         private final RecoveryActivity recoveryActivity = new RecoveryActivity();
         private boolean recoveryPreview;
         private boolean gapCursorLookup;
@@ -1347,6 +1436,38 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     && !java.util.Objects.equals(anchor.getReference(), archiveId);
         }
 
+        public synchronized void observeTransport(MamDiagnostics.Transport stage) {
+            if (recovery != null && observedTransport.add(stage)) {
+                recovery.trace.transport(stage, ioAttempt);
+            }
+        }
+
+        private boolean ownsRecoveryMembership() {
+            return recovery.ownsTransport(account) && account.getStatus() == Account.State.ONLINE
+                    && conversation.getAccount() == account && !conversation.isMucExplicitlyLeft()
+                    && conversation.getStatus() == Conversation.STATUS_AVAILABLE
+                    && conversation.getMucOptions().online()
+                    && (!conversation.getMucOptions().getJoinAttempt().hasStarted()
+                        || conversation.getMucOptions().getJoinAttempt().hasConfirmedMembership())
+                    && conversation.getMucOptions().getJoinAttempt().getMembershipGeneration() == membershipGeneration;
+        }
+
+        public boolean admitsRecoveryEnvelope(Account source, Jid sender, boolean ownsInboundStream, boolean fin) {
+            if (recovery == null) return source == account && validFrom(sender);
+            if (!fin) observeTransport(MamDiagnostics.Transport.RESULT_RECEIVED);
+            final MamDiagnostics.Transport denied;
+            if (source != account) denied = MamDiagnostics.Transport.RESULT_WRONG_ACCOUNT;
+            else if (!validFrom(sender)) denied = MamDiagnostics.Transport.RESULT_WRONG_SENDER;
+            else if (!ownsInboundStream || !recovery.ownsTransport(account)) {
+                denied = MamDiagnostics.Transport.RESULT_WRONG_GENERATION;
+            } else if (!ownsRecoveryMembership()) denied = MamDiagnostics.Transport.RESULT_MEMBERSHIP_CHANGED;
+            else if (recoveryIq == null || recoveryFin.get()) denied = MamDiagnostics.Transport.RESULT_PAGE_CLOSED;
+            else return true;
+            recoveryActivity.rejected();
+            observeTransport(denied);
+            return false;
+        }
+
         public void recoveryResultStarted() {
             if (recovery != null) recoveryActivity.start(android.os.SystemClock.elapsedRealtime());
         }
@@ -1361,6 +1482,11 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
         private MucRecoveryState currentRecoveryMarker() {
             return recovery.reconnectGap ? conversation.getMucReconnectGap() : conversation.getMucRecoveryState();
+        }
+
+        private MamDiagnostics.Reason disconnectReason() {
+            return transportFailure == MamDiagnostics.Reason.TRANSPORT_WRITE_FAILED
+                    ? transportFailure : MamDiagnostics.Reason.RECONNECT;
         }
 
         private MamDiagnostics.Reason reportContentFailure() {

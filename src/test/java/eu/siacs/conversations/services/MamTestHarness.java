@@ -80,6 +80,9 @@ final class MamTestHarness {
                 service.updates++;
                 return !service.failMessageUpdate;
             }
+            @Override public boolean linkMamRoomStanzaId(Conversation c, Message stored, String roomId) {
+                return updateMessage(stored, false);
+            }
             @Override public ArrayList<Message> getMessages(Conversation c, int limit) {
                 service.historyProbeReads++;
                 if (service.throwHistoryProbe) throw new IllegalStateException("injected history probe failure");
@@ -194,6 +197,8 @@ final class MamTestHarness {
         ContentValues saved;
         NotificationService notificationOverride;
         Consumer<Consumer<Iq>> duringMamSend;
+        MamDiagnostics.Transport rejectRecoveryTransport;
+        boolean holdRecoveryTransportWrite;
         final List<Runnable> mamFinTimeouts = new ArrayList<>();
         final List<Runnable> mamRecoveryTasks = new ArrayList<>();
         @Override java.util.concurrent.ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
@@ -252,6 +257,19 @@ final class MamTestHarness {
                 boolean muc, boolean join, boolean async, Jid counterpart) { return room; }
         @Override public boolean confirmMessages() { return false; }
         @Override public boolean sendChatStates() { return false; }
+        @Override boolean sendMucRecoveryIq(XmppConnection connection, long generation, Iq packet,
+                Consumer<Iq> callback, Consumer<MamDiagnostics.Transport> trace) {
+            if (rejectRecoveryTransport != null) {
+                trace.accept(rejectRecoveryTransport);
+                return false;
+            }
+            if (holdRecoveryTransportWrite) {
+                trace.accept(MamDiagnostics.Transport.IQ_QUEUED);
+                sendIqPacket(room.getAccount(), packet, callback);
+                return true;
+            }
+            return super.sendMucRecoveryIq(connection, generation, packet, callback, trace);
+        }
         @Override public void sendIqPacket(Account a, Iq iq, Consumer<Iq> callback) {
             super.sendIqPacket(a, iq, callback);
             if (duringMamSend != null) duringMamSend.accept(callback);

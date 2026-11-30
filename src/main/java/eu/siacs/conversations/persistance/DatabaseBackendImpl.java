@@ -3096,6 +3096,106 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
     }
 
+    @Override
+    public String recordIncomingMucRetraction(Conversation room, String legacyId, String clientKey, String eventKey,
+            boolean authoritativeEvent, String target, Jid sender, String occupant, long eventTime,
+            java.util.function.Consumer<Reason> failure) {
+        if (!validUnverifiedMucRetraction(room, eventKey, target, sender, occupant, eventTime)) {
+            failure.accept(Reason.RETRACTION_INVALID);
+            return null;
+        }
+        final SQLiteDatabase db = diagnosticWritable();
+        db.beginTransaction();
+        try {
+            final String account = room.getAccount().getUuid();
+            final String roomUuid = room.getUuid();
+            final var current = getRetractionReplay(db, account, roomUuid, eventKey);
+            if (current != null) {
+                final Reason conflict = retractionReplayConflict(current, target, sender, occupant);
+                if (conflict != null) {
+                    failure.accept(conflict);
+                    return null;
+                }
+                final boolean mayEnrich = authoritativeEvent || retractionAuthorMatches(room, target, sender, occupant);
+                if (!retainRetractionReplay(db, account, roomUuid, eventKey, current, occupant, mayEnrich)) {
+                    failure.accept(Reason.RETRACTION_WRITE);
+                    return null;
+                }
+                db.setTransactionSuccessful();
+                return eventKey;
+            }
+            // Correlate a live copy without a room ID and rows written by older builds.
+            // A weak key alone never authorizes a change to a different target or author.
+            for (final String alias : new String[]{clientKey, legacyId}) {
+                if (Strings.isNullOrEmpty(alias) || alias.equals(eventKey)) continue;
+                final var previous = getRetractionReplay(db, account, roomUuid, alias);
+                if (previous == null || retractionReplayConflict(previous, target, sender, occupant) != null) continue;
+                if (java.util.Objects.equals(previous.occupant(), occupant)
+                        || (occupant == null && previous.state() >= 1 && hasVerifiedRetractionTarget(room, target, previous))) {
+                    db.setTransactionSuccessful();
+                    return alias;
+                }
+            }
+            if (alreadyVerifiedRetraction(room, target, sender, occupant)) {
+                db.setTransactionSuccessful();
+                return eventKey; // No new publication or retirement is required.
+            }
+            if (!recordUnverifiedMucRetraction(room, eventKey, target, sender, occupant, eventTime, failure)) return null;
+            db.setTransactionSuccessful();
+            return eventKey;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private record RetractionReplay(String target, String sender, String occupant, int state, String targetUuid) {}
+
+    private static RetractionReplay getRetractionReplay(SQLiteDatabase db, String account, String room, String id) {
+        try (final Cursor cursor = db.query(RETRACTION_TABLENAME,
+                new String[]{"target_room_stanza_id", "sender_full_jid", "sender_occupant_id", "state", "target_message_uuid"},
+                "account_uuid=? AND conversation_uuid=? AND retraction_request_id=?",
+                new String[]{account, room, id}, null, null, null)) {
+            return cursor.moveToFirst() ? new RetractionReplay(cursor.getString(0), cursor.getString(1),
+                    cursor.getString(2), cursor.getInt(3), cursor.getString(4)) : null;
+        }
+    }
+
+    private static Reason retractionReplayConflict(RetractionReplay stored, String target, Jid sender, String occupant) {
+        if (!target.equals(stored.target())) return Reason.RETRACTION_TARGET_CONFLICT;
+        if (!sender.toString().equals(stored.sender())) return Reason.RETRACTION_SENDER_CONFLICT;
+        if (stored.occupant() != null && occupant != null && !occupant.equals(stored.occupant())) {
+            return Reason.RETRACTION_OCCUPANT_CONFLICT;
+        }
+        return null;
+    }
+
+    private static boolean retainRetractionReplay(SQLiteDatabase db, String account, String room, String id,
+            RetractionReplay current, String occupant, boolean authoritativeEvent) {
+        if (current.state() != 0 || current.occupant() != null || occupant == null || !authoritativeEvent) return true;
+        final ContentValues values = new ContentValues();
+        values.put("sender_occupant_id", occupant);
+        return db.update(RETRACTION_TABLENAME, values,
+                "account_uuid=? AND conversation_uuid=? AND retraction_request_id=?"
+                        + " AND state=0 AND sender_occupant_id IS NULL",
+                new String[]{account, room, id}) == 1;
+    }
+
+    private boolean hasVerifiedRetractionTarget(Conversation room, String target, RetractionReplay event) {
+        final Message original = getMessageWithRoomStanzaId(room, target);
+        return original != null && original.getUuid().equals(event.targetUuid());
+    }
+
+    private boolean retractionAuthorMatches(Conversation room, String target, Jid sender, String occupant) {
+        final Message original = getMessageWithRoomStanzaId(room, target);
+        return original != null
+                && MessageRetractionPolicy.isAuthorizedIncomingMucRetraction(room, original, target, sender, occupant);
+    }
+
+    private boolean alreadyVerifiedRetraction(Conversation room, String target, Jid sender, String occupant) {
+        return retractionAuthorMatches(room, target, sender, occupant)
+                && hasVerifiedMucRetractionForRoomStanzaId(room, target);
+    }
+
     static boolean canVerifyMucRetraction(
             final Conversation room,
             final PendingRetraction pending,
@@ -3732,13 +3832,43 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public List<Message> getMamMucIdentityCandidates(Conversation room, String archiveId, String roomId) {
         final ArrayList<Message> candidates = new ArrayList<>(2);
         try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
-                Message.CONVERSATION + "=? AND (" + Message.SERVER_MSG_ID + "=? OR"
-                        + " (nullif(?,'') IS NOT NULL AND " + Message.ROOM_STANZA_ID + "=?))",
-                new String[] {room.getUuid(), archiveId, Strings.nullToEmpty(roomId), Strings.nullToEmpty(roomId)},
+                Message.CONVERSATION + "=?1 AND (" + Message.SERVER_MSG_ID + "=?2 OR"
+                        + " (nullif(?3,'') IS NOT NULL AND (" + Message.ROOM_STANZA_ID + "=?3 OR ("
+                        + Message.ROOM_STANZA_ID + " IS NULL AND " + Message.SERVER_MSG_ID + "=?3))))",
+                new String[] {room.getUuid(), archiveId, Strings.nullToEmpty(roomId)},
                 null, null, null, "2")) {
             while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
         }
         return candidates;
+    }
+
+    @Override
+    public List<Message> getMamMucClientIdCandidates(Conversation room, String clientId, Jid sender) {
+        final List<Message> candidates = new ArrayList<>();
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+                Message.CONVERSATION + "=? AND " + Message.REMOTE_MSG_ID + "=? AND " + Message.COUNTERPART + "=?",
+                new String[] {room.getUuid(), clientId, sender.toString()}, null, null, null, "3")) {
+            while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
+        }
+        return candidates;
+    }
+
+    @Override
+    public boolean linkMamRoomStanzaId(Conversation room, Message stored, String roomStanzaId) {
+        if (stored.getCounterpart() == null || stored.getServerMsgId() == null) return false;
+        final ContentValues values = new ContentValues();
+        values.put(Message.ROOM_STANZA_ID, roomStanzaId);
+        final String selection = Message.UUID + "=? AND " + Message.CONVERSATION + "=? AND "
+                + Message.SERVER_MSG_ID + "=? AND " + Message.COUNTERPART + "=? AND "
+                + Message.ROOM_STANZA_ID + " IS NULL AND " + Message.RETRACTED + "=0 AND "
+                + Message.MODERATED + "=0 AND coalesce(" + Message.DELETED + ",0)=0"
+                + " AND EXISTS (SELECT 1 FROM conversations c WHERE c.uuid=messages.conversationUuid"
+                + " AND c.accountUuid=? AND c.mode=" + Conversation.MODE_MULTI + ")"
+                + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=messages.conversationUuid"
+                + " AND other.uuid<>messages.uuid AND (other.roomStanzaId=? OR other.serverMsgId=?))";
+        return diagnosticWritable().update(Message.TABLENAME, values, selection,
+                new String[]{stored.getUuid(), room.getUuid(), stored.getServerMsgId(),
+                        stored.getCounterpart().toString(), room.getAccount().getUuid(), roomStanzaId, roomStanzaId}) == 1;
     }
 
     @Override

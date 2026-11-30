@@ -85,6 +85,22 @@ public final class MessageRetractionProtocol {
         return id == null || id.isBlank() ? null : id;
     }
 
+    /** A client-selected ID is scoped to the author and target. A room-issued ID is already scoped. */
+    public static String journalKey(String roomEventId, String archiveId, String clientId, String target, Jid sender) {
+        if (target == null || sender == null) return null;
+        if (roomEventId != null) return journalHash("room", roomEventId);
+        if (clientId != null && !clientId.isBlank()) {
+            return journalHash("client", clientId, target, sender.toString());
+        }
+        return archiveId == null || archiveId.isBlank() ? null : journalHash("mam", archiveId);
+    }
+
+    private static String journalHash(String domain, String... values) {
+        final var hash = com.google.common.hash.Hashing.sha256().newHasher();
+        for (final String value : values) hash.putInt(value.length()).putUnencodedChars(value);
+        return domain + ":" + hash.hash();
+    }
+
     /**
      * Recognize an author-retraction tombstone.
      * Detection alone must never authorize content retirement.

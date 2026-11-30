@@ -27,6 +27,21 @@ public final class MucModerationProtocol {
         return null;
     }
 
+    public static boolean hasConflictingRoomStanzaIds(final Element stanza, final Jid room) {
+        final String first = roomStanzaId(stanza, room);
+        if (first == null) return false;
+        final Jid bareRoom = room.asBareJid();
+        for (final Element child : stanza.getChildren()) {
+            if ("stanza-id".equals(child.getName())
+                    && Namespace.STANZA_IDS.equals(child.getNamespace())
+                    && bareRoom.equals(Jid.Invalid.getNullForInvalid(child.getAttributeAsJid("by")))) {
+                final String id = child.getAttribute("id");
+                if (id != null && !id.isEmpty() && !first.equals(id)) return true;
+            }
+        }
+        return false;
+    }
+
     public static Element moderatedRetraction(final Element stanza) {
         final Element retract = stanza.findChild("retract", Namespace.MESSAGE_RETRACT);
         return retract != null

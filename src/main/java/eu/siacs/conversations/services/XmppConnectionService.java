@@ -8332,9 +8332,19 @@ public class XmppConnectionService extends Service {
         return internalPingExecutor.schedule(task, delayMillis, TimeUnit.MILLISECONDS);
     }
 
-    void sendMucRecoveryIq(Account account, Iq packet, java.util.function.Consumer<Iq> callback) {
-        // ArchiveService owns the progress-sensitive deadline and retires the exact IQ callback.
-        sendIqPacket(account, packet, callback);
+    boolean sendMucRecoveryIq(XmppConnection connection, long generation, Iq packet,
+            java.util.function.Consumer<Iq> callback,
+            java.util.function.Consumer<MamDiagnostics.Transport> trace) {
+        return connection.sendMamRecoveryIq(packet, generation, callback, trace);
+    }
+
+    public void onMamStreamResumed(Account account, XmppConnection connection, long generation) {
+        dispatchMucJoinCatchup(() -> {
+            if (account.getXmppConnection() == connection && connection.getConnectionAttemptGeneration() == generation
+                    && account.getStatus() == Account.State.ONLINE) {
+                resumeMucRecoveryAfterReconnect(account);
+            }
+        });
     }
 
     public void onMucJoinStateChanged(final MucOptions options) {

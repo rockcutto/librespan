@@ -16,6 +16,8 @@ import eu.siacs.conversations.entities.ServiceDiscoveryResult;
 import eu.siacs.conversations.xml.Element;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MessageRetractionProtocol;
+import eu.siacs.conversations.services.MamDiagnostics;
 
 import im.conversations.android.xmpp.model.stanza.Iq;
 
@@ -241,5 +243,41 @@ public class MessageRetractionJournalInstrumentationTest {
 
         assertEquals(1, backend.getUnverifiedMucRetractions(
                 room, "room-id-123").size());
+    }
+
+    @Test
+    public void sameClientIdFromAnotherAuthorDoesNotPoisonAnAuthorizedRetraction() {
+        insertOriginal();
+        assertTrue(record("client-id", "room-id-123", BOB)); // legacy key
+        final String eventKey = MessageRetractionProtocol.journalKey(null, null, "client-id", "room-id-123", ALICE);
+
+        assertEquals(eventKey, backend.recordIncomingMucRetraction(
+                room, "client-id", eventKey, eventKey, false, "room-id-123", ALICE, null, 100L,
+                reason -> fail(reason.name())));
+        assertFalse(backend.verifyUnverifiedMucRetraction(room, "client-id"));
+        assertTrue(backend.verifyUnverifiedMucRetraction(room, eventKey));
+
+        final String replayKey = MessageRetractionProtocol.journalKey("room-event", null, "client-id", "room-id-123", ALICE);
+        assertEquals(eventKey, backend.recordIncomingMucRetraction(
+                room, "client-id", eventKey, replayKey, true, "room-id-123", ALICE, null, 110L,
+                reason -> fail(reason.name())));
+        assertTrue(backend.hasVerifiedMucRetractionForRoomStanzaId(room, "room-id-123"));
+        assertEquals(1, backend.getUnverifiedMucRetractions(room, "room-id-123").size()); // Bob's entry
+    }
+
+    @Test
+    public void replayOfTheSameRoomEventKeepsTheStrongerOccupantEvidence() {
+        final String key = MessageRetractionProtocol.journalKey("room-event", null, "client-id", "room-id-123", ALICE);
+        assertEquals(key, backend.recordIncomingMucRetraction(
+                room, null, null, key, true, "room-id-123", ALICE, "occupant-1", 100L,
+                reason -> fail(reason.name())));
+        assertEquals(key, backend.recordIncomingMucRetraction(
+                room, null, null, key, true, "room-id-123", ALICE, null, 100L,
+                reason -> fail(reason.name())));
+        assertNull(backend.recordIncomingMucRetraction(
+                room, null, null, key, true, "room-id-123", ALICE, "occupant-2", 100L,
+                reason -> assertEquals(MamDiagnostics.Reason.RETRACTION_OCCUPANT_CONFLICT, reason)));
+        assertEquals(1, backend.getUnverifiedMucRetractions(room, "room-id-123").size());
+        assertEquals("occupant-1", backend.getUnverifiedMucRetractions(room, "room-id-123").get(0).senderOccupantId);
     }
 }

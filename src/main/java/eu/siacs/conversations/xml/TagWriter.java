@@ -16,11 +16,11 @@ import im.conversations.android.xmpp.model.StreamElement;
 
 public class TagWriter {
 
-    private OutputStreamWriter outputStream;
+    private volatile OutputStreamWriter outputStream;
     private volatile boolean finished = false;
 
     private record QueuedStanza(StreamElement stanza, java.util.function.BooleanSupplier admit,
-                                Runnable closeStream) {}
+                                Runnable closeStream, Runnable written, Runnable failed) {}
     private final LinkedBlockingQueue<QueuedStanza> writeQueue = new LinkedBlockingQueue<>();
     private volatile CountDownLatch stanzaWriterCountDownLatch = null;
 
@@ -41,20 +41,32 @@ public class TagWriter {
                         throw new IOException("Counted stanza admission was revoked");
                     }
                     outputStream.write(output.stanza().toString());
-                    if (writeQueue.isEmpty()) {
+                    if (output.written() != null || writeQueue.isEmpty()) {
                         outputStream.flush();
                     }
+                    if (output.written() != null) output.written().run();
                 } catch (Exception e) {
+                    finish();
+                    if (output != null && output.failed() != null) output.failed().run();
                     if (output != null && output.closeStream() != null) {
                         // A failed guarded write also leaves the peer's handled count uncertain.
-                        finished = true;
                         output.closeStream().run();
                     }
                     break;
                 }
             }
-            writeQueue.clear();
-            stanzaWriterCountDownLatch.countDown();
+            final var abandoned = new java.util.ArrayList<QueuedStanza>();
+            synchronized (writeQueue) {
+                finished = true;
+                writeQueue.drainTo(abandoned);
+            }
+            try {
+                for (final var output : abandoned) {
+                    if (output.failed() != null) output.failed().run();
+                }
+            } finally {
+                stanzaWriterCountDownLatch.countDown();
+            }
         }
 
     };
@@ -109,22 +121,28 @@ public class TagWriter {
 
     public void writeStanzaAsync(StreamElement stanza, java.util.function.BooleanSupplier admit,
                                  Runnable closeStream) {
-        if (finished) {
-            Log.d(Config.LOGTAG, "attempting to write stanza to finished TagWriter");
-        } else {
-            if (!asyncStanzaWriter.isAlive()) {
-                try {
-                    asyncStanzaWriter.start();
-                } catch (IllegalThreadStateException e) {
-                    // already started
-                }
-            }
-            writeQueue.add(new QueuedStanza(stanza, admit, closeStream));
+        if (!enqueue(new QueuedStanza(stanza, admit, closeStream, null, null))) {
+            Log.d(Config.LOGTAG, "attempting to write stanza to unavailable TagWriter");
+        }
+    }
+
+    public boolean writeTrackedStanzaAsync(StreamElement stanza, Runnable written, Runnable failed,
+                                           Runnable closeStream) {
+        return enqueue(new QueuedStanza(stanza, null, closeStream, written, failed));
+    }
+
+    private boolean enqueue(QueuedStanza stanza) {
+        synchronized (writeQueue) {
+            if (finished || outputStream == null) return false;
+            if (asyncStanzaWriter.getState() == Thread.State.NEW) asyncStanzaWriter.start();
+            return writeQueue.offer(stanza);
         }
     }
 
     public void finish() {
-        this.finished = true;
+        synchronized (writeQueue) {
+            this.finished = true;
+        }
     }
 
     public boolean await(long timeout, TimeUnit timeunit) throws InterruptedException {
@@ -140,6 +158,7 @@ public class TagWriter {
     }
 
     public synchronized void forceClose() {
+        finish();
         asyncStanzaWriter.interrupt();
         if (outputStream != null) {
             try {

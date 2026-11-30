@@ -10,6 +10,7 @@ import eu.siacs.conversations.parser.PresenceParser;
 import eu.siacs.conversations.persistance.DatabaseBackendStub;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.XmppConnection;
 import im.conversations.android.xmpp.model.stanza.Iq;
 import im.conversations.android.xmpp.model.stanza.Presence;
 import java.lang.reflect.Field;
@@ -500,8 +501,12 @@ public class MucJoinReliabilityTest {
         @Override ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
             return new Deadline(task);
         }
-        @Override void sendMucRecoveryIq(Account account, Iq packet, Consumer<Iq> callback) {
-            sendIqPacket(account, packet, callback);
+        @Override boolean sendMucRecoveryIq(XmppConnection connection, long generation, Iq packet,
+                Consumer<Iq> callback, Consumer<MamDiagnostics.Transport> trace) {
+            trace.accept(MamDiagnostics.Transport.IQ_QUEUED);
+            trace.accept(MamDiagnostics.Transport.IQ_WRITTEN);
+            sendIqPacket(room.getAccount(), packet, callback);
+            return true;
         }
         void runCatchups() {
             List<Runnable> tasks = new ArrayList<>(catchups);

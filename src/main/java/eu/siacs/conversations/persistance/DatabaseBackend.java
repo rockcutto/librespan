@@ -77,9 +77,20 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     default List<Message> getMamMucIdentityCandidates(Conversation room, String archiveId, String roomId) {
         final Message archive = getMessageWithServerMsgId(room, archiveId);
-        final Message live = roomId == null ? null : getMessageWithRoomStanzaId(room, roomId);
+        final Message roomStanza = roomId == null ? null : getMessageWithRoomStanzaId(room, roomId);
+        final Message legacy = roomId == null || roomStanza != null ? null : getMessageWithServerMsgId(room, roomId);
+        final Message live = legacy != null && legacy.getRoomStanzaId() == null ? legacy : roomStanza;
         if (archive == null) return live == null ? List.of() : List.of(live);
         return live == null || archive.getUuid().equals(live.getUuid()) ? List.of(archive) : List.of(archive, live);
+    }
+
+    default List<Message> getMamMucClientIdCandidates(Conversation room, String clientId, Jid sender) {
+        final Message candidate = getMessageWithRemoteMsgId(room, clientId);
+        return candidate != null && sender.equals(candidate.getCounterpart()) ? List.of(candidate) : List.of();
+    }
+
+    default boolean linkMamRoomStanzaId(Conversation room, Message stored, String roomStanzaId) {
+        return false;
     }
 
     default boolean canResolveMamProtectedOriginalPublication(
@@ -140,6 +151,13 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
             java.util.function.Consumer<eu.siacs.conversations.services.MamDiagnostics.Reason> failure) {
         return recordUnverifiedMucRetraction(room, requestId, targetRoomStanzaId, senderFullJid,
                 senderOccupantId, eventTime);
+    }
+
+    default String recordIncomingMucRetraction(Conversation room, String legacyId, String clientKey, String eventKey,
+            boolean authoritativeEvent, String target, Jid sender, String occupant, long eventTime,
+            java.util.function.Consumer<eu.siacs.conversations.services.MamDiagnostics.Reason> failure) {
+        final String id = legacyId == null || legacyId.isBlank() ? eventKey : legacyId;
+        return recordUnverifiedMucRetraction(room, id, target, sender, occupant, eventTime, failure) ? id : null;
     }
 
     /** Bounded snapshot of events awaiting sender verification. */
