@@ -107,10 +107,16 @@ public class SecureEditAcceptanceTest {
         db.execSQL("DROP TABLE secure_message_edit_receipt");
         db.execSQL("ALTER TABLE secure_message_payload_reference DROP COLUMN edit_basis");
         db.execSQL("ALTER TABLE secure_message_payload_publication DROP COLUMN edit_intent");
+        db.execSQL("DROP INDEX muc_own_reflection_sm_slot");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucOwnReflectionSmSlot");
+        db.execSQL("DROP INDEX muc_observed_room_id");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucIdentityUnresolved");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucObservedRoomId");
         db.setVersion(64);
         backend.close();
         open();
-        assertEquals(65, db.getVersion());
+        assertEquals(67, db.getVersion());
+        assertNull(scalar("SELECT mucOwnReflectionSmSlot FROM messages"));
         assertNull(scalar("SELECT edit_basis FROM secure_message_payload_reference"));
         assertNull(scalar("SELECT edit_intent FROM secure_message_payload_publication"));
         assertOld();

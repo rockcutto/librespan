@@ -54,6 +54,7 @@ import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xml.Tag;
 import eu.siacs.conversations.xml.XmlReader;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MamArchiveIdentity;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -154,6 +155,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     private String mediaGroupId = null;
     private String bodyLanguage = null;
     protected String serverMsgId = null;
+    private MamArchiveIdentity.DistinctInsert historicalDistinctInsert;
     @Nullable private String roomStanzaId;
     private boolean moderated;
     @Nullable private String moderationReason;
@@ -716,6 +718,15 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         return roomStanzaId;
     }
 
+    public void setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert proof) {
+        this.historicalDistinctInsert = proof;
+    }
+
+    @Nullable
+    public MamArchiveIdentity.DistinctInsert getHistoricalDistinctInsert() {
+        return historicalDistinctInsert;
+    }
+
     public void setRoomStanzaId(@Nullable final String id) {
         roomStanzaId = id;
     }
@@ -872,6 +883,16 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         if (this.edits.size() < 128 && !this.edits.contains(edit)) {
             this.edits.add(edit);
         }
+    }
+
+    public boolean recordIncomingCorrection(String clientId, String archiveId, long archiveTime, String deliveryProof) {
+        if (edits.size() >= 128) return false;
+        edits.add(new Edit(clientId, archiveId, archiveTime, deliveryProof));
+        return true;
+    }
+
+    public boolean containsIncomingCorrection(String archiveId, String deliveryProof) {
+        return containsArchiveCorrection(archiveId) || edits.stream().anyMatch(edit -> edit.hasDeliveryProof(deliveryProof));
     }
 
     public boolean containsArchiveCorrection(String archiveId) {

@@ -6,7 +6,10 @@ import eu.siacs.conversations.entities.*;
 import eu.siacs.conversations.http.HttpConnectionManager;
 import eu.siacs.conversations.parser.MessageParser;
 import eu.siacs.conversations.persistance.DatabaseBackendStub;
+import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MamArchiveIdentity;
+import im.conversations.android.xmpp.model.stanza.Iq;
 import eu.siacs.conversations.xmpp.XmppConnection;
 import java.lang.reflect.Field;
 import java.util.*;
@@ -18,6 +21,7 @@ final class EarlyNotificationTestSupport implements AutoCloseable {
     final Service service = new Service();
     final MucJoinReliabilityTest.Fixture fixture = new MucJoinReliabilityTest.Fixture(service);
     final MessageParser parser;
+    String smDeliverySlot;
     EarlyNotificationTestSupport() throws Exception {
         ShadowSystemClock.advanceBy(Duration.ofMinutes(10));
         org.robolectric.Shadows.shadowOf(org.robolectric.RuntimeEnvironment.getApplication())
@@ -31,7 +35,14 @@ final class EarlyNotificationTestSupport implements AutoCloseable {
         }
         fixture.room.setAttribute(Conversation.ATTRIBUTE_ALWAYS_NOTIFY, true);
         fixture.room.setStatus(Conversation.STATUS_AVAILABLE);
-        fixture.account.setXmppConnection(new XmppConnection(fixture.account, service));
+        final var disco = new Iq(Iq.Type.RESULT);
+        final var features = disco.addChild("query", Namespace.DISCO_INFO);
+        features.addChild("feature").setAttribute("var", Namespace.STANZA_IDS);
+        features.addChild("feature").setAttribute("var", MessageArchiveService.Version.MAM_2.namespace);
+        fixture.room.getMucOptions().updateConfiguration(new ServiceDiscoveryResult(disco));
+        fixture.account.setXmppConnection(new XmppConnection(fixture.account, service) {
+            @Override public String inboundMucDeliveryUuid() { return smDeliverySlot; }
+        });
         Field axolotl = Account.class.getDeclaredField("axolotlService");
         axolotl.setAccessible(true);
         axolotl.set(fixture.account, new AxolotlService(fixture.account, service));
@@ -45,6 +56,20 @@ final class EarlyNotificationTestSupport implements AutoCloseable {
             @Override public Message getMessageWithServerMsgId(Conversation c, String id) {
                 return service.rows.values().stream().filter(m -> c.getUuid().equals(m.getConversationUuid())
                         && id.equals(m.getServerMsgId())).findFirst().orElse(null);
+            }
+            @Override public ArrayList<Message> getMessagesByLocalUuids(Conversational conversation, Collection<String> ids) {
+                final var matches = new ArrayList<Message>();
+                for (Message row : service.rows.values()) {
+                    if (conversation.getUuid().equals(row.getConversationUuid()) && ids.contains(row.getUuid())) matches.add(row);
+                }
+                return matches;
+            }
+            @Override public List<Message> getHistoricalMamIdentityCandidates(Conversation room, String archive, String roomId) {
+                return service.rows.values().stream().filter(row -> room.getUuid().equals(row.getConversationUuid())
+                        && (archive.equals(row.getServerMsgId()) || (roomId != null
+                            && (roomId.equals(row.getRoomStanzaId()) || ((row.getRoomStanzaId() == null || row.getRoomStanzaId().isEmpty())
+                                && roomId.equals(row.getServerMsgId()))))))
+                        .limit(MamArchiveIdentity.CANDIDATE_LIMIT).toList();
             }
             @Override public Message getMessageWithRemoteMsgId(Conversation c, String id) {
                 return service.rows.values().stream().filter(m -> c.getUuid().equals(m.getConversationUuid())
@@ -178,7 +203,10 @@ final class EarlyNotificationTestSupport implements AutoCloseable {
             last = m; rows.put(m.getUuid(), m); return true;
         }
         @Override public boolean persistIncomingMamMessage(Message m) { return persistIncomingMessage(m); }
-        @Override public boolean isMamMessagePersisted(Message m) { return rows.containsKey(m.getUuid()); }
+        @Override public boolean isMamMessagePersisted(Message m) {
+            final Message persisted = rows.get(m.getUuid());
+            return persisted != null && persisted.getConversationUuid().equals(m.getConversationUuid());
+        }
         @Override public NotificationService getNotificationService() { return notifications; }
         @Override public HttpConnectionManager getHttpConnectionManager() { return downloadsManager; }
         private Conversation conversationFor(Jid jid) {

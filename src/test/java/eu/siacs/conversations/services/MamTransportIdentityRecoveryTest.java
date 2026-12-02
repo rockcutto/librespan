@@ -153,7 +153,8 @@ public class MamTransportIdentityRecoveryTest {
         assertEquals("archive-1", h.cursor(2, "after"));
         h.finish(1, true, null, null);
         assertNotNull(h.f.room.getMucRecoveryState());
-        h.result(2, 2);
+        h.parserForCurrentAttempt().accept(
+                h.envelope(h.id(2), 2, h.floorTime + 2_000L));
         h.finishMessages(2, true, 2, 2);
         assertNull(h.f.room.getMucRecoveryState());
         assertEquals(2, h.service.writes);

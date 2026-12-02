@@ -40,7 +40,10 @@ final class MamTestHarness {
         service = new RecordingService();
         Conversation restored = saved == null ? null : restore(saved, account);
         f = account == null ? new Fixture(service) : new Fixture(service, account, restored);
-        f.account.setXmppConnection(new XmppConnection(f.account, service));
+        final var connection = new XmppConnection(f.account, service) {
+            @Override public String inboundMucDeliveryUuid() { return service.smSlot; }
+        };
+        f.account.setXmppConnection(connection);
         var axolotl = Account.class.getDeclaredField("axolotlService");
         axolotl.setAccessible(true); axolotl.set(f.account, new AxolotlService(f.account, service));
         service.databaseBackend = new DatabaseBackendStub() {
@@ -80,6 +83,33 @@ final class MamTestHarness {
                 service.updates++;
                 return !service.failMessageUpdate;
             }
+            @Override public Message getOwnMucReflectionBySmSlot(Conversation room, String slot) {
+                final Message row = service.ownReflectionReceipts.get(slot);
+                return row != null && room.getUuid().equals(row.getConversationUuid()) ? row : null;
+            }
+            @Override public boolean acknowledgeOwnMucReflection(Conversation room, Message sent, Jid sender,
+                    String roomId, String occupantId, String slot, java.util.function.BooleanSupplier admission) {
+                if (!admission.getAsBoolean()) return false;
+                final var candidates = getMessagesByLocalUuids(room, List.of(sent.getUuid()));
+                if (candidates.size() != 1 || !service.simulatedCommitted.contains(sent.getUuid())) return false;
+                final Message row = candidates.get(0);
+                if (row.isCarbon() || row.isDeleted() || row.isModerated() || row.isRetracted() || row.edited()
+                        || row.getStatus() != Message.STATUS_UNSEND && row.getStatus() != Message.STATUS_SEND
+                        || !Objects.equals(row.getCounterpart(), sent.getCounterpart())
+                        || row.getRoomStanzaId() != null && !row.getRoomStanzaId().equals(roomId)
+                        || row.getServerMsgId() != null && !row.getServerMsgId().equals(roomId)
+                        || roomId != null && (hasVerifiedMucRetractionForRoomStanzaId(room, roomId)
+                            || getMessageModeration(room, roomId) != null
+                            || getHistoricalMamIdentityCandidates(room, roomId, roomId).stream()
+                                .anyMatch(other -> !other.getUuid().equals(sent.getUuid())))) return false;
+                if (!admission.getAsBoolean()) return false;
+                if (roomId == null && slot != null && service.ownReflectionReceipts.putIfAbsent(slot, row) != null) return false;
+                service.updates++;
+                return true;
+            }
+            @Override public boolean hasVerifiedMucRetractionForRoomStanzaId(Conversation room, String roomId) {
+                return service.retractions.contains(roomId);
+            }
             @Override public boolean linkMamRoomStanzaId(Conversation c, Message stored, String roomId) {
                 return updateMessage(stored, false);
             }
@@ -95,13 +125,17 @@ final class MamTestHarness {
                                     && roomId.equals(m.getServerMsgId()))))))
                         .limit(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT).toList();
             }
-            @Override public List<Message> getHistoricalMamClientIdCandidates(
-                    Conversation c, String id, String alternate, Jid sender, String occupant) {
+            @Override public List<Message> getScopedMucClientIdCandidates(
+                    Conversation c, String id, String alternate, Jid sender, String occupant, String roomId) {
                 return service.rows.values().stream().filter(m -> !m.isPrivateMessage()
                         && c.getUuid().equals(m.getConversationUuid())
-                        && m.getRemoteMsgId() != null
-                        && (m.getRemoteMsgId().equals(id) || m.getRemoteMsgId().equals(alternate))
+                        && ((m.getRemoteMsgId() != null
+                                && (m.getRemoteMsgId().equals(id) || m.getRemoteMsgId().equals(alternate)))
+                            || (m.getStatus() > Message.STATUS_RECEIVED
+                                && (m.getUuid().equals(id) || m.getUuid().equals(alternate))))
                         && (sender.equals(m.getCounterpart()) || (occupant != null && occupant.equals(m.getOccupantId()))))
+                        .sorted(java.util.Comparator.comparing(
+                                m -> eu.siacs.conversations.xmpp.MamArchiveIdentity.distinctRoomId(roomId, m)))
                         .limit(3).toList();
             }
             @Override public Message getMessageWithRoomStanzaId(Conversation c, String id) {
@@ -136,7 +170,8 @@ final class MamTestHarness {
                         .findFirst().orElse(null);
             }
             @Override public Message getMessageWithRemoteMsgId(Conversation c, String id) {
-                return service.rows.values().stream().filter(m -> id.equals(m.getRemoteMsgId())).findFirst().orElse(null);
+                return service.rows.values().stream().filter(m -> c.getUuid().equals(m.getConversationUuid())
+                        && id.equals(m.getRemoteMsgId())).findFirst().orElse(null);
             }
         };
         if (durable != null) {
@@ -148,7 +183,13 @@ final class MamTestHarness {
         if (saved != null) service.saved = new ContentValues(saved);
         floorTime = System.currentTimeMillis() - 60_000;
         if (saved == null) f.room.setMucRecoveryAnchor(new MamReference(floorTime, "floor:opaque:z"));
-        parser = new MessageParser(service, f.account);
+        parser = parserForCurrentAttempt();
+    }
+    MessageParser parserForCurrentAttempt() {
+        final var connection = f.account.getXmppConnection();
+        final long generation = connection.getConnectionAttemptGeneration();
+        return new MessageParser(service, f.account, () -> f.account.getXmppConnection() == connection
+                && connection.getConnectionAttemptGeneration() == generation);
     }
     static Conversation restore(ContentValues v, Account account) {
         Conversation c = new Conversation(v.getAsString(Conversation.UUID), v.getAsString(Conversation.NAME),
@@ -227,6 +268,31 @@ final class MamTestHarness {
         int calls, writes, failureAt = -1, failures, updates;
         boolean zeroConversationWrite, failMessageUpdate, unknownHistoryProbe, throwHistoryProbe;
         boolean advertiseOccupantId;
+        String smSlot;
+        final Map<String, Message> ownReflectionReceipts = new HashMap<>();
+        Runnable beforeGuardedInsertCommit;
+        final Set<String> retractions = new HashSet<>();
+        final List<String> protectedOriginalRetries = new ArrayList<>();
+        eu.siacs.conversations.storage.secure.IncomingMucEditResult incomingEditOutcome;
+        int protectedEditCalls;
+        @Override public boolean allowMessageCorrection() { return true; }
+        @Override public MamDiagnostics.Reason retryProtectedMucOriginal(Message replay, Message duplicate, String slot,
+                java.util.function.BooleanSupplier ownsStream) {
+            if (smSlot == null) return super.retryProtectedMucOriginal(replay, duplicate, slot, ownsStream);
+            protectedOriginalRetries.add(slot);
+            if (!smSlot.equals(slot) || !slot.equals(duplicate.getUuid()) || !ownsStream.getAsBoolean())
+                return MamDiagnostics.Reason.SCS_RESERVATION_REJECTED;
+            simulatedCommitted.add(duplicate.getUuid());
+            return null;
+        }
+        @Override public eu.siacs.conversations.storage.secure.IncomingMucEditResult replaceIncomingProtectedMucEdit(
+                Conversation room, Message resident, Message edit, String clientId, long archiveTime, String archiveId,
+                String proof, java.util.function.BooleanSupplier ownsStream) {
+            if (incomingEditOutcome == null)
+                return super.replaceIncomingProtectedMucEdit(room, resident, edit, clientId, archiveTime, archiveId, proof, ownsStream);
+            protectedEditCalls++;
+            return incomingEditOutcome;
+        }
         Runnable duringHistoryProbe;
         int historyProbeReads, historyPageReads;
         final List<Message> localHistoryPage = new ArrayList<>();
@@ -288,6 +354,12 @@ final class MamTestHarness {
                 if (realScsFailure) return super.persistIncomingMessage(m, reason);
                 if (throwWrite) throw new IllegalStateException("injected DB exception");
                 return false;
+            }
+            final var proof = m.getHistoricalDistinctInsert();
+            if (proof != null) {
+                if (!proof.admission().getAsBoolean()) return false;
+                if (beforeGuardedInsertCommit != null) beforeGuardedInsertCommit.run();
+                if (!proof.admission().getAsBoolean()) return false;
             }
             readAtInsert.put(m.getServerMsgId(), m.isRead());
             rows.put(m.getServerMsgId(), m); simulatedCommitted.add(m.getUuid()); writes++; return true;

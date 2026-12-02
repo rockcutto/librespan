@@ -2,6 +2,7 @@ package eu.siacs.conversations.services;
 
 import static org.junit.Assert.*;
 import eu.siacs.conversations.entities.*;
+import eu.siacs.conversations.xmpp.XmppConnection;
 import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -63,11 +64,17 @@ public class EarlyCatchupNotificationTest {
     @Test public void durableReplayWithResidentMissNeverPublishesAgain() throws Exception {
         try (var f = new EarlyNotificationTestSupport()) {
             f.waitingForSm(true);
-            Message persisted = new Message(f.fixture.room, "old", Message.ENCRYPTION_NONE);
-            persisted.setServerMsgId("archive-1"); persisted.setRemoteMsgId("event-1");
+            f.smDeliverySlot = java.util.UUID.randomUUID().toString();
+            Message persisted = new Message(f.fixture.room, "old", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+            persisted.setUuid(f.smDeliverySlot);
+            persisted.setRemoteMsgId("event-1");
             persisted.setCounterpart(eu.siacs.conversations.xmpp.Jid.of("room@conference.example/peer"));
             f.service.rows.put(persisted.getUuid(), persisted);
-            f.parser.accept(f.packet(1, true));
+            final var replay = f.packet(1, true);
+            replay.removeChild(replay.findChild("stanza-id", "urn:xmpp:sid:0"));
+            f.parser.accept(replay);
+            assertTrue(f.service.events.isEmpty());
+            assertEquals(1, f.service.rows.size());
             assertEquals(0, f.service.notifications.alerts);
             assertTrue(f.stack(f.fixture.room).isEmpty());
             assertEquals(0, f.service.downloads);
@@ -115,7 +122,9 @@ public class EarlyCatchupNotificationTest {
     @Test public void persistenceFailureDuringSmNeverEntersNotificationStack() throws Exception {
         try (var f = new EarlyNotificationTestSupport()) {
             f.waitingForSm(true); f.service.persist = false;
-            f.parser.accept(f.packet(1, true));
+            f.smDeliverySlot = java.util.UUID.randomUUID().toString();
+            assertThrows(XmppConnection.InboundPersistenceException.class, () -> f.parser.accept(f.packet(1, true)));
+            assertTrue(f.service.rows.isEmpty());
             f.service.notifications.finishBacklog(true, f.fixture.account);
             assertEquals(0, f.service.notifications.alerts);
             assertTrue(f.stack(f.fixture.room).isEmpty());

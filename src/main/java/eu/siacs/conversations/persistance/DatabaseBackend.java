@@ -1,5 +1,6 @@
 package eu.siacs.conversations.persistance;
 
+import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import android.database.Cursor;
 
 import net.zetetic.database.sqlcipher.SQLiteDatabase;
@@ -69,6 +70,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     /** Only an exact archive replay can retry an unlinked initial protected payload. */
     default boolean reserveMamProtectedOriginal(Message replay, String uuid) { return false; }
+    default boolean reserveMamProtectedOriginal(Message replay, String uuid, String smSlot) {
+        return smSlot == null && reserveMamProtectedOriginal(replay, uuid);
+    }
+
 
     default eu.siacs.conversations.services.MamDiagnostics.Reason mamOriginalReservationFailure(
             Message replay, String uuid) {
@@ -93,8 +98,8 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
         return candidate != null && sender.equals(candidate.getCounterpart()) ? List.of(candidate) : List.of();
     }
 
-    default List<Message> getHistoricalMamClientIdCandidates(Conversation room, String clientId,
-            String alternateId, Jid sender, String occupantId) {
+    default List<Message> getScopedMucClientIdCandidates(Conversation room, String clientId,
+            String alternateId, Jid sender, String occupantId, String roomId) {
         return getMamMucClientIdCandidates(room, clientId, sender);
     }
 
@@ -109,10 +114,18 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     default boolean canResolveMamProtectedOriginalPublication(
             Message replay, SecureMessagePayloadPublicationRecord publication, boolean discard) { return false; }
+    default boolean canResolveMamProtectedOriginalPublication(Message replay, SecureMessagePayloadPublicationRecord journal, boolean discard, String smSlot) {
+        return smSlot == null && canResolveMamProtectedOriginalPublication(replay, journal, discard);
+    }
+
 
     /** Apply an exact journal transition while the historical identity and ownership still match. */
     default boolean resolveMamProtectedOriginalPublication(
             Message replay, SecureMessagePayloadPublicationRecord publication, boolean discard) { return false; }
+    default boolean resolveMamProtectedOriginalPublication(Message replay, SecureMessagePayloadPublicationRecord journal, boolean discard, String smSlot) {
+        return smSlot == null && resolveMamProtectedOriginalPublication(replay, journal, discard);
+    }
+
 
     /** Applies durable classification metadata without opening or decrypting Store content. */
     void loadSecureMessagePayloadModes(String accountUuid, List<Message> messages);
@@ -497,6 +510,26 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
             boolean fromMam, java.util.function.BooleanSupplier admission) {
         return LocalRevisionReplay.INELIGIBLE.result();
     }
+
+    default boolean hasUnresolvedMucPeer(Conversation room, Message row, String remoteId, String alternateId, String occupantId) {
+        return false;
+    }
+
+    /** Exact receipt for an own reflection acknowledged without a room stanza-id. */
+    default Message getOwnMucReflectionBySmSlot(Conversation room, String smSlot) { return null; }
+
+    default boolean acknowledgeOwnMucReflection(Conversation room, Message sent, Jid sender, String roomId,
+            String occupantId, String smSlot, java.util.function.BooleanSupplier admission) {
+        return false;
+    }
+
+    default boolean hasConflictingMucRoomObservation(Conversation room, String first, String second) {
+        return false;
+    }
+
+    default IncomingMucEditResult acceptIncomingMucEdit(Message target, String clientId, String occupantId,
+            SecureMessagePayloadReference expected, SecureMessagePayloadReference replacement,
+            java.util.function.BooleanSupplier admission) { return IncomingMucEditResult.RETRYABLE_FAILURE; }
 
     default boolean prepareFirstArchivedEdit(SecureMessagePayloadPublicationRecord record, FirstArchivedEdit edit) {
         return false;

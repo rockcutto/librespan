@@ -1,6 +1,7 @@
 package eu.siacs.conversations.services;
 
 import static org.junit.Assert.*;
+import eu.siacs.conversations.xmpp.XmppConnection;
 import eu.siacs.conversations.entities.Message;
 import java.util.List;
 import org.junit.Test;
@@ -49,7 +50,8 @@ public class EarlyMediaNotificationTest {
     @Test public void rejectedParserPersistenceNeverAlertsOrStartsDownload() throws Exception {
         try (var f = new EarlyNotificationTestSupport()) {
             f.service.persist = false;
-            f.parser.accept(f.packet(1, true));
+            assertThrows(XmppConnection.InboundPersistenceException.class, () -> f.parser.accept(f.packet(1, true)));
+            assertTrue(f.service.rows.isEmpty());
             assertEquals(List.of("persist"), f.service.events);
             assertTrue(f.stack(f.fixture.room).isEmpty());
             assertEquals(0, f.service.downloads);

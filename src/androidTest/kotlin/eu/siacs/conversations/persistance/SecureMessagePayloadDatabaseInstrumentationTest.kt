@@ -23,6 +23,7 @@ import eu.siacs.conversations.storage.secure.SecureMessagePayloadRetirementRecor
 import eu.siacs.conversations.storage.secure.SecureOutgoingTextPayloadContext
 import eu.siacs.conversations.storage.secure.SecureMessageTextRepository
 import eu.siacs.conversations.xmpp.Jid
+import eu.siacs.conversations.xmpp.MamArchiveIdentity
 import java.io.IOException
 import java.util.UUID
 import org.junit.After
@@ -503,6 +504,211 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertFalse(after.isRead)
         assertFalse(databaseBackend.linkHistoricalMamIdentity(room, after, "archive", "archive"))
         assertEquals(current, databaseBackend.findSecureMessagePayloadReference(account, row.uuid))
+    }
+
+    @Test
+    fun distinctInsertRechecksIdentityBeforeCreatingAnotherProtectedPayload() {
+        val (room, first, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        publishStoreObject(store, account, first.uuid, journal.contentId, "historical".toByteArray())
+        val db = databaseBackend.writableDatabase
+        db.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(first.uuid))
+        val repository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        val same = mamReplay(room).also { it.remoteMsgId = "client" }
+        assertNull(repository.retryInitialFromMam(same, first.uuid))
+        val firstRef = databaseBackend.findSecureMessagePayloadReference(account, first.uuid)
+            ?: error("Missing first protected object")
+        val distinct = mamReplay(room).also {
+            it.remoteMsgId = "client"
+            it.serverMsgId = "second-archive"
+            it.roomStanzaId = "second-room-id"
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("client", null))
+        }
+
+        // A competing row without a room ID cannot be excluded at commit time.
+        assertFalse(databaseBackend.createProtectedTextMessage(distinct, account))
+        assertNull(databaseBackend.getSecureMessagePayloadMode(account, distinct.uuid))
+
+        db.execSQL("UPDATE messages SET roomStanzaId='first-room-id' WHERE uuid=?", arrayOf(first.uuid))
+        val secondRef = repository.publishInitial(distinct)
+        assertFalse(firstRef.contentId == secondRef.contentId)
+        assertEquals(firstRef, databaseBackend.findSecureMessagePayloadReference(account, first.uuid))
+        assertEquals(SecureMessagePayloadMode.PROTECTED, databaseBackend.getSecureMessagePayloadMode(account, distinct.uuid))
+
+        val concurrentReplay = mamReplay(room).also {
+            it.remoteMsgId = "client"
+            it.serverMsgId = "second-archive"
+            it.roomStanzaId = "second-room-id"
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("client", null))
+        }
+        assertFalse(databaseBackend.createProtectedTextMessage(concurrentReplay, account))
+        assertNull(databaseBackend.getSecureMessagePayloadMode(account, concurrentReplay.uuid))
+        assertEquals(distinct.uuid, databaseBackend.getMessageWithServerMsgId(room, "second-archive").uuid)
+        db.rawQuery("SELECT body FROM messages WHERE conversationUuid=?", arrayOf(room.uuid)).use { rows ->
+            assertEquals(2, rows.count)
+            while (rows.moveToNext()) assertEquals("", rows.getString(0))
+        }
+    }
+
+    @Test
+    fun incomingEditChecksTargetAgainAfterStorePreparation() {
+        val (room, original, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        publishStoreObject(store, account, original.uuid, journal.contentId, "historical".toByteArray())
+        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(original.uuid))
+        assertNull(repo.retryInitialFromMam(mamReplay(room).also { it.remoteMsgId = "client" }, original.uuid))
+        val expected = requireNotNull(databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+        val target = databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single()
+        target.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+        target.body = "replacement"
+        assertTrue(target.recordIncomingCorrection("edit", "archive-edit", 1, "sm/replayed-edit"))
+
+        fun reject(admitted: Boolean) {
+            assertTrue(runCatching { repo.replaceIncomingMuc(target, expected, "client", null) { admitted } }.isFailure)
+            assertEquals(expected, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+            assertFalse(databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single().edited())
+            databaseBackend.writableDatabase.rawQuery("SELECT count(*) FROM secure_message_payload_publication WHERE message_uuid=?", arrayOf(original.uuid)).use {
+                assertTrue(it.moveToFirst())
+                assertEquals(0, it.getInt(0))
+            }
+        }
+        // A crash after Store commit but before the reference swap leaves only a candidate.
+        val orphan = journal.copy(publicationId = "incoming-muc/" + UUID.randomUUID(),
+            contentId = freshId("candidate"), previousContentId = expected.contentId)
+        assertTrue(databaseBackend.createSecureMessagePayloadPublication(orphan))
+        publishStoreObject(store, account, original.uuid, orphan.contentId, "interrupted".toByteArray())
+        DatabaseSecureMessagePayloadCoordinator(store, databaseBackend).recoverInterruptedPublications()
+        assertNull(store.find(account, orphan.contentId))
+        assertEquals(expected, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+
+        // Each durable suppression flag independently fences an edit selected before it was set.
+        for (flag in listOf("deleted", "moderated", "retracted")) {
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(original.uuid))
+            reject(true)
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=0 WHERE uuid=?", arrayOf(original.uuid))
+        }
+        reject(false) // Worker from a superseded connection.
+        var admissions = 0
+        assertTrue(runCatching {
+            repo.replaceIncomingMuc(target, expected, "client", null) { ++admissions == 1 }
+        }.isFailure)
+        assertEquals(2, admissions)
+        assertEquals(expected, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+        assertFalse(databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single().edited())
+        val second = mamReplay(room).also { it.remoteMsgId = "client"; it.serverMsgId = "second" }
+        assertTrue(databaseBackend.createMessageForMam(second))
+        reject(true) // The detached target was selected before the second row existed.
+        databaseBackend.writableDatabase.delete("messages", "uuid=?", arrayOf(second.uuid))
+        val accepted = repo.replaceIncomingMuc(target, expected, "client", null) { true }
+        assertFalse(expected.contentId == accepted.contentId)
+        val durable = databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single()
+        assertTrue(durable.containsIncomingCorrection("archive-edit", null))
+        assertTrue(durable.containsIncomingCorrection(null, "sm/replayed-edit"))
+        assertFalse(durable.containsIncomingCorrection(null, "sm/other-edit"))
+    }
+
+    @Test
+    fun liveInsertRechecksUnresolvedPeersAndGenerationInTheRowTransaction() {
+        val (room, old, _) = mamOriginal(SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING)
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(old.uuid))
+        fun observation() = mamReplay(room).also {
+            it.remoteMsgId = "client"
+            it.serverMsgId = "new-room-id"
+            it.roomStanzaId = it.serverMsgId
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("client", null, true) { true })
+        }
+        val stale = observation()
+        var admissions = 0
+        stale.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("client", null, true) { ++admissions == 1 })
+        assertFalse(databaseBackend.createProtectedTextMessage(stale, room.account.uuid))
+        assertNull(databaseBackend.getSecureMessagePayloadMode(room.account.uuid, stale.uuid))
+        val incoming = observation()
+        assertTrue(databaseBackend.createProtectedTextMessage(incoming, room.account.uuid))
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        assertNull(databaseBackend.getMessagesByLocalUuids(room, listOf(old.uuid)).single().roomStanzaId)
+        assertTrue(databaseBackend.hasUnresolvedMucPeer(room, incoming, "client", null, null))
+        assertFalse(databaseBackend.createProtectedTextMessage(observation(), room.account.uuid))
+    }
+
+    @Test
+    fun smSlotRetriesAProtectedOriginalWithNoArchiveOrRoomId() {
+        val (room, pending, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val slot = pending.uuid
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET serverMsgId=NULL WHERE uuid=?", arrayOf(slot))
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        publishStoreObject(store, account, slot, journal.contentId, "historical".toByteArray())
+        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+        val replay = mamReplay(room).also { it.uuid = slot; it.serverMsgId = null }
+        assertEquals(Reason.SCS_JOURNAL_CONFLICT, repo.retryInitialFromMam(replay, slot, freshId("different-slot")))
+        assertNull(databaseBackend.findSecureMessagePayloadReference(account, slot))
+        assertEquals(Reason.SCS_UNAVAILABLE, repo.retryInitialFromMam(replay, slot, slot) { false })
+        assertNull(repo.retryInitialFromMam(replay, slot, slot))
+        assertEquals(journal.contentId, databaseBackend.findSecureMessagePayloadReference(account, slot)?.contentId)
+        assertEquals("historical", replay.body)
+        assertNull(replay.roomStanzaId)
+        assertTrue(databaseBackend.getSecureMessagePayloadPublications(account, slot).isEmpty())
+    }
+
+    @Test
+    fun smSlotCanReserveAnUnlinkedPendingOriginalWithoutAJournal() {
+        val (room, pending, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val slot = pending.uuid
+        assertTrue(databaseBackend.deleteSecureMessagePayloadPublication(journal.publicationId))
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET serverMsgId=NULL WHERE uuid=?", arrayOf(slot))
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+        val replay = mamReplay(room).also { it.uuid = slot; it.serverMsgId = null }
+        assertNull(repo.retryInitialFromMam(replay, slot, slot))
+        assertEquals(SecureMessagePayloadMode.PROTECTED, databaseBackend.getSecureMessagePayloadMode(account, slot))
+        assertEquals("historical", replay.body)
+        assertTrue(databaseBackend.getSecureMessagePayloadPublications(account, slot).isEmpty())
+    }
+
+    @Test
+    fun ownReflectionSlotAndStatusCommitTogether() {
+        val (room, sent, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        sent.serverMsgId = null
+        sent.status = Message.STATUS_UNSEND
+        databaseBackend.writableDatabase.execSQL(
+            "UPDATE messages SET status=?,serverMsgId=NULL WHERE uuid=?", arrayOf(sent.status, sent.uuid),
+        )
+        val sender = Jid.of("room@example/new-nick")
+        val slot = UUID.randomUUID().toString()
+        var admissionChecks = 0
+        assertFalse(databaseBackend.acknowledgeOwnMucReflection(room, sent, sender, null, null, slot) {
+            ++admissionChecks == 1
+        })
+        assertNull(databaseBackend.getOwnMucReflectionBySmSlot(room, slot))
+        assertEquals(Message.STATUS_UNSEND, databaseBackend.getMessagesByLocalUuids(room, listOf(sent.uuid)).single().status)
+
+        assertTrue(databaseBackend.acknowledgeOwnMucReflection(room, sent, sender, null, null, slot) { true })
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        val receipt = requireNotNull(databaseBackend.getOwnMucReflectionBySmSlot(room, slot))
+        assertEquals(sent.uuid, receipt.uuid)
+        assertEquals(Message.STATUS_SEND_RECEIVED, receipt.status)
+        assertEquals(sender, receipt.counterpart)
+        assertNull(receipt.roomStanzaId)
+        assertNull(receipt.serverMsgId)
+        assertNull(databaseBackend.getOwnMucReflectionBySmSlot(room, UUID.randomUUID().toString()))
     }
 
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):

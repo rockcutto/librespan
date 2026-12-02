@@ -71,6 +71,22 @@ public class OmemoVaultFailureBoundaryTest {
         assertEquals(3, handled());
     }
 
+    @Test public void refusedMucPersistenceLeavesTheSameSlotForResume() throws Exception {
+        field("inboundSmEpoch").set(connection, java.util.UUID.randomUUID().toString());
+        final String slot = connection.inboundMucDeliveryUuid();
+        assertNotNull(slot);
+        assertThrows(XmppConnection.InboundPersistenceException.class, () ->
+                connection.handleInboundMessage(() -> { throw new XmppConnection.InboundPersistenceException(); }));
+        assertEquals(3, handled());
+        // TCP reconnect with a successful SM resume retains the epoch and inbound counter.
+        field("connectionAttemptGeneration").setLong(connection, 8L);
+        ((ThreadLocal<Long>) field("runningAttemptGeneration").get(connection)).set(8L);
+        assertEquals(slot, connection.inboundMucDeliveryUuid());
+        connection.handleInboundMessage(() -> assertEquals(slot, connection.inboundMucDeliveryUuid()));
+        assertEquals(4, handled());
+        assertNotEquals(slot, connection.inboundMucDeliveryUuid());
+    }
+
     @Test public void supersededHandlerCannotAdvanceNewAttemptCounter() throws Exception {
         connection.handleInboundMessage(() -> {
             try { field("connectionAttemptGeneration").setLong(connection, 8L); }

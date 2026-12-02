@@ -130,16 +130,27 @@ public class MucReconnectGapRecoveryTest {
         final var lookup = h.envelope(h.id(3), 10, h.floorTime + 10_000);
         lookup.findChild("result", MAM).setAttribute("id", "translated-10");
         h.parser.accept(lookup);
+        h.service.retractions.add("archive-12");
+        h.service.moderations.put("archive-13",
+                new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(null, null, 0));
         h.result(3, 11);
+        h.result(3, 12);
+        h.result(3, 13);
         assertFalse(h.service.rows.containsKey("archive-11"));
-        h.finish(3, true, "translated-10", "archive-11");
+        assertFalse(h.service.rows.containsKey("archive-12"));
+        assertFalse(h.service.rows.containsKey("archive-13"));
+        h.finish(3, true, "translated-10", "archive-13");
 
         assertEquals("translated-10", h.cursor(4, "after"));
         assertEquals("translated-10", MamTestHarness.restore(h.service.saved, h.f.account)
                 .getMucReconnectGap().progress(0, MAM).after());
         h.result(4, 11);
-        h.finishMessages(4, true, 11, 11);
+        h.result(4, 12);
+        h.result(4, 13);
+        h.finishMessages(4, true, 11, 13);
         assertTrue(h.service.rows.containsKey("archive-11"));
+        assertFalse(h.service.rows.containsKey("archive-12"));
+        assertFalse(h.service.rows.containsKey("archive-13"));
         assertEquals("archive-1", h.cursor(5, "after"));
         assertOldCursor(h);
     }

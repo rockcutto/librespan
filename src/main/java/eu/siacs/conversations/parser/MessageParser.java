@@ -1,5 +1,6 @@
 package eu.siacs.conversations.parser;
 
+import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 import eu.siacs.conversations.services.MamDiagnostics;
 
@@ -61,6 +62,7 @@ import eu.siacs.conversations.xml.Element;
 import eu.siacs.conversations.xml.LocalizedContent;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.XmppConnection;
 import eu.siacs.conversations.xmpp.MamArchiveIdentity;
 import eu.siacs.conversations.xmpp.MucModerationProtocol;
 import eu.siacs.conversations.xmpp.MessageRetractionProtocol;
@@ -801,18 +803,18 @@ public class MessageParser extends AbstractParser
                     return;
                 }
             }
-            if (!query.recordRecoveryResult(serverMsgId)) {
+            if ((query.muc() && Strings.isNullOrEmpty(serverMsgId)) || !query.recordRecoveryResult(serverMsgId)) {
                 query.observeTransport(MamDiagnostics.Transport.RESULT_ARCHIVE_ID_REJECTED);
                 mamOutcome(query, mamResult, false, MamDiagnostics.Reason.BOUNDARY);
                 return;
             }
-            if (query.isDurableMucRecovery()
+            if (query.muc()
                     && (packet.getFrom() == null || !query.getWith().equals(packet.getFrom().asBareJid()))) {
                 query.observeTransport(MamDiagnostics.Transport.RESULT_INNER_WRONG_ROOM);
                 mamOutcome(query, mamResult, false, MamDiagnostics.Reason.BOUNDARY);
                 return;
             }
-            if (query.isHistoricalMucRecovery()
+            if (query.muc() && !query.isGapCursorLookup()
                     && packet.getType() == im.conversations.android.xmpp.model.stanza.Message.Type.GROUPCHAT) {
                 historicalRoomId = MamArchiveIdentity.inspect(packet, query.getWith(),
                         query.getConversation().getMucOptions().hasFeature(Namespace.STANZA_IDS));
@@ -1218,7 +1220,7 @@ public class MessageParser extends AbstractParser
             // id here even when the forwarded inner message no longer carries <stanza-id/>.
             // If that id already has a durable moderation marker, the original archived payload
             // must never be re-published.
-            if (historicalRoomId == null && query != null
+            if (query != null && !query.isHistoricalMucRecovery()
                     && query.muc()
                     && shouldSuppressTrustedMucMamReplay(
                             serverMsgId,
@@ -1236,7 +1238,7 @@ public class MessageParser extends AbstractParser
 
             // A trusted MUC archive result must not resurrect an
             // original already covered by a verified retraction.
-            if (historicalRoomId == null && query != null
+            if (query != null && !query.isHistoricalMucRecovery()
                     && query.muc()
                     && conversationMultiMode
                     && serverMsgId != null
@@ -1328,64 +1330,41 @@ public class MessageParser extends AbstractParser
                 if (currentSelf || verifiedRenameEcho) {
                     status = Message.STATUS_SEND_RECEIVED;
                     isCarbon = true; // not really carbon but received from another resource
-                    final boolean recovering = query != null && query.isDurableMucRecovery();
-                    final String reflectedRoomStanzaId = !recovering || mucOptions.hasFeature(Namespace.STANZA_IDS)
-                            ? MucModerationProtocol.roomStanzaId(packet, conversation.getJid()) : null;
-                    if (remoteMsgId != null) {
-                        final Message reflected =
-                                conversation.findSentMessageWithUuid(remoteMsgId);
-                        if (reflected != null) {
-                            if (recovering && (reflected.getStatus() <= Message.STATUS_RECEIVED
-                                    || (reflected.getOccupantId() != null && occupant != null
-                                        && !reflected.getOccupantId().equals(occupant.getId()))
-                                    || (reflectedRoomStanzaId != null && reflected.getRoomStanzaId() != null
-                                        && !reflectedRoomStanzaId.equals(reflected.getRoomStanzaId()))
-                                    || (replacementId == null && reflected.getServerMsgId() != null
-                                        && !reflected.getServerMsgId().equals(serverMsgId)
-                                        && !reflected.getServerMsgId().equals(reflectedRoomStanzaId)
-                                        && (reflectedRoomStanzaId == null
-                                            || !reflectedRoomStanzaId.equals(reflected.getRoomStanzaId()))))) {
-                                mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_REFLECTION_CONFLICT);
-                                return;
-                            }
-                            if (reflectedRoomStanzaId != null
-                                    && reflected.getRoomStanzaId() == null) {
-                                reflected.setRoomStanzaId(reflectedRoomStanzaId);
-                            }
-                            if (occupant != null) {
-                                reflected.setOccupantId(occupant.getId());
-                            }
-                        }
-                    }
-                    // don’t store serverMsgId on reflections for edits
-                    final var reflectedServerMsgId =
-                            Strings.isNullOrEmpty(replacementId) ? serverMsgId : null;
-                    if (mXmppConnectionService.markMessage(
-                            conversation, remoteMsgId, status, reflectedServerMsgId, query == null ? body : null)) {
-                        acknowledgeMamReflection(query, mamResult, conversation.findSentMessageWithUuid(remoteMsgId));
-                        return;
-                    } else if (verifiedRenameEcho) {
-                        // No exact row can be proved after it disappeared; unresolved token fails.
-                        // The exact local UUID existed when we identified this transition echo.
-                        // Never create a second, incoming bubble if it disappeared meanwhile.
-                        return;
-                    } else if (query == null && (remoteMsgId == null || Config.IGNORE_ID_REWRITE_IN_MUC)) {
-                        if (body != null) {
-                            Message message = conversation.findSentMessageWithBody(body.content);
-                            if (message != null) {
-                                if (message.getRoomStanzaId() == null
-                                        && reflectedRoomStanzaId != null) {
-                                    message.setRoomStanzaId(reflectedRoomStanzaId);
-                                }
-                                if (occupant != null) {
-                                    message.setOccupantId(occupant.getId());
-                                }
-                                mXmppConnectionService.markMessage(message, status);
-                                acknowledgeMamReflection(query, mamResult, message);
-                                return;
+                    final String reflectedRoomId = MamArchiveIdentity.inspect(packet, conversation.getJid().asBareJid(),
+                            mucOptions.hasFeature(Namespace.STANZA_IDS)).id();
+                    final Message sent = remoteMsgId == null ? null : conversation.findSentMessageWithUuid(remoteMsgId);
+                    final String reflectedOccupant = occupant == null ? null : mucOptions.acceptedOccupantId(occupant.getId());
+                    if (mucOptions.online() && sent != null && !sent.isCarbon() && !sent.isPrivateMessage()
+                            && (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
+                            && sent.getCounterpart() != null
+                            && (sent.getCounterpart().equals(counterpart) || verifiedRenameEcho)
+                            && replacementId == null && !hasMessageCorrection
+                            && !isForwarded && !packet.hasChild("delay", "urn:xmpp:delay")
+                            && sent.getWireUuid().equals(remoteMsgId)
+                            && (originId != null || Objects.equals(remoteMsgId, packet.getId()))
+                            && (occupant == null || sent.getOccupantId() == null || sent.getOccupantId().equals(occupant.getId()))
+                            && mXmppConnectionService.isMamMessagePersisted(sent)
+                            && mXmppConnectionService.databaseBackend.acknowledgeOwnMucReflection(
+                                    conversation, sent, counterpart, reflectedRoomId, reflectedOccupant,
+                                    reflectedRoomId == null ? account.getXmppConnection().inboundMucDeliveryUuid() : null,
+                                    ownsInboundStream)) {
+                        synchronized (sent) {
+                            if (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
+                                sent.setStatus(status);
+                            sent.setCounterpart(counterpart);
+                            if (reflectedOccupant != null) sent.setOccupantId(reflectedOccupant);
+                            if (reflectedRoomId != null) {
+                                sent.setRoomStanzaId(reflectedRoomId);
+                                sent.setServerMsgId(reflectedRoomId);
                             }
                         }
+                        conversation.markTimelineChanged();
+                        mXmppConnectionService.updateConversationUi();
+                        mamOutcome(mamResult, true);
+                        return;
                     }
+                    // Without a confirmed target the reflection follows the same original-message
+                    // identity checks as a delivery from another device.
                 } else {
                     status = Message.STATUS_RECEIVED;
                 }
@@ -1690,6 +1669,14 @@ public class MessageParser extends AbstractParser
 
             boolean replacedMamEditTargetMissing = true;
             if (replacementId != null && mXmppConnectionService.allowMessageCorrection()) {
+                if (conversationMultiMode && isTypeGroupChat
+                        && mXmppConnectionService.databaseBackend.getScopedMucClientIdCandidates(
+                                conversation, replacementId, null, counterpart,
+                                conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()), null)
+                                .size() > 1) {
+                    finishIncomingMucEdit(query, mamResult, IncomingMucEditResult.AMBIGUOUS_TARGET);
+                    return;
+                }
                 Message replacedMessage =
                         conversation.findMessageWithRemoteIdAndCounterpart(
                                 replacementId,
@@ -1742,6 +1729,11 @@ public class MessageParser extends AbstractParser
                             query == null
                                     && replacedMessage.sameMucUser(
                                             message); // can not be checked when using mam
+                    final String roomEditId = conversationMultiMode && isTypeGroupChat
+                            ? MamArchiveIdentity.inspect(packet, conversation.getJid().asBareJid(),
+                                    conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS)).id()
+                            : null;
+                    final String roomEditProof = roomEditId == null ? null : "room/" + roomEditId;
                     if (query != null && query.muc() && isTypeGroupChat
                             && fingerprintsMatch && (trueCountersMatch || occupantIdMatch)) {
                         final var rows = mXmppConnectionService.databaseBackend.getMessagesByLocalUuids(
@@ -1751,7 +1743,7 @@ public class MessageParser extends AbstractParser
                             return;
                         }
                         final Message head = rows.get(0);
-                        if (head.containsArchiveCorrection(message.getServerMsgId())
+                        if (head.containsIncomingCorrection(message.getServerMsgId(), roomEditProof)
                                 || head.isModerated() || head.isRetracted()) {
                             mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(head),
                                     MamDiagnostics.Reason.EDIT_NOT_DURABLE);
@@ -1771,13 +1763,22 @@ public class MessageParser extends AbstractParser
                             }
                         }
                     }
+                    final boolean authorizedTarget = fingerprintsMatch
+                            && (trueCountersMatch || occupantIdMatch || !conversationMultiMode || mucUserMatches);
+                    if (authorizedTarget && conversationMultiMode && isTypeGroupChat) {
+                        final String smSlot = query == null && roomEditProof == null
+                                ? account.getXmppConnection().inboundMucDeliveryUuid() : null;
+                        final String proof = smSlot == null ? roomEditProof : "sm/" + smSlot;
+                        final var outcome = mXmppConnectionService.replaceIncomingProtectedMucEdit(
+                                conversation, replacedMessage, message, replacementId, archiveTimestamp == null ? 0 : archiveTimestamp,
+                                query == null ? null : message.getServerMsgId(), proof, ownsInboundStream);
+                        if (outcome != null) {
+                            finishIncomingMucEdit(query, mamResult, outcome);
+                            return;
+                        }
+                    }
                     final boolean duplicate = conversation.hasDuplicateMessage(message);
-                    if (fingerprintsMatch
-                            && (trueCountersMatch
-                                    || occupantIdMatch
-                                    || !conversationMultiMode
-                                    || mucUserMatches)
-                            && !duplicate) {
+                    if (authorizedTarget && !duplicate) {
                         synchronized (replacedMessage) {
                             if (mamResult != null) {
                                 // A resident object may predate background protected-text promotion.
@@ -1787,6 +1788,10 @@ public class MessageParser extends AbstractParser
                             final String uuid = replacedMessage.getUuid();
                             final boolean protectedReplacement =
                                     replacedMessage.hasProtectedTextPayload();
+                            if (protectedReplacement && conversationMultiMode && isTypeGroupChat) {
+                                finishIncomingMucEdit(query, mamResult, IncomingMucEditResult.RETRYABLE_FAILURE);
+                                return;
+                            }
                             if (!protectedReplacement && !conversation.tracksMucUnread()) {
                                 replacedMessage.setUuid(UUID.randomUUID().toString());
                             }
@@ -1891,8 +1896,9 @@ public class MessageParser extends AbstractParser
                 return;
             }
 
+            MamArchiveIdentity.Selection distinctHistoricalSelection = null;
             boolean checkForDuplicates =
-                    query != null
+                    (conversationMultiMode && isTypeGroupChat) || query != null
                             || message.getRemoteMsgId() != null
                             || account.getXmppConnection().isWaitingForSmCatchup()
                             || (isTypeGroupChat
@@ -1922,11 +1928,45 @@ public class MessageParser extends AbstractParser
                         query != null || message.getServerMsgId() != null
                                 || message.getRemoteMsgId() != null
                                 || account.getXmppConnection().isWaitingForSmCatchup();
-                final boolean recoverMucIdentity = query != null && query.isDurableMucRecovery()
+                final boolean recoverMucIdentity = query != null && (query.isDurableMucRecovery() || historicalRoomId != null)
                         && isTypeGroupChat && message.getServerMsgId() != null;
                 final boolean historicalIdentity = recoverMucIdentity && historicalRoomId != null;
                 MamArchiveIdentity.Selection historicalSelection = null;
-                if (recoverMucIdentity) {
+                final boolean liveOriginal = query == null && isTypeGroupChat && conversationMultiMode
+                        && !message.isPrivateMessage();
+                String provenSmSlot = null;
+                if (liveOriginal) {
+                    final var db = mXmppConnectionService.databaseBackend;
+                    final var wire = MamArchiveIdentity.inspect(packet, conversation.getJid().asBareJid(),
+                            conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS));
+                    final String slot = account.getXmppConnection().inboundMucDeliveryUuid();
+                    if (slot != null) message.setUuid(slot);
+                    final var bySlot = slot == null ? List.<Message>of() : db.getMessagesByLocalUuids(conversation, List.of(slot));
+                    duplicate = bySlot.size() == 1 ? bySlot.get(0) : null;
+                    if (duplicate != null) {
+                        provenSmSlot = slot;
+                    } else if (slot != null) {
+                        final Message ownReflection = db.getOwnMucReflectionBySmSlot(conversation, slot);
+                        if (ownReflection != null) {
+                            if (!ownsInboundStream.getAsBoolean()
+                                    || !mXmppConnectionService.isMamMessagePersisted(ownReflection)) {
+                                throw new XmppConnection.InboundPersistenceException();
+                            }
+                            // The reflected body cannot recover or replace the local outgoing original.
+                            mamOutcome(mamResult, true);
+                            return;
+                        }
+                    }
+                    message.setRoomStanzaId(wire.id());
+                    message.setServerMsgId(wire.id());
+                    if (duplicate == null && wire.id() != null && !db.hasConflictingMucRoomObservation(conversation, wire.id(), null)) {
+                        duplicate = MamArchiveIdentity.liveOwner(conversation, message,
+                                db.getHistoricalMamIdentityCandidates(conversation, wire.id(), wire.id()));
+                    }
+                    if (duplicate == null) message.setHistoricalDistinctInsert(new MamArchiveIdentity.DistinctInsert(
+                            packet.getId(), conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()),
+                            true, ownsInboundStream));
+                } else if (recoverMucIdentity) {
                     final var database = mXmppConnectionService.databaseBackend;
                     final String wireRoomId = historicalIdentity ? historicalRoomId.id()
                             : conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS)
@@ -1935,6 +1975,10 @@ public class MessageParser extends AbstractParser
                     final Message exact;
                     final String roomId;
                     if (historicalIdentity) {
+                        if (database.hasConflictingMucRoomObservation(conversation, archiveId, wireRoomId)) {
+                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_ROOM_CONFLICT);
+                            return;
+                        }
                         final boolean archiveUidLookup = wireRoomId == null && historicalRoomId.permitsArchiveUid()
                                 && query.version == MessageArchiveService.Version.MAM_2
                                 && conversation.getMucOptions().hasFeature(query.version.namespace);
@@ -1963,6 +2007,11 @@ public class MessageParser extends AbstractParser
                     }
 
                     if (exact != null) {
+                        if (database.hasUnresolvedMucPeer(conversation, exact, message.getRemoteMsgId(), packet.getId(),
+                                conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()))) {
+                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY);
+                            return;
+                        }
                         final var conflict = exactMucIdentityConflict(conversation, message, exact, roomId,
                                 historicalIdentity ? packet.getId() : null, historicalIdentity);
                         if (conflict != null) {
@@ -1982,14 +2031,17 @@ public class MessageParser extends AbstractParser
                                             : MamDiagnostics.ArchiveIdentityOutcome.EXACT_MATCH);
                         }
                     } else {
-                        final var conflict = historicalIdentity
-                                ? unresolvedHistoricalIdentity(query, conversation, message, roomId, duplicate,
+                        final var weak = historicalIdentity
+                                ? historicalClientMatches(query, conversation, message, roomId, duplicate,
                                         originId == null ? null : originId.getAttribute("id"), packet.getId(), historicalRoomId)
-                                : unresolvedMucIdentity(conversation, message, roomId, duplicate);
+                                : null;
+                        final var conflict = weak == null ? unresolvedMucIdentity(conversation, message, roomId, duplicate)
+                                : weak.failure();
                         if (conflict != null) {
                             mamOutcome(query, mamResult, false, conflict);
                             return;
                         }
+                        if (weak != null) distinctHistoricalSelection = weak.distinct();
                         duplicate = null;
                     }
                     if (historicalIdentity && wireRoomId == null
@@ -2066,7 +2118,7 @@ public class MessageParser extends AbstractParser
                                 return;
                             }
                         }
-                    } else if (duplicate.getRoomStanzaId() == null
+                    } else if (!liveOriginal && duplicate.getRoomStanzaId() == null
                             && message.getRoomStanzaId() != null) {
                         final boolean roomIdSaved;
                         if (recoverMucIdentity) {
@@ -2094,7 +2146,7 @@ public class MessageParser extends AbstractParser
                         }
                     }
                     final boolean serverMsgIdUpdated;
-                    if (!historicalIdentity && duplicate.getStatus() != Message.STATUS_RECEIVED
+                    if (!historicalIdentity && !liveOriginal && duplicate.getStatus() != Message.STATUS_RECEIVED
                             && duplicate.getUuid().equals(message.getRemoteMsgId())
                             && duplicate.getServerMsgId() == null
                             && message.getServerMsgId() != null) {
@@ -2118,10 +2170,17 @@ public class MessageParser extends AbstractParser
                                     + message.getCounterpart()
                                     + ". serverMsgIdUpdated="
                                     + serverMsgIdUpdated);
-                    if (mamResult != null ||
+                    if (liveOriginal || mamResult != null ||
                             eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                         boolean durable = mXmppConnectionService.isMamMessagePersisted(duplicate);
                         final boolean alreadyDurable = durable;
+                        if (!durable && liveOriginal) {
+                            if ((provenSmSlot == null && message.getRoomStanzaId() == null)
+                                    || mXmppConnectionService.retryProtectedMucOriginal(
+                                            message, duplicate, provenSmSlot, ownsInboundStream) != null)
+                                throw new XmppConnection.InboundPersistenceException();
+                            durable = true;
+                        }
                         if (!durable && query != null && query.isDurableMucRecovery()) {
                             final var failure = query.isRecoveryPreview()
                                     ? MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE
@@ -2150,6 +2209,20 @@ public class MessageParser extends AbstractParser
                     && (query == null || query.countsAsNewMucMessage(archiveTimestamp, message.getServerMsgId()));
             if (newMucUnread) message.markUnread(); // READ belongs to the original checked SQL insert.
 
+            if (distinctHistoricalSelection != null) {
+                query.observeArchiveIdentity(historicalRoomId, distinctHistoricalSelection,
+                        MamDiagnostics.ArchiveIdentityOutcome.DISTINCT_ROOM_IDS);
+                if (!ownsInboundStream.getAsBoolean()) {
+                    mamOutcome(query, mamResult, false, MamDiagnostics.Reason.OWNER_CHANGED);
+                    return;
+                }
+                message.setHistoricalDistinctInsert(new MamArchiveIdentity.DistinctInsert(packet.getId(),
+                        conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()), false, ownsInboundStream));
+            }
+            if (historicalRoomId != null && message.getHistoricalDistinctInsert() == null) {
+                message.setHistoricalDistinctInsert(new MamArchiveIdentity.DistinctInsert(packet.getId(),
+                        conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()), false, ownsInboundStream));
+            }
             // Persist protected incoming text before it becomes resident or visible.
             // publishInitial() switches the Message into protected mode before terminal
             // verification hydrates verifiedProtectedBody. Publishing the row to the live
@@ -2160,6 +2233,14 @@ public class MessageParser extends AbstractParser
             try {
                 if (query == null) {
                     mamPersisted = mXmppConnectionService.persistIncomingMessage(message);
+                    if (!mamPersisted && message.getHistoricalDistinctInsert() != null) {
+                        final String id = message.getRoomStanzaId();
+                        final Message winner = id == null ? null : MamArchiveIdentity.liveOwner(conversation, message,
+                                mXmppConnectionService.databaseBackend.getHistoricalMamIdentityCandidates(conversation, id, id));
+                        if (winner != null && !mXmppConnectionService.databaseBackend.hasConflictingMucRoomObservation(conversation, id, null)
+                                && mXmppConnectionService.isMamMessagePersisted(winner)) return;
+                        throw new XmppConnection.InboundPersistenceException();
+                    }
                 } else if (query.isDurableMucRecovery()) {
                     mamPersisted = mXmppConnectionService.persistIncomingMamMessage(message, query::noteRecoveryFailure);
                 } else {
@@ -2167,6 +2248,12 @@ public class MessageParser extends AbstractParser
                 }
             } finally {
                 if (query != null) query.diagnostics.persisted(mamPersistStarted, mamPersisted);
+                message.setHistoricalDistinctInsert(null);
+                if (distinctHistoricalSelection != null) {
+                    query.observeArchiveIdentity(historicalRoomId, distinctHistoricalSelection,
+                            mamPersisted ? MamDiagnostics.ArchiveIdentityOutcome.DISTINCT_PERSISTED
+                                    : MamDiagnostics.ArchiveIdentityOutcome.DISTINCT_NOT_DURABLE);
+                }
             }
             if (mamPersisted && query != null) query.noteStoredMessage();
             mamOutcome(mamResult, mamPersisted);
@@ -2751,44 +2838,41 @@ public class MessageParser extends AbstractParser
         return true;
     }
 
-    private MamDiagnostics.Reason unresolvedHistoricalIdentity(MessageArchiveService.Query query, Conversation room,
+    private record HistoricalClientMatch(MamDiagnostics.Reason failure, MamArchiveIdentity.Selection distinct) {}
+
+    private HistoricalClientMatch historicalClientMatches(MessageArchiveService.Query query, Conversation room,
             Message replay, String roomId, Message resident, String originId, String stanzaId,
             MamArchiveIdentity.RoomId wire) {
         final String fromOccupant = room.getMucOptions().acceptedOccupantId(replay.getOccupantId());
+        int distinct = 0;
         if ((!Strings.isNullOrEmpty(replay.getRemoteMsgId()) || !Strings.isNullOrEmpty(stanzaId))
                 && replay.getCounterpart() != null) {
-            final var candidates = mXmppConnectionService.databaseBackend.getHistoricalMamClientIdCandidates(
-                    room, replay.getRemoteMsgId(), stanzaId, replay.getCounterpart(), fromOccupant);
+            final var candidates = mXmppConnectionService.databaseBackend.getScopedMucClientIdCandidates(
+                    room, replay.getRemoteMsgId(), stanzaId, replay.getCounterpart(), fromOccupant, roomId);
             final var unresolved = candidates.stream()
-                    .filter(candidate -> lacksDistinctHistoricalRoomId(roomId, candidate)).toList();
-            if (candidates.size() >= 3 || !unresolved.isEmpty()) {
-                query.observeArchiveIdentity(wire, MamArchiveIdentity.weakCandidates(candidates.size(),
-                        unresolved.size() > 1, candidates.size() >= 3, MamArchiveIdentity.Match.CLIENT),
-                        MamDiagnostics.ArchiveIdentityOutcome.CLIENT_ONLY);
-            }
-            if (candidates.size() >= 3 || unresolved.size() > 1) {
-                final Message sample = unresolved.isEmpty() ? candidates.get(0) : unresolved.get(0);
-                observeHistoricalConflict(query, room, replay, roomId, originId, stanzaId,
-                        sample, MamDiagnostics.IdentityIssue.MULTIPLE_CANDIDATES);
-                return MamDiagnostics.Reason.MUC_ID_MULTIPLE_CLIENT_MATCHES;
-            }
+                    .filter(candidate -> !MamArchiveIdentity.distinctRoomId(roomId, candidate)).toList();
             if (!unresolved.isEmpty()) {
-                observeHistoricalConflict(query, room, replay, roomId, originId, stanzaId, unresolved.get(0), null);
-                return MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY;
+                query.observeArchiveIdentity(wire, MamArchiveIdentity.weakCandidates(unresolved.size(),
+                        unresolved.size() > 1, unresolved.size() >= 3, MamArchiveIdentity.Match.CLIENT),
+                        MamDiagnostics.ArchiveIdentityOutcome.CLIENT_ONLY);
+                final boolean multiple = unresolved.size() > 1;
+                observeHistoricalConflict(query, room, replay, roomId, originId, stanzaId, unresolved.get(0),
+                        multiple ? MamDiagnostics.IdentityIssue.MULTIPLE_CANDIDATES : null);
+                return new HistoricalClientMatch(multiple ? MamDiagnostics.Reason.MUC_ID_MULTIPLE_CLIENT_MATCHES
+                        : MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY, null);
             }
+            distinct = candidates.size();
         }
-        if (resident != null && lacksDistinctHistoricalRoomId(roomId, resident)) {
+        if (resident != null && !MamArchiveIdentity.distinctRoomId(roomId, resident)) {
             query.observeArchiveIdentity(wire, MamArchiveIdentity.weakCandidates(1, false, false,
                     MamArchiveIdentity.Match.RESIDENT), MamDiagnostics.ArchiveIdentityOutcome.CLIENT_ONLY);
             observeHistoricalConflict(query, room, replay, roomId, originId, stanzaId,
                     resident, MamDiagnostics.IdentityIssue.RESIDENT_ONLY);
-            return MamDiagnostics.Reason.MUC_ID_RESIDENT_ONLY;
+            return new HistoricalClientMatch(MamDiagnostics.Reason.MUC_ID_RESIDENT_ONLY, null);
         }
-        return null;
-    }
-
-    private static boolean lacksDistinctHistoricalRoomId(String roomId, Message candidate) {
-        return Strings.isNullOrEmpty(candidate.getRoomStanzaId()) || !hasDistinctRoomId(roomId, candidate);
+        if (distinct == 0 && resident != null) distinct = 1;
+        return new HistoricalClientMatch(null, distinct == 0 ? null
+                : MamArchiveIdentity.weakCandidates(distinct, false, false, MamArchiveIdentity.Match.DISTINCT_ROOM));
     }
 
     private void observeHistoricalConflict(MessageArchiveService.Query query, Conversation room, Message replay,
@@ -2856,6 +2940,13 @@ public class MessageParser extends AbstractParser
     private static boolean hasDistinctRoomId(String roomId, Message candidate) {
         return roomId != null && candidate.getRoomStanzaId() != null
                 && !roomId.equals(candidate.getRoomStanzaId());
+    }
+
+    private static void finishIncomingMucEdit(MessageArchiveService.Query query,
+            eu.siacs.conversations.services.MamPersistenceBarrier.Result result, IncomingMucEditResult outcome) {
+        if (query == null && outcome.requiresLiveReplay()) throw new XmppConnection.InboundPersistenceException();
+        mamOutcome(query, result, outcome.isDurable() || query == null, outcome == IncomingMucEditResult.AMBIGUOUS_TARGET
+                ? MamDiagnostics.Reason.EDIT_TARGET_UNKNOWN : MamDiagnostics.Reason.EDIT_NOT_DURABLE);
     }
 
     private static void mamOutcome(MessageArchiveService.Query query,

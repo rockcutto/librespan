@@ -49,7 +49,31 @@ public final class MamArchiveIdentity {
         return new RoomId(status == RoomIdStatus.ACCEPTED ? id : null, status, raw, issuer, advertised);
     }
 
-    public enum Match { ARCHIVE, ROOM, ARCHIVE_AND_ROOM, LEGACY_ROOM, CLIENT, RESIDENT, NONE }
+    public enum Match { ARCHIVE, ROOM, ARCHIVE_AND_ROOM, LEGACY_ROOM, CLIENT, RESIDENT, DISTINCT_ROOM, NONE }
+
+    /** The client IDs scope candidate discovery. Only an explicit room ID can exclude a candidate. */
+    public record DistinctInsert(String alternateClientId, String acceptedOccupantId, boolean live,
+                                 java.util.function.BooleanSupplier admission) {
+        public DistinctInsert(String alternateClientId, String acceptedOccupantId) {
+            this(alternateClientId, acceptedOccupantId, false, () -> true);
+        }
+    }
+
+    public static Message liveOwner(eu.siacs.conversations.entities.Conversation room, Message incoming, List<Message> candidates) {
+        if (incoming.getRoomStanzaId() == null || candidates.size() >= CANDIDATE_LIMIT) return null;
+        final var owners = candidates.stream().filter(row -> incoming.getRoomStanzaId().equals(row.getRoomStanzaId())).toList();
+        if (owners.size() != 1 || owners.get(0).isPrivateMessage()) return null;
+        final Message owner = owners.get(0);
+        final var a = room.getMucOptions().acceptedOccupantId(incoming.getOccupantId());
+        final var b = room.getMucOptions().acceptedOccupantId(owner.getOccupantId());
+        if (a != null && b != null) return a.equals(b) ? owner : null;
+        return java.util.Objects.equals(owner.getCounterpart(), incoming.getCounterpart()) ? owner : null;
+    }
+
+    public static boolean distinctRoomId(String incomingRoomId, Message stored) {
+        return !Strings.isNullOrEmpty(incomingRoomId) && !Strings.isNullOrEmpty(stored.getRoomStanzaId())
+                && !incomingRoomId.equals(stored.getRoomStanzaId());
+    }
 
     public enum Collision {
         NONE, SATURATED, DUPLICATE_ID_PAIR, MULTIPLE_ARCHIVE, MULTIPLE_ROOM,

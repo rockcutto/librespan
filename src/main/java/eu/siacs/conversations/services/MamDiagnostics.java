@@ -53,10 +53,40 @@ public final class MamDiagnostics {
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED
     }
 
+    private enum IdentityClassification { SAME, DISTINCT, UNRESOLVED }
+
     public enum ArchiveIdentityOutcome {
         ROOM_ID_CONFLICT, CLIENT_ONLY, COLLISION_BLOCKED, PROOF_REJECTED, ARCHIVE_UID_MATCH, EXACT_MATCH,
         ROOM_ID_DISAMBIGUATED, LINKED, PERSISTED, SCS_RECOVERED, NOT_DURABLE, LINK_REJECTED,
-        TOMBSTONE, TOMBSTONE_PROOF_REQUIRED
+        TOMBSTONE, TOMBSTONE_PROOF_REQUIRED, DISTINCT_ROOM_IDS, DISTINCT_PERSISTED, DISTINCT_NOT_DURABLE;
+
+        IdentityClassification classification() {
+            return switch (this) {
+                case ROOM_ID_CONFLICT, CLIENT_ONLY, COLLISION_BLOCKED, PROOF_REJECTED, TOMBSTONE_PROOF_REQUIRED ->
+                        IdentityClassification.UNRESOLVED;
+                case DISTINCT_ROOM_IDS, DISTINCT_PERSISTED, DISTINCT_NOT_DURABLE -> IdentityClassification.DISTINCT;
+                default -> IdentityClassification.SAME;
+            };
+        }
+
+        String proof(MamArchiveIdentity.RoomId wire, MamArchiveIdentity.Selection candidates) {
+            return switch (classification()) {
+                case DISTINCT -> "UNEQUAL_ROOM_STANZA_IDS";
+                case UNRESOLVED -> "NONE";
+                case SAME -> {
+                    if (candidates == null || candidates.row() == null) yield "NONE";
+                    final var match = candidates.matches();
+                    if (match.contains(MamArchiveIdentity.Match.LEGACY_ROOM) && match.size() == 1) {
+                        yield "LEGACY_SERVER_ROOM_MATCH";
+                    }
+                    if (match.contains(MamArchiveIdentity.Match.ROOM)
+                            || match.contains(MamArchiveIdentity.Match.ARCHIVE_AND_ROOM)) {
+                        yield wire.id() == null ? "MAM2_UID_TO_ROOM_STANZA_ID" : "ROOM_STANZA_ID";
+                    }
+                    yield "ARCHIVE_UID_TO_SERVER_ID";
+                }
+            };
+        }
     }
 
     public enum IdentityIssue {
@@ -146,7 +176,9 @@ public final class MamDiagnostics {
                         + " saturated=" + (candidates.collision() == MamArchiveIdentity.Collision.SATURATED)
                         + " matches=" + candidates.matches() + " collision=" + candidates.collision()
                         + " archive_claimed_elsewhere=" + candidates.archiveClaimedElsewhere())
-                    + " outcome=" + outcome);
+                    + " classification=" + outcome.classification() + " proof=" + outcome.proof(wire, candidates)
+                    + " incoming_uid_scope=ROOM_ARCHIVE local_server_scope=ARCHIVE_OR_STANZA"
+                    + " room_stanza_scope=ROOM_ISSUER outcome=" + outcome);
         }
 
         void historicalIdentity(long attempt, HistoricalIdentity facts) {

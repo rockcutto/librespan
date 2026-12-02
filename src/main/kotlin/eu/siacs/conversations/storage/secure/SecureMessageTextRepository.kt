@@ -126,7 +126,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 "Unable to persist protected text metadata"
             }
             return try {
-                publishAndVerify(message, utf8, failure)
+                publishAndVerify(message, utf8, failure = failure)
             } catch (error: Exception) {
                 message.secureMessagePayloadMode =
                     databaseBackend.getSecureMessagePayloadMode(accountUuid, message.uuid)
@@ -143,8 +143,10 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     }
 
     /** Resolve existing evidence first, or reserve a new write for the exact historical row. */
+    @JvmOverloads
     @Synchronized
-    fun retryInitialFromMam(replay: Message, uuid: String): Reason? {
+    fun retryInitialFromMam(replay: Message, uuid: String, smSlot: String? = null,
+                            ownsStream: java.util.function.BooleanSupplier = java.util.function.BooleanSupplier { true }): Reason? {
         val plaintext = replay.bodyForSecurePublication ?: return Reason.SCS_REPLAY_BODY
         val utf8 = try {
             encodeForPublication(plaintext)
@@ -154,12 +156,13 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         val account = replay.conversation.account.uuid
         try {
             synchronized(coordinator) {
+                if (!ownsStream.asBoolean) return Reason.SCS_UNAVAILABLE
                 val journals = databaseBackend.getSecureMessagePayloadPublications(account, uuid)
                 if (journals.isNotEmpty()) {
                     val journal = journals.singleOrNull() ?: return Reason.SCS_JOURNAL_CONFLICT
                     val databaseCoordinator = coordinator as? DatabaseSecureMessagePayloadCoordinator
                         ?: return Reason.SCS_UNAVAILABLE
-                    val failure = databaseCoordinator.recoverMamOriginal(replay, journal, utf8)
+                    val failure = databaseCoordinator.recoverMamOriginal(replay, journal, utf8, smSlot, ownsStream)
                     if (failure != null) return failure
                 }
                 if (databaseBackend.getSecureMessagePayloadMode(account, uuid) == SecureMessagePayloadMode.PROTECTED) {
@@ -174,8 +177,10 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                         Reason.SCS_PAYLOAD_VERIFY
                     }
                 }
-                if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid)) {
-                    return databaseBackend.mamOriginalReservationFailure(replay, uuid)
+                if (!ownsStream.asBoolean) return Reason.SCS_UNAVAILABLE
+                if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid, smSlot)) {
+                    return if (smSlot == null) databaseBackend.mamOriginalReservationFailure(replay, uuid)
+                    else Reason.SCS_RESERVATION_REJECTED
                 }
                 replay.uuid = uuid
                 invalidate(account, uuid)
@@ -191,6 +196,31 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             return Reason.SCS_RESERVATION_WRITE
         } finally {
             utf8.fill(0)
+        }
+    }
+
+    @Synchronized
+    fun recoverIncomingMucEdit(target: Message) {
+        (coordinator as DatabaseSecureMessagePayloadCoordinator).recoverIncomingEdit(contextOf(target))
+    }
+
+    @Synchronized
+    fun replaceIncomingMuc(target: Message, expected: SecureMessagePayloadReference, clientId: String,
+                           occupantId: String?, admission: java.util.function.BooleanSupplier): SecureMessagePayloadReference {
+        val managed = coordinator as DatabaseSecureMessagePayloadCoordinator
+        val bytes = encodeForPublication(requireNotNull(target.bodyForSecurePublication))
+        try {
+            synchronized(managed) {
+                val session = managed.beginIncomingEdit(contextOf(target), expected) { replacement ->
+                    val result = databaseBackend.acceptIncomingMucEdit(target, clientId, occupantId, expected, replacement, admission)
+                    if (result != IncomingMucEditResult.ACCEPTED) throw IncomingMucEditResult.Rejected(result)
+                    true
+                }
+                invalidate(expected.accountUuid, expected.messageUuid)
+                return publishAndVerify(target, bytes, prepared = session)
+            }
+        } finally {
+            bytes.fill(0)
         }
     }
 
@@ -221,11 +251,12 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private fun publishAndVerify(
         message: Message,
         plaintext: ByteArray,
+        prepared: SecureMessagePayloadWriteSession? = null,
         failure: Consumer<Reason>? = null,
     ): SecureMessagePayloadReference {
         val context = contextOf(message)
         val session = try {
-            coordinator.beginProtectedTextWrite(context)
+            prepared ?: coordinator.beginProtectedTextWrite(context)
         } catch (error: Exception) {
             failure?.accept(Reason.SCS_STORE_BEGIN)
             throw error

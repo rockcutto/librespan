@@ -145,6 +145,21 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         )
     }
 
+    @Synchronized
+    internal fun recoverIncomingEdit(context: SecureMessagePayloadContext) {
+        for (journal in databaseBackend.getSecureMessagePayloadPublications(context.accountUuid, context.messageUuid)) {
+            if (journal.publicationId.startsWith("incoming-muc/")) completePublicationRecovery(journal)
+        }
+    }
+
+    internal fun beginIncomingEdit(context: SecureMessagePayloadContext, expected: SecureMessagePayloadReference,
+                                  accept: (SecureMessagePayloadReference) -> Boolean): SecureMessagePayloadWriteSession {
+        require(expected.accountUuid == context.accountUuid && expected.messageUuid == context.messageUuid)
+        check(databaseBackend.getSecureMessagePayloadPublications(context.accountUuid, context.messageUuid).isEmpty())
+        check(databaseBackend.findSecureMessagePayloadReference(context.accountUuid, context.messageUuid) == expected)
+        return beginWriteInternal(context, true, expected, incomingAcceptance = accept)
+    }
+
     /** Dormant worker entry. The caller must already have admitted this exact MUC event. */
     internal fun beginFirstArchivedEdit(
         previous: SecureMessagePayloadReference,
@@ -371,6 +386,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         edit: FirstArchivedEdit? = null,
         creatingLocalRow: Boolean = false,
         generation: Long = privacyGeneration(),
+        incomingAcceptance: ((SecureMessagePayloadReference) -> Boolean)? = null,
         prepareLocal: ((SecureMessagePayloadPublicationRecord) -> Boolean)? = null,
     ): SecureMessagePayloadWriteSession {
         require(creatingLocalRow || databaseBackend.hasMessageForAccount(context.accountUuid, context.messageUuid)) {
@@ -384,7 +400,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         )
         val now = System.currentTimeMillis()
         val publication = SecureMessagePayloadPublicationRecord(
-            publicationId = UUID.randomUUID().toString(),
+            publicationId = (if (incomingAcceptance == null) "" else "incoming-muc/") + UUID.randomUUID().toString(),
             accountUuid = context.accountUuid,
             messageUuid = context.messageUuid,
             contentId = metadata.contentId,
@@ -409,6 +425,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 if (!prepared) throw IOException("Unable to persist secure edit evidence")
             }
             if (publication.hasEditIntent) requireEditAccess(generation)
+            if (incomingAcceptance != null && !databaseBackend.createSecureMessagePayloadPublication(publication)) {
+                throw IOException("Unable to prepare incoming correction")
+            }
             handle = store.allocate(metadata)
             storeWriter = try {
                 store.beginWrite(handle)
@@ -416,7 +435,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 if (!publication.hasEditIntent) store.delete(handle)
                 throw error
             }
-            if (!publication.hasEditIntent && !databaseBackend.createSecureMessagePayloadPublication(publication)) {
+            if (incomingAcceptance == null && !publication.hasEditIntent && !databaseBackend.createSecureMessagePayloadPublication(publication)) {
                 storeWriter.abort()
                 throw IOException("Unable to persist secure message publication evidence")
             }
@@ -432,6 +451,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             outgoingTextModeTracked = outgoingTextModeTracked,
             previousReference = previousReference,
             generation = generation,
+            incomingAcceptance = incomingAcceptance,
         )
     }
 
@@ -859,9 +879,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         replay: Message,
         journal: SecureMessagePayloadPublicationRecord,
         expected: ByteArray,
+        smSlot: String?,
+        ownsStream: java.util.function.BooleanSupplier,
     ): Reason? {
         val generation = privacyGeneration()
-        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+        if (!ownsStream.asBoolean || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
             return Reason.SCS_UNAVAILABLE
         }
         val runtime = store as? RuntimeSecureContentStore
@@ -885,7 +907,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
         if (candidate?.state == SecureContentState.COMMITTED) {
             try {
-                if (!databaseBackend.canResolveMamProtectedOriginalPublication(replay, journal, false)) {
+                if (!databaseBackend.canResolveMamProtectedOriginalPublication(replay, journal, false, smSlot)) {
                     return Reason.SCS_JOURNAL_CONFLICT
                 }
             } catch (_: RuntimeException) {
@@ -896,11 +918,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             } catch (_: Exception) {
                 return Reason.SCS_PAYLOAD_VERIFY
             }
-            if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            if (!ownsStream.asBoolean || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
                 return Reason.SCS_UNAVAILABLE
             }
             try {
-                if (!databaseBackend.resolveMamProtectedOriginalPublication(replay, journal, false)) {
+                if (!databaseBackend.resolveMamProtectedOriginalPublication(replay, journal, false, smSlot)) {
                     return Reason.SCS_JOURNAL_CONFLICT
                 }
                 val reference = SecureMessagePayloadReference(
@@ -921,17 +943,17 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         // Only the runtime's strict lookup distinguishes absence from unreadable metadata.
         if (runtime == null) return Reason.SCS_STORE_UNRESOLVED
         try {
-            if (!databaseBackend.canResolveMamProtectedOriginalPublication(replay, journal, true)) {
+            if (!databaseBackend.canResolveMamProtectedOriginalPublication(replay, journal, true, smSlot)) {
                 return Reason.SCS_JOURNAL_CONFLICT
             }
-            if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            if (!ownsStream.asBoolean || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
                 return Reason.SCS_UNAVAILABLE
             }
             if (candidate != null) {
                 runtime.delete(journal.accountUuid, journal.contentId)
                 if (snapshot() != null) return Reason.SCS_JOURNAL_CLEANUP
             }
-            if (!databaseBackend.resolveMamProtectedOriginalPublication(replay, journal, true)) {
+            if (!databaseBackend.resolveMamProtectedOriginalPublication(replay, journal, true, smSlot)) {
                 return Reason.SCS_JOURNAL_CONFLICT
             }
         } catch (_: Exception) {
@@ -1026,6 +1048,18 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
+    private fun discardIncomingCandidate(publication: SecureMessagePayloadPublicationRecord) {
+        check(databaseBackend.canRetirePublicationObject(publication, publication.contentId))
+        val runtime = store as? RuntimeSecureContentStore ?: return
+        val candidate = runtime.findForPublicationRecovery(publication.accountUuid, publication.contentId)
+        if (candidate != null) {
+            check(candidate.messageUuid == publication.messageUuid && candidate.namespace == publication.namespace)
+            runtime.delete(publication.accountUuid, publication.contentId)
+            check(runtime.findForPublicationRecovery(publication.accountUuid, publication.contentId) == null)
+        }
+        check(databaseBackend.deleteSecureMessagePayloadPublication(publication.publicationId))
+    }
+
     private fun verifyCommittedText(snapshot: SecureContentObject, expected: ByteArray? = null): Boolean {
         store.open(snapshot.handle).use { session ->
             val buffer = ByteArray(8192)
@@ -1063,6 +1097,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         generation: Long = privacyGeneration(),
         onAccepted: () -> Unit = {},
     ) {
+        if (publication.publicationId.startsWith("incoming-muc/") &&
+            databaseBackend.findSecureMessagePayloadReference(publication.accountUuid, publication.messageUuid)?.contentId != publication.contentId) {
+            discardIncomingCandidate(publication)
+            return
+        }
         if (publication.hasEditIntent) requireEditAccess(generation)
         check(
             databaseBackend.hasMessageForAccount(
@@ -1485,6 +1524,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         private val outgoingTextModeTracked: Boolean,
         private val previousReference: SecureMessagePayloadReference?,
         private val generation: Long,
+        private val incomingAcceptance: ((SecureMessagePayloadReference) -> Boolean)?,
     ) : SecureMessagePayloadWriteSession {
         private var terminal = false
 
@@ -1551,7 +1591,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     terminal = true
                     return reference
                 }
-                val linked = if (previousReference == null) {
+                val linked = if (incomingAcceptance != null) {
+                    incomingAcceptance.invoke(reference)
+                } else if (previousReference == null) {
                     databaseBackend.linkSecureMessagePayloadReference(reference)
                 } else {
                     databaseBackend.replaceSecureMessagePayloadReference(
@@ -1603,6 +1645,14 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 return reference
             } catch (error: Exception) {
                 terminal = true
+                if (incomingAcceptance != null && storeCommitted &&
+                    databaseBackend.findSecureMessagePayloadReference(context.accountUuid, context.messageUuid)?.contentId != handle.contentId) {
+                    try {
+                        discardIncomingCandidate(publication)
+                    } catch (cleanup: Exception) {
+                        error.addSuppressed(cleanup)
+                    }
+                }
                 if (accepted) throw AcceptedEditNeedsFinalization(error)
                 if (!storeCommitted) {
                     try {

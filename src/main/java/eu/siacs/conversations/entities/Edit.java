@@ -12,12 +12,18 @@ public class Edit {
     private final String editedId;
     private final String serverMsgId;
     private final long archiveTime;
+    private final String deliveryProof;
 
     Edit(String editedId, String serverMsgId) {
         this(editedId, serverMsgId, 0);
     }
 
     Edit(String editedId, String serverMsgId, long archiveTime) {
+        this(editedId, serverMsgId, archiveTime, null);
+    }
+
+    Edit(String editedId, String serverMsgId, long archiveTime, String deliveryProof) {
+        this.deliveryProof = deliveryProof;
         this.editedId = editedId;
         this.serverMsgId = serverMsgId;
         this.archiveTime = archiveTime;
@@ -44,6 +50,10 @@ public class Edit {
         return false;
     }
 
+    boolean hasDeliveryProof(String proof) {
+        return proof != null && proof.equals(deliveryProof);
+    }
+
     static boolean wasPreviouslyEditedServerMsgId(List<Edit> edits, String serverMsgId) {
         for (Edit edit : edits) {
             if (edit.serverMsgId != null && edit.serverMsgId.equals(serverMsgId)) {
@@ -56,7 +66,8 @@ public class Edit {
     private static Edit fromJson(JSONObject jsonObject) throws JSONException {
         String edited = jsonObject.has("edited_id") ? jsonObject.getString("edited_id") : null;
         String serverMsgId = jsonObject.has("server_msg_id") ? jsonObject.getString("server_msg_id") : null;
-        return new Edit(edited, serverMsgId, jsonObject.optLong("archive_time", 0));
+        return new Edit(edited, serverMsgId, jsonObject.optLong("archive_time", 0),
+                jsonObject.optString("delivery_proof", null));
     }
 
     static List<Edit> fromJson(String input) {
@@ -80,6 +91,7 @@ public class Edit {
         jsonObject.put("edited_id", editedId);
         jsonObject.put("server_msg_id", serverMsgId);
         if (archiveTime > 0) jsonObject.put("archive_time", archiveTime);
+        if (deliveryProof != null) jsonObject.put("delivery_proof", deliveryProof);
         return jsonObject;
     }
 
@@ -96,13 +108,14 @@ public class Edit {
 
         if (editedId != null ? !editedId.equals(edit.editedId) : edit.editedId != null)
             return false;
-        return serverMsgId != null ? serverMsgId.equals(edit.serverMsgId) : edit.serverMsgId == null;
+        return java.util.Objects.equals(serverMsgId, edit.serverMsgId)
+                && java.util.Objects.equals(deliveryProof, edit.deliveryProof);
     }
 
     @Override
     public int hashCode() {
         int result = editedId != null ? editedId.hashCode() : 0;
         result = 31 * result + (serverMsgId != null ? serverMsgId.hashCode() : 0);
-        return result;
+        return 31 * result + java.util.Objects.hashCode(deliveryProof);
     }
 }

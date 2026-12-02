@@ -180,6 +180,24 @@ public class MamDurableRecoveryTest {
         assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(1).getPagingOrder());
     }
 
+    @Test public void previewAndChronologicalReplayRespectExistingSuppressionMarkers() throws Exception {
+        final var h = new MamTestHarness();
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old"));
+        h.service.moderations.put("archive-20",
+                new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(null, null, 0));
+        h.service.retractions.add("archive-21");
+        h.join();
+        assertTrue(h.query(0).isRecoveryPreview());
+        for (int page = 0; page < 2; page++) {
+            h.result(page, 20);
+            h.result(page, 21);
+            assertEquals(0, h.service.writes);
+            h.finishMessages(page, true, 20, 21);
+            if (page == 0) assertNotNull(h.f.room.getMucRecoveryAnchor());
+        }
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
     @Test public void cursorBasedRecoveryHasNoDeviceClockUpperOrLowerBound() throws Exception {
         var h = new MamTestHarness();
         h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() + 120_000, "opaque-future"));

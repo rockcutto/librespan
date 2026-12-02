@@ -1331,7 +1331,19 @@ public class XmppConnection implements Runnable {
         }
     }
 
+    public static final class InboundPersistenceException extends RuntimeException {}
+
+    private volatile String inboundSmEpoch;
+
+    /** Local delivery slot survives a stream resume. Never persist the server's resume token. */
+    public synchronized String inboundMucDeliveryUuid() {
+        if (!inSmacksSession || inboundSmEpoch == null || !ownsInboundMessage()) return null;
+        return java.util.UUID.nameUUIDFromBytes((inboundSmEpoch + "/" + stanzasReceived)
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
+    }
+
     private void processEnabled(final Enabled enabled) {
+        inboundSmEpoch = java.util.UUID.randomUUID().toString();
         final StreamId streamId = getStreamId(enabled);
         if (streamId == null) {
             Log.d(Config.LOGTAG, account.getJid().asBareJid() + ": stream management enabled");
@@ -1720,7 +1732,11 @@ public class XmppConnection implements Runnable {
                             + "Not processing message. Thread was interrupted");
             return;
         }
-        handleOmemoAwareInbound(packet, () -> this.messageListener.accept(packet));
+        try {
+            handleOmemoAwareInbound(packet, () -> this.messageListener.accept(packet));
+        } catch (InboundPersistenceException unavailable) {
+            throw new IOException("MUC message persistence incomplete", unavailable);
+        }
     }
 
     void handleOmemoAwareInbound(final im.conversations.android.xmpp.model.stanza.Message packet,
