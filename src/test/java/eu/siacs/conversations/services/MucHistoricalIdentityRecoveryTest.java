@@ -267,17 +267,145 @@ public class MucHistoricalIdentityRecoveryTest {
 
     @Test
     public void sameRoomEvidenceAcrossArchiveIdChangePreservesTheExistingArchiveId() throws Exception {
+        for (boolean changedArchive : new boolean[]{false, true}) {
+            final var h = new MamTestHarness();
+            h.join();
+            final var stored = live(h, 10);
+            final String uuid = stored.getUuid();
+            stored.setServerMsgId("previous-archive");
+            stored.putEdited("local-edit", "revision");
+            stored.setBody("current revision");
+            stored.markUnread();
+            final String archive = changedArchive ? "current-archive" : "previous-archive";
+            final var replay = h.envelope(h.id(0), 10, h.floorTime + 10_000);
+            replay.findChild("result", MAM).setAttribute("id", archive);
+            inner(replay).setId("rewritten-client-id");
+            h.parser.accept(replay);
+            h.finish(0, true, archive, archive);
+            assertNull(h.f.room.getMucRecoveryState());
+            assertEquals(uuid, stored.getUuid());
+            assertEquals("previous-archive", stored.getServerMsgId());
+            assertEquals("archive-10", stored.getRoomStanzaId());
+            assertEquals("message-10", stored.getRemoteMsgId());
+            assertEquals("current revision", stored.getBody());
+            assertTrue(stored.containsArchiveCorrection("revision"));
+            assertFalse(stored.isRead());
+            assertEquals(1, h.service.writes);
+            assertEquals(0, h.service.updates);
+        }
+    }
+
+    @Test
+    public void verifiedRoomReplayResumesFromThePersistedCheckpointAfterRestart() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        final var original = live(h, 10);
+        final var uuid = original.getUuid();
+        original.setServerMsgId("previous-archive");
+
+        final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        restarted.join();
+        assertEquals("archive-1", restarted.cursor(0, "after"));
+        final var page = restarted.envelope(restarted.id(0), 10, restarted.floorTime + 10_000);
+        page.findChild("result", MAM).setAttribute("id", "current-archive");
+        inner(page).setId("rewritten-client-id");
+        restarted.parser.accept(page);
+        restarted.finish(0, true, "current-archive", "current-archive");
+        assertNull(restarted.f.room.getMucRecoveryState());
+        assertEquals(uuid, restarted.service.rows.get("archive-10").getUuid());
+        assertEquals(0, restarted.service.writes);
+    }
+
+    @Test
+    public void rawLegacyServerIdCannotProvideRoomProofWithoutScopedClientMatch() throws Exception {
+        for (String archive : new String[]{"different-archive", "archive-10"}) {
+            final var h = new MamTestHarness();
+            h.join();
+            final var stored = live(h, 10);
+            stored.setRoomStanzaId(null);
+            final var replay = h.envelope(h.id(0), 10, h.floorTime + 10_000);
+            replay.findChild("result", MAM).setAttribute("id", archive);
+            inner(replay).setId("private-client-id");
+            h.parser.accept(replay);
+            h.finish(0, true, archive, archive);
+            assertNotNull(h.f.room.getMucRecoveryState());
+            assertNull(stored.getRoomStanzaId());
+            assertEquals(1, h.service.writes);
+            assertEquals(0, h.service.updates);
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("reason=MUC_ID_LEGACY_PROOF_MISSING"));
+            assertTrue(report.contains("rejection=LEGACY_SERVER_ID_WITHOUT_CLIENT_MATCH"
+                    + " local_room=UNPROVEN server_id_provenance=AMBIGUOUS client_match=false"));
+            assertFalse(report.contains("private-client-id"));
+        }
+    }
+
+    @Test
+    public void roomSidCannotOverrideASenderOrOccupantConflict() throws Exception {
+        for (boolean sameNick : new boolean[]{false, true}) {
+            final var h = new MamTestHarness();
+            h.service.advertiseOccupantId = true;
+            h.join();
+            final var stored = live(h, 10);
+            stored.setOccupantId("local-occupant");
+            final var replay = h.envelope(h.id(0), 10, h.floorTime + 10_000);
+            if (sameNick) {
+                final var occupant = new OccupantId();
+                occupant.setAttribute("id", "other-occupant");
+                inner(replay).addExtension(occupant);
+            } else {
+                inner(replay).setFrom(Jid.of("room@conference.example/other"));
+            }
+            h.parser.accept(replay);
+            h.finishMessages(0, true, 10, 10);
+            assertNotNull(h.f.room.getMucRecoveryState());
+            assertEquals(1, h.service.writes);
+            assertEquals(0, h.service.updates);
+            assertTrue(MamDiagnostics.recoveryReport().contains(
+                    sameNick ? "rejection=OCCUPANT_MISMATCH" : "rejection=SENDER_MISMATCH"));
+        }
+    }
+
+    @Test
+    public void multipleDurableRoomOwnersKeepThePageOpen() throws Exception {
         final var h = new MamTestHarness();
         h.join();
         final var stored = live(h, 10);
-        stored.setServerMsgId("previous-archive");
-        final var replay = h.envelope(h.id(0), 10, h.floorTime + 10_000);
-        replay.findChild("result", MAM).setAttribute("id", "current-archive");
+        final var collision = new Message(h.f.room, "collision", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+        collision.setCounterpart(stored.getCounterpart());
+        collision.setRoomStanzaId(stored.getRoomStanzaId());
+        collision.setServerMsgId("other-archive");
+        h.service.rows.put("other-archive", collision);
+
+        h.result(0, 10);
+        h.finishMessages(0, true, 10, 10);
+        assertNotNull(h.f.room.getMucRecoveryState());
+        assertEquals(2, h.service.rows.size());
+        assertEquals(0, h.service.updates);
+        assertTrue(MamDiagnostics.recoveryReport().contains("collision=MULTIPLE_ROOM"));
+    }
+
+    @Test
+    public void liveReplayFindsTheVerifiedOwnerAfterTheConflictingObservationIsModerated() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var stored = live(h, 10);
+        final var observer = new Message(h.f.room, "retired", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+        observer.setCounterpart(Jid.of("room@conference.example/other"));
+        observer.markModerated(null, null, h.floorTime);
+        h.service.roomObservations.put("archive-10", observer);
+        h.service.rows.put("observer", observer);
+
+        final var replay = h.live(10, h.floorTime + 10_000);
+        replay.setId("new-client-id");
         h.parser.accept(replay);
-        h.finish(0, true, "current-archive", "current-archive");
-        assertNull(h.f.room.getMucRecoveryState());
-        assertEquals("previous-archive", stored.getServerMsgId());
         assertEquals(1, h.service.writes);
+        assertEquals(2, h.service.rows.size());
+        assertEquals("archive-10", stored.getRoomStanzaId());
+        assertNull(observer.getRoomStanzaId());
+        assertTrue(observer.isModerated());
     }
 
     @Test

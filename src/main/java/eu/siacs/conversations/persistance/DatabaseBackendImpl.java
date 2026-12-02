@@ -3977,11 +3977,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             values.put("mucIdentityUnresolved", weak || roomId == null ? 1 : 0);
             if (roomId == null) return true;
             final var exact = getHistoricalMamIdentityCandidates(room, roomId, roomId);
-            final boolean disputed = hasConflictingMucRoomObservation(room, roomId, null);
-            if (disputed || exact.stream().anyMatch(row -> roomId.equals(row.getRoomStanzaId()))) {
-                // A concurrent proven duplicate must be re-read after rollback. Preserve conflicting
-                // observations independently, without granting them a moderation/retraction alias.
-                if (!disputed && eu.siacs.conversations.xmpp.MamArchiveIdentity.liveOwner(room, message, exact) != null) return false;
+            final boolean activeDispute = hasActiveMucRoomObservation(room, roomId);
+            // Match the reader's proof inside the transaction. The caller will re-read a
+            // durable winner after rollback. An inactive observation is not an ID owner.
+            if (!activeDispute
+                    && eu.siacs.conversations.xmpp.MamArchiveIdentity.liveOwner(room, message, exact) != null) return false;
+            // Without a proven owner, a replay may be the retired observation itself.
+            if (hasMucRoomObservation(room, roomId, null, RoomObservation.RETIRED)) return false;
+            if (activeDispute || exact.stream().anyMatch(row -> roomId.equals(row.getRoomStanzaId()))) {
                 values.put("mucIdentityUnresolved", 1);
                 values.put("mucObservedRoomId", roomId);
                 values.putNull(Message.ROOM_STANZA_ID);
@@ -7606,20 +7609,26 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public boolean hasConflictingMucRoomObservation(Conversation room, String first, String second) {
-        return hasMucRoomObservation(room, first, second, false);
+        return hasMucRoomObservation(room, first, second, RoomObservation.ANY);
     }
 
     @Override
     public boolean hasActiveMucRoomObservation(Conversation room, String roomId) {
-        return hasMucRoomObservation(room, roomId, null, true);
+        return hasMucRoomObservation(room, roomId, null, RoomObservation.ACTIVE);
     }
 
-    private boolean hasMucRoomObservation(Conversation room, String first, String second, boolean activeOnly) {
+    private enum RoomObservation { ANY, ACTIVE, RETIRED }
+
+    private boolean hasMucRoomObservation(Conversation room, String first, String second, RoomObservation state) {
+        final String filter = switch (state) {
+            case ANY -> "";
+            case ACTIVE -> " AND coalesce(deleted,0)=0 AND retracted=0 AND moderated=0";
+            case RETIRED -> " AND (coalesce(deleted,0)<>0 OR retracted<>0 OR moderated<>0)";
+        };
         try (Cursor cursor = getReadableDatabase().rawQuery(
                 "SELECT 1 FROM messages WHERE conversationUuid=? AND mucObservedRoomId IS NOT NULL"
                         + " AND mucObservedRoomId IN (nullif(?,''),nullif(?,''))"
-                        + (activeOnly ? " AND coalesce(deleted,0)=0 AND retracted=0 AND moderated=0" : "")
-                        + " LIMIT 1",
+                        + filter + " LIMIT 1",
                 new String[]{room.getUuid(), Strings.nullToEmpty(first), Strings.nullToEmpty(second)})) {
             return cursor.moveToFirst();
         }

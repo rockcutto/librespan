@@ -101,6 +101,11 @@ public final class MamDiagnostics {
         }
     }
 
+    public enum IdentityRejection {
+        LEGACY_SERVER_ID_WITHOUT_CLIENT_MATCH, CLIENT_ID_MISMATCH, SENDER_MISMATCH,
+        OCCUPANT_MISMATCH, SERVER_ID_CONFLICT, INSUFFICIENT_ARCHIVE_PROOF
+    }
+
     public enum IdentityIssue {
         NO_LOCAL_SERVER_IDS, MISSING_INCOMING_ROOM_ID, MISSING_LOCAL_ROOM_ID, NO_COMMON_SERVER_ID,
         OCCUPANT_CONFLICT, MULTIPLE_CANDIDATES, RESIDENT_ONLY
@@ -182,6 +187,11 @@ public final class MamDiagnostics {
 
         void archiveIdentity(long attempt, MessageArchiveService.Version version, MamArchiveIdentity.RoomId wire,
                 MamArchiveIdentity.Selection candidates, ArchiveIdentityOutcome outcome) {
+            archiveIdentity(attempt, version, wire, candidates, outcome, null);
+        }
+
+        void archiveIdentity(long attempt, MessageArchiveService.Version version, MamArchiveIdentity.RoomId wire,
+                MamArchiveIdentity.Selection candidates, ArchiveIdentityOutcome outcome, IdentityRejection rejection) {
             final String proof = outcome.proof(wire, candidates);
             log("event=ARCHIVE_IDENTITY io=" + attempt + " mam=" + version
                     + (wire == null ? " room_id=ABSENT raw=0 room_issuer=0 sid_support=false"
@@ -193,7 +203,10 @@ public final class MamDiagnostics {
                         + " archive_claimed_elsewhere=" + candidates.archiveClaimedElsewhere())
                     + " classification=" + outcome.classification(proof) + " proof=" + proof
                     + " incoming_uid_scope=ROOM_ARCHIVE local_server_scope=ARCHIVE_OR_STANZA"
-                    + " room_stanza_scope=ROOM_ISSUER outcome=" + outcome);
+                    + " room_stanza_scope=ROOM_ISSUER outcome=" + outcome
+                    + (rejection == null ? "" : " rejection=" + rejection)
+                    + (rejection == IdentityRejection.LEGACY_SERVER_ID_WITHOUT_CLIENT_MATCH
+                        ? " local_room=UNPROVEN server_id_provenance=AMBIGUOUS client_match=false" : ""));
         }
 
         void historicalIdentity(long attempt, HistoricalIdentity facts) {

@@ -109,6 +109,16 @@ final class MamTestHarness {
                 service.updates++;
                 return true;
             }
+            @Override public boolean hasActiveMucRoomObservation(Conversation room, String roomId) {
+                final var row = service.roomObservations.get(roomId);
+                return row != null && room.getUuid().equals(row.getConversationUuid())
+                        && !row.isDeleted() && !row.isModerated() && !row.isRetracted();
+            }
+            @Override public boolean hasConflictingMucRoomObservation(Conversation room, String first, String second) {
+                return service.roomObservations.entrySet().stream().anyMatch(entry ->
+                        room.getUuid().equals(entry.getValue().getConversationUuid())
+                                && (entry.getKey().equals(first) || entry.getKey().equals(second)));
+            }
             @Override public boolean hasVerifiedMucRetractionForRoomStanzaId(Conversation room, String roomId) {
                 return service.retractions.contains(roomId);
             }
@@ -272,6 +282,7 @@ final class MamTestHarness {
         boolean advertiseOccupantId;
         String smSlot;
         final Map<String, Message> ownReflectionReceipts = new HashMap<>();
+        final Map<String, Message> roomObservations = new HashMap<>();
         Runnable beforeGuardedInsertCommit;
         final Set<String> retractions = new HashSet<>();
         final List<String> protectedOriginalRetries = new ArrayList<>();

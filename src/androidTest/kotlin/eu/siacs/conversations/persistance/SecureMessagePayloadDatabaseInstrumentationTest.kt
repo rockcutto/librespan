@@ -441,11 +441,13 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
             ?: error("Missing protected reference")
         val db = databaseBackend.writableDatabase
         db.execSQL(
-            "UPDATE messages SET serverMsgId=NULL, roomStanzaId=?, remoteMsgId=?, read=0, edited=? WHERE uuid=?",
+            "UPDATE messages SET serverMsgId=NULL, roomStanzaId=?, remoteMsgId=?, read=0, edited=?, mucIdentityUnresolved=1 WHERE uuid=?",
             arrayOf("room-stanza", "client", """[{"edited_id":"edit","server_msg_id":"revision"}]""", row.uuid),
         )
         val historical = databaseBackend.getMessageWithRoomStanzaId(room, "room-stanza")
+        assertTrue(databaseBackend.hasUnresolvedMucIdentity(room, row.uuid))
         assertTrue(databaseBackend.linkHistoricalMamIdentity(room, historical, "archive", "room-stanza"))
+        assertFalse(databaseBackend.hasUnresolvedMucIdentity(room, row.uuid))
         assertFalse(databaseBackend.linkHistoricalMamIdentity(room, historical, "other-archive", "room-stanza"))
         val reloaded = databaseBackend.getMessageWithServerMsgId(room, "archive")
         assertEquals(row.uuid, reloaded.uuid)
@@ -690,6 +692,13 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         db.execSQL("UPDATE messages SET mucIdentityUnresolved=1 WHERE uuid=?", arrayOf(owner.uuid))
         val exact = databaseBackend.getMessagesByLocalUuids(room, listOf(owner.uuid)).single()
         assertFalse(databaseBackend.linkHistoricalMamIdentity(room, exact, "archive", "room-id"))
+        val liveReplay = mamReplay(room).also {
+            it.roomStanzaId = "room-id"
+            it.serverMsgId = "room-id"
+            it.remoteMsgId = "rewritten-client-id"
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("rewritten-client-id", null, true) { true })
+        }
+        assertNull(databaseBackend.findVerifiedLiveMucOwner(room, liveReplay))
 
         for (flag in listOf("deleted", "moderated", "retracted")) {
             db.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(observer.uuid))
@@ -701,7 +710,14 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         db.execSQL("UPDATE messages SET moderated=1 WHERE uuid=?", arrayOf(observer.uuid))
         assertTrue(databaseBackend.linkHistoricalMamIdentity(room, exact, "archive", "room-id"))
         assertFalse(databaseBackend.hasUnresolvedMucIdentity(room, owner.uuid))
+        assertEquals(owner.uuid, databaseBackend.findVerifiedLiveMucOwner(room, liveReplay)?.uuid)
+        assertFalse(databaseBackend.createMessageForMam(liveReplay))
+        assertFalse(databaseBackend.createProtectedTextMessage(liveReplay, room.account.uuid))
+        assertNull(databaseBackend.getSecureMessagePayloadMode(room.account.uuid, liveReplay.uuid))
+        assertEquals("room-id", liveReplay.roomStanzaId) // Rejection did not turn the replay into a shadow.
         db.delete("messages", "uuid=?", arrayOf(owner.uuid))
+        assertNull(databaseBackend.findVerifiedLiveMucOwner(room, liveReplay))
+        assertFalse(databaseBackend.createMessageForMam(liveReplay))
         val replay = mamReplay(room).also {
             it.roomStanzaId = "room-id"
             it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert(null, null))

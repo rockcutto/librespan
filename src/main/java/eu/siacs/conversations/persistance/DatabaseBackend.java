@@ -533,6 +533,14 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     default boolean hasUnresolvedMucIdentity(Conversation room, String uuid) { return false; }
 
+    /** The wire SID has already been checked against the room issuer and its advertised support. */
+    default Message findVerifiedLiveMucOwner(Conversation room, Message incoming) {
+        final String roomId = incoming.getRoomStanzaId();
+        if (roomId == null || hasActiveMucRoomObservation(room, roomId)) return null;
+        return eu.siacs.conversations.xmpp.MamArchiveIdentity.liveOwner(
+                room, incoming, getHistoricalMamIdentityCandidates(room, roomId, roomId));
+    }
+
     default IncomingMucEditResult acceptIncomingMucEdit(Message target, String clientId, String occupantId,
             SecureMessagePayloadReference expected, SecureMessagePayloadReference replacement,
             java.util.function.BooleanSupplier admission) { return IncomingMucEditResult.RETRYABLE_FAILURE; }

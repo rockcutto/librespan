@@ -1569,10 +1569,17 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         private final java.util.Set<String> archiveIdentityEvents = new HashSet<>();
         public synchronized void observeArchiveIdentity(MamArchiveIdentity.RoomId wire,
                 MamArchiveIdentity.Selection candidates, MamDiagnostics.ArchiveIdentityOutcome outcome) {
-            if (!eu.siacs.conversations.BuildConfig.DEBUG || !isHistoricalMucRecovery()) return;
-            final String kind = (wire == null ? "NO_WIRE" : wire.status().name()) + '/' + outcome
+            observeArchiveIdentity(wire, candidates, outcome, null);
+        }
+
+        public synchronized void observeArchiveIdentity(MamArchiveIdentity.RoomId wire,
+                MamArchiveIdentity.Selection candidates, MamDiagnostics.ArchiveIdentityOutcome outcome,
+                MamDiagnostics.IdentityRejection rejection) {
+            if (!eu.siacs.conversations.BuildConfig.DEBUG || recovery == null
+                    || (!isHistoricalMucRecovery() && rejection == null)) return;
+            final String kind = (wire == null ? "NO_WIRE" : wire.status().name()) + '/' + outcome + '/' + rejection
                     + (candidates == null ? "" : "/" + candidates.collision() + candidates.matches());
-            if (archiveIdentityEvents.add(kind)) recovery.trace.archiveIdentity(ioAttempt, version, wire, candidates, outcome);
+            if (archiveIdentityEvents.add(kind)) recovery.trace.archiveIdentity(ioAttempt, version, wire, candidates, outcome, rejection);
         }
         public boolean isRecoveryPreview() { return recoveryPreview; }
         public boolean isGapCursorLookup() { return gapCursorLookup; }
