@@ -235,6 +235,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import me.leolin.shortcutbadger.ShortcutBadger;
 import net.java.otr4j.session.Session;
@@ -5643,6 +5644,7 @@ public class XmppConnectionService extends Service {
                         secureContentRelationBackfillInFlight.set(false);
                     }
                     if (rebuilt && !destroyed) {
+                        databaseBackend.onAttachmentRelationIndexRebuilt();
                         updateConversationPresentationUi();
                     }
                 });
@@ -10030,6 +10032,25 @@ public class XmppConnectionService extends Service {
                 });
     }
 
+    /** Background-only contextual gallery probe. */
+    public boolean hasAvailableChatAttachments(
+            final String accountUuid, final Jid jid, final BooleanSupplier isCurrent) {
+        try {
+            return SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(this)
+                    && isCurrent.getAsBoolean()
+                    && attachmentBrowserRepository().hasAvailableAttachment(accountUuid, jid, isCurrent);
+        } catch (final Exception unavailable) {
+            return false;
+        }
+    }
+
+    private AttachmentBrowserRepository attachmentBrowserRepository() {
+        final Conversations application = (Conversations) getApplication();
+        return new AttachmentBrowserRepository(
+                getApplicationContext(), databaseBackend, fileBackend,
+                application.getSecureContentStoreProvider()::get);
+    }
+
     public void getAttachmentPage(
             final String accountUuid,
             final Jid jid,
@@ -10039,15 +10060,8 @@ public class XmppConnectionService extends Service {
             final OnAttachmentPageLoaded callback) {
         new Thread(
                         () -> {
-                            final Conversations application = (Conversations) getApplication();
-                            final AttachmentBrowserRepository repository =
-                                    new AttachmentBrowserRepository(
-                                            getApplicationContext(),
-                                            databaseBackend,
-                                            fileBackend,
-                                            application.getSecureContentStoreProvider().get());
                             callback.onAttachmentPageLoaded(
-                                    repository.loadPage(
+                                    attachmentBrowserRepository().loadPage(
                                             accountUuid, jid.asBareJid(), category, cursor, limit));
                         },
                         "attachment-browser")

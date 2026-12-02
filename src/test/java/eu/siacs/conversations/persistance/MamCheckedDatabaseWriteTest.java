@@ -39,6 +39,27 @@ public class MamCheckedDatabaseWriteTest {
         db.insertResult = -1; assertFalse(db.createMessageForMam(message));
         db.insertResult = 1; assertTrue(db.createMessageForMam(message));
     }
+    @Test
+    public void onlySuccessfulAttachmentInsertsInvalidateTheGallery() {
+        var db = new Driver();
+        var conversation = room();
+        var message = new Message(conversation, "synthetic", 0);
+        var changes = new java.util.ArrayList<Jid>();
+        db.addAttachmentChangeListener((account, jid) -> {
+            assertEquals(conversation.getAccount().getUuid(), account);
+            changes.add(jid);
+        });
+
+        assertTrue(db.createMessageForMam(message));
+        message.setType(Message.TYPE_FILE);
+        db.insertResult = -1;
+        assertFalse(db.createMessageForMam(message));
+        assertTrue(changes.isEmpty());
+
+        db.insertResult = 1;
+        assertTrue(db.createMessageForMam(message));
+        assertEquals(java.util.List.of(conversation.getJid().asBareJid()), changes);
+    }
     @Test public void zeroOrMultipleUpdatedConversationRowsAreNotSuccessful() {
         var db = new Driver(); var conversation = room();
         db.updateResult = 0; assertFalse(conversation.persistMucRecoveryAnchor(null, db::updateConversationForMam));

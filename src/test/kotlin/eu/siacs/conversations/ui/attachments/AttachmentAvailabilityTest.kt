@@ -1,0 +1,130 @@
+package eu.siacs.conversations.ui.attachments
+
+import android.app.Application
+import eu.siacs.conversations.entities.Message
+import eu.siacs.conversations.persistance.AttachmentMessageRecord
+import eu.siacs.conversations.persistance.DatabaseBackendStub
+import eu.siacs.conversations.storage.secure.SecureContentHandle
+import eu.siacs.conversations.storage.secure.SecureContentMetadata
+import eu.siacs.conversations.storage.secure.SecureContentObject
+import eu.siacs.conversations.storage.secure.SecureContentState
+import eu.siacs.conversations.storage.secure.SecureContentStore
+import eu.siacs.conversations.storage.secure.SecureMessageMediaCoordinator
+import eu.siacs.conversations.xmpp.Jid
+import java.io.IOException
+import java.util.UUID
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = Application::class, manifest = Config.NONE, sdk = [34])
+class AttachmentAvailabilityTest {
+    private val chat = Jid.of("chat@example.test")
+    private val account = "account"
+    private val rows = mutableListOf<AttachmentMessageRecord>()
+    private val lookups = mutableListOf<String>()
+    private val cursors = mutableListOf<Pair<Long, String?>>()
+    private val database = object : DatabaseBackendStub() {
+        override fun getAttachmentMessageRecords(
+            account: String, jid: Jid, beforeTimeSent: Long, beforeMessageUuid: String?, limit: Int,
+        ): List<AttachmentMessageRecord> {
+            assertEquals(this@AttachmentAvailabilityTest.account, account)
+            assertEquals(chat, jid)
+            cursors.add(beforeTimeSent to beforeMessageUuid)
+            return rows.dropWhile { beforeMessageUuid != null && it.timeSent >= beforeTimeSent }
+                .take(limit)
+        }
+    }
+
+    @Test
+    fun anyCommittedCategoryMakesGalleryAvailableWithoutReadingContent() {
+        val message = addRow()
+        for (mime in listOf("image/jpeg", "video/mp4", "audio/ogg", "application/pdf")) {
+            assertTrue(repository { listOf(media(message, mime = mime)) }
+                .hasAvailableAttachment(account, chat) { true })
+        }
+        assertEquals(List(4) { message }, lookups)
+    }
+
+    @Test
+    fun emptyUncommittedAmbiguousOrForeignRelationsDoNotMakeGalleryAvailable() {
+        val message = addRow()
+        val committed = media(message)
+        val fixtures = listOf(
+            emptyList(),
+            listOf(media(message, SecureContentState.WRITING)),
+            listOf(committed, media(message, SecureContentState.FAILED)),
+            listOf(committed.copy(metadata = committed.metadata.copy(accountUuid = "other"))),
+            listOf(committed.copy(metadata = committed.metadata.copy(messageUuid = "other"))),
+            listOf(committed.copy(metadata = committed.metadata.copy(namespace = "text"))),
+        )
+        for (relations in fixtures) {
+            assertFalse(repository { relations }.hasAvailableAttachment(account, chat) { true })
+        }
+        assertFalse(repository { throw IOException() }.hasAvailableAttachment(account, chat) { true })
+        rows.clear()
+        assertFalse(repository { throw AssertionError("empty chat must not look up SCS objects") }
+            .hasAvailableAttachment(account, chat) { true })
+    }
+
+    @Test
+    fun usesChronologicalCursorAndStopsAtFirstAvailableAttachment() {
+        repeat(80) { addRow() }
+        val available = addRow()
+        addRow()
+        assertTrue(repository { if (it == available) listOf(media(it)) else emptyList() }
+            .hasAvailableAttachment(account, chat) { true })
+        assertEquals(listOf(Long.MAX_VALUE to null, rows[79].timeSent to rows[79].messageUuid), cursors)
+        assertEquals(rows.take(81).map { it.messageUuid }, lookups)
+    }
+
+    @Test
+    fun supersededProbeStopsBeforeAnotherLookup() {
+        addRow()
+        addRow()
+        assertFalse(repository { emptyList() }
+            .hasAvailableAttachment(account, chat) { lookups.isEmpty() })
+        assertEquals(1, lookups.size)
+    }
+
+    private fun addRow(): String = UUID.randomUUID().toString().also {
+        rows.add(AttachmentMessageRecord(it, "chat", null, null, Message.TYPE_FILE, 1000L - rows.size))
+    }
+
+    private fun media(
+        message: String,
+        state: SecureContentState = SecureContentState.COMMITTED,
+        mime: String = "image/jpeg",
+    ) = SecureContentObject(SecureContentMetadata(
+        accountUuid = account,
+        contentId = UUID.randomUUID().toString(),
+        namespace = SecureMessageMediaCoordinator.NAMESPACE,
+        messageUuid = message,
+        mimeType = mime,
+        state = state,
+    ))
+
+    private fun repository(relations: (String) -> List<SecureContentObject>): AttachmentBrowserRepository {
+        val store = object : SecureContentStore {
+            override fun findByMessage(accountUuid: String, messageUuid: String): List<SecureContentObject> {
+                assertEquals(account, accountUuid)
+                lookups.add(messageUuid)
+                return relations(messageUuid)
+            }
+
+            override fun findByAccount(accountUuid: String): Nothing = throw AssertionError("account scan")
+            override fun open(accountUuid: String, contentId: String): Nothing = throw AssertionError("content read")
+            override fun allocate(metadata: SecureContentMetadata): Nothing = error("unexpected write")
+            override fun beginWrite(handle: SecureContentHandle): Nothing = error("unexpected write")
+            override fun find(accountUuid: String, contentId: String): Nothing = error("unexpected lookup")
+            override fun delete(accountUuid: String, contentId: String): Nothing = error("unexpected write")
+        }
+        return AttachmentBrowserRepository(RuntimeEnvironment.getApplication(), database, null) { store }
+    }
+}

@@ -106,6 +106,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     private final Context applicationContext;
     private final boolean managedEditWrites;
+    private final CopyOnWriteArrayList<AttachmentChangeListener> attachmentChangeListeners =
+            new CopyOnWriteArrayList<>();
 
     private static final String DATABASE_NAME = "history";
     private static final int DATABASE_VERSION = 68;
@@ -1690,13 +1692,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public void createMessage(Message message) {
         applyModerationMarker(message);
         SQLiteDatabase db = this.getWritableDatabase();
-        db.insert(Message.TABLENAME, null, message.getContentValues());
+        if (db.insert(Message.TABLENAME, null, message.getContentValues()) != -1
+                && message.isFileOrImage() && !message.isDeleted()) {
+            notifyAttachmentsChanged(message.getConversation());
+        }
     }
 
     @Override
     public boolean createMessageForMam(final Message message) {
         final var proof = message.getHistoricalDistinctInsert();
-        return (proof == null || proof.deferredArchiveUid() == null) && insertMamMessageRow(message) != -1L;
+        final boolean inserted = (proof == null || proof.deferredArchiveUid() == null)
+                && insertMamMessageRow(message) != -1L;
+        if (inserted && message.isFileOrImage() && !message.isDeleted()) {
+            notifyAttachmentsChanged(message.getConversation());
+        }
+        return inserted;
     }
 
     // Narrow driver seams: tests can inject SQLite return values without pretending to run SQLCipher.
@@ -2714,6 +2724,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
         db.setTransactionSuccessful();
         db.endTransaction();
+        if (!uuids.isEmpty()) {
+            notifyAttachmentsChanged(null, null);
+        }
     }
 
     @Override
@@ -2728,6 +2741,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
         db.setTransactionSuccessful();
         db.endTransaction();
+        if (!files.isEmpty()) {
+            notifyAttachmentsChanged(null, null);
+        }
     }
 
     @Override
@@ -2773,6 +2789,40 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
+    public void addAttachmentChangeListener(final AttachmentChangeListener listener) {
+        attachmentChangeListeners.addIfAbsent(listener);
+    }
+
+    @Override
+    public void removeAttachmentChangeListener(final AttachmentChangeListener listener) {
+        attachmentChangeListeners.remove(listener);
+    }
+
+    @Override
+    public void onAttachmentRelationIndexRebuilt() {
+        notifyAttachmentsChanged(null, null);
+    }
+
+    private void notifyAttachmentsChanged(final Conversational conversation) {
+        if (!attachmentChangeListeners.isEmpty()
+                && conversation instanceof Conversation owner
+                && owner.getAccount() != null) {
+            notifyAttachmentsChanged(owner.getAccount().getUuid(), owner.getJid().asBareJid());
+        }
+    }
+
+    private void notifyAttachmentsChanged(@Nullable final String account, @Nullable final Jid jid) {
+        for (final AttachmentChangeListener listener : attachmentChangeListeners) {
+            try {
+                listener.onAttachmentsChanged(account, jid);
+            } catch (final RuntimeException exception) {
+                // A presentation callback cannot change the outcome of a durable write.
+                Log.w(Config.LOGTAG, "Unable to notify attachment availability listener");
+            }
+        }
+    }
+
+    @Override
     public List<AttachmentMessageRecord> getAttachmentMessageRecords(
             final String account,
             final Jid jid,
@@ -2789,11 +2839,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                                 + " WHERE type IN (1,2,5)"
                                 + " AND deleted=0"
                                 + " AND conversationUuid IN (SELECT uuid FROM conversations"
-                                + " WHERE accountUuid=? AND (contactJid=? OR contactJid LIKE ?))");
+                                + " WHERE accountUuid=? AND (contactJid=?"
+                                + " OR substr(contactJid,1,length(?))=?))");
         final ArrayList<String> args = new ArrayList<>();
         args.add(account);
         args.add(jid.toString());
-        args.add(jid.toString() + "/%");
+        final String resourcePrefix = jid + "/";
+        args.add(resourcePrefix);
+        args.add(resourcePrefix);
         if (beforeMessageUuid != null) {
             sql.append(
                     " AND (timeSent < ? OR (timeSent = ? AND uuid < ?))");
@@ -2942,6 +2995,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         marker.put("reason", reason);
         marker.put("moderated_at", stamp);
         final ContentValues scrubbed = moderationScrubValues(by, reason, stamp);
+        int scrubbedRows = 0;
         db.beginTransaction();
         try {
             final long inserted = db.insertWithOnConflict(
@@ -2949,13 +3003,16 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             if (inserted == -1 && getMessageModeration(conversation, roomStanzaId) == null) {
                 return false;
             }
-            db.update(Message.TABLENAME, scrubbed,
+            scrubbedRows = db.update(Message.TABLENAME, scrubbed,
                     Message.CONVERSATION + "=? AND " + Message.ROOM_STANZA_ID + "=?",
                     new String[]{conversation.getUuid(), roomStanzaId});
             db.setTransactionSuccessful();
             return true;
         } finally {
             db.endTransaction();
+            if (scrubbedRows > 0) {
+                notifyAttachmentsChanged(conversation);
+            }
         }
     }
 
@@ -3549,6 +3606,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final String conversationUuid = room.getUuid();
         final SQLiteDatabase db = getWritableDatabase();
 
+        boolean removedAttachment = false;
         db.beginTransaction();
         try {
             // Ensure that this persisted conversation belongs to the
@@ -3567,6 +3625,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
             final String targetRoomId;
             final String targetUuid;
+            final boolean wasAttachment;
 
             try (final Cursor event = db.query(
                     RETRACTION_TABLENAME,
@@ -3622,6 +3681,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         && type != Message.TYPE_FILE) {
                     return false;
                 }
+                wasAttachment = type != Message.TYPE_TEXT;
 
                 if (target.moveToNext()) {
                     // Ambiguous room-assigned ID: never erase either.
@@ -3666,9 +3726,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             }
 
             db.setTransactionSuccessful();
+            removedAttachment = wasAttachment;
             return true;
         } finally {
             db.endTransaction();
+            if (removedAttachment) {
+                notifyAttachmentsChanged(room);
+            }
         }
     }
 
@@ -4299,6 +4363,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     Conversation.ACCOUNT + "=? AND (" + Conversation.CONTACTJID
                             + " like ? OR " + Conversation.CONTACTJID + "=?) AND " + Conversation.NEXT_COUNTERPART + "=?", selectionArgs);
 
+            if (rows > 0) {
+                notifyAttachmentsChanged(account.getUuid(), contactJid.asBareJid());
+            }
             return rows == 1;
         } else {
             String[] selectionArgs = new String[]{
@@ -4311,6 +4378,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     Conversation.ACCOUNT + "=? AND (" + Conversation.CONTACTJID
                             + " like ? OR " + Conversation.CONTACTJID + "=?) AND " + Conversation.NEXT_COUNTERPART + " IS NULL", selectionArgs);
 
+            if (rows > 0) {
+                notifyAttachmentsChanged(account.getUuid(), contactJid.asBareJid());
+            }
             return rows == 1;
 
         }
@@ -4489,6 +4559,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final var db = this.getWritableDatabase();
         final String[] args = {account.getUuid()};
         final int rows = db.delete(Account.TABLENAME, Account.UUID + "=?", args);
+        if (rows > 0) {
+            notifyAttachmentsChanged(account.getUuid(), null);
+        }
         return rows == 1;
     }
 
@@ -4532,6 +4605,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 contentValues,
                 fullMessageUpdateSelection(),
                 args);
+        if (rows == 1
+                && (message.isModerated()
+                        || (message.isFileOrImage() && (includeBody || message.isDeleted())))) {
+            notifyAttachmentsChanged(message.getConversation());
+        }
         return rows == 1;
     }
 
@@ -4548,6 +4626,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 contentValues,
                 fullMessageUpdateSelection(),
                 args);
+        if (rows == 1 && (message.isFileOrImage() || message.isModerated())) {
+            notifyAttachmentsChanged(message.getConversation());
+        }
         return rows == 1;
     }
 
@@ -4626,6 +4707,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         int num = db.delete(Message.TABLENAME, Message.CONVERSATION + "=? AND " + Message.UUID + "=?", args);
         db.setTransactionSuccessful();
         db.endTransaction();
+        if (num > 0 && message.isFileOrImage()) {
+            notifyAttachmentsChanged(conversation);
+        }
 
         Log.d(
                 Config.LOGTAG,
@@ -4648,6 +4732,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         db.setTransactionSuccessful();
         db.endTransaction();
         conversation.setUnavailableDeferredMamArchive(new Conversation.DeferredMamStats(0, 0));
+        if (num > 0) {
+            notifyAttachmentsChanged(conversation);
+        }
         Log.d(
                 Config.LOGTAG,
                 "deleted "
@@ -4771,6 +4858,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         } finally {
             db.endTransaction();
         }
+        notifyAttachmentsChanged(snapshot.getAccountUuid(), null);
     }
 
     @Override
@@ -4778,9 +4866,12 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final String[] args = {String.valueOf(timestamp)};
         SQLiteDatabase db = this.getReadableDatabase();
         db.beginTransaction();
-        db.delete(Message.TABLENAME, "timeSent<?", args);
+        final int rows = db.delete(Message.TABLENAME, "timeSent<?", args);
         db.setTransactionSuccessful();
         db.endTransaction();
+        if (rows > 0) {
+            notifyAttachmentsChanged(null, null);
+        }
     }
 
     @Override

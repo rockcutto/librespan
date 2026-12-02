@@ -26,11 +26,20 @@
         app:showAsAction="never" />
 
     <item
-        android:id="@+id/action_muc_participants"
-        android:icon="@drawable/ic_group_24dp"
+        android:id="@+id/action_muc_gallery"
+        android:icon="@drawable/ic_photo_24dp"
         android:orderInCategory="12"
-        android:title="@string/action_muc_details"
+        android:title="@string/attachment_action_gallery"
+        android:visible="false"
         app:showAsAction="always" />
+
+    <item
+        android:id="@+id/action_chat_gallery"
+        android:icon="@drawable/ic_photo_24dp"
+        android:orderInCategory="1"
+        android:title="@string/attachment_action_gallery"
+        android:visible="false"
+        app:showAsAction="never" />
 
     <item
         android:id="@+id/action_mute"
@@ -110,7 +119,7 @@
             app:showAsAction="never" />
     </group>
 
-    <!-- Conditional MUC detail entry. The participants shortcut remains in the header. -->
+    <!-- The conference profile also opens the participant list. -->
     <item
         android:id="@+id/action_muc_details"
         android:icon="@drawable/ic_group_24dp"

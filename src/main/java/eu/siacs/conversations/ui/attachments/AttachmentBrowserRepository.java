@@ -13,9 +13,11 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+import java.util.function.Supplier;
 
 import eu.siacs.conversations.Config;
-import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.persistance.AttachmentMessageRecord;
 import eu.siacs.conversations.persistance.DatabaseBackend;
 import eu.siacs.conversations.persistance.FileBackend;
@@ -42,17 +44,17 @@ public final class AttachmentBrowserRepository {
     private final Context context;
     private final DatabaseBackend databaseBackend;
     private final FileBackend fileBackend;
-    private final SecureContentStore secureContentStore;
+    private final Supplier<SecureContentStore> storeProvider;
 
     public AttachmentBrowserRepository(
             final Context context,
             final DatabaseBackend databaseBackend,
             final FileBackend fileBackend,
-            final SecureContentStore secureContentStore) {
+            final Supplier<SecureContentStore> storeProvider) {
         this.context = context.getApplicationContext();
         this.databaseBackend = databaseBackend;
         this.fileBackend = fileBackend;
-        this.secureContentStore = secureContentStore;
+        this.storeProvider = storeProvider;
     }
 
     public AttachmentPage loadPage(
@@ -65,7 +67,8 @@ public final class AttachmentBrowserRepository {
             throw new IllegalArgumentException("attachment page limit must be positive");
         }
 
-        final SecureIndex secureIndex = buildSecureIndex(accountUuid);
+        final SecureContentStore store = storeProvider.get();
+        final SecureIndex secureIndex = buildSecureIndex(accountUuid, store);
         final ArrayList<AttachmentEntry> entries = new ArrayList<>(limit);
 
         AttachmentPage.Cursor scanCursor = cursor;
@@ -89,7 +92,7 @@ public final class AttachmentBrowserRepository {
             for (final AttachmentMessageRecord record : records) {
                 consumed++;
                 scanCursor = new AttachmentPage.Cursor(record.timeSent, record.messageUuid);
-                final AttachmentEntry entry = resolve(accountUuid, record, secureIndex);
+                final AttachmentEntry entry = resolve(accountUuid, record, secureIndex, store);
                 if (entry != null && entry.category == category) {
                     entries.add(entry);
                     if (entries.size() >= limit) {
@@ -107,16 +110,76 @@ public final class AttachmentBrowserRepository {
         return new AttachmentPage(entries, scanCursor, hasMore);
     }
 
-    private SecureIndex buildSecureIndex(final String accountUuid) {
+    /** Checks all browser categories without building the account index or opening content. */
+    public boolean hasAvailableAttachment(
+            final String accountUuid, final Jid jid, final BooleanSupplier isCurrent) {
+        AttachmentPage.Cursor cursor = null;
+        while (isCurrent.getAsBoolean()) {
+            final List<AttachmentMessageRecord> records =
+                    databaseBackend.getAttachmentMessageRecords(
+                            accountUuid,
+                            jid,
+                            cursor == null ? Long.MAX_VALUE : cursor.timeSent,
+                            cursor == null ? null : cursor.messageUuid,
+                            RAW_BATCH);
+            for (final AttachmentMessageRecord record : records) {
+                if (!isCurrent.getAsBoolean()) {
+                    return false;
+                }
+                if (isAvailable(accountUuid, record)) {
+                    return true;
+                }
+            }
+            if (records.size() < RAW_BATCH) {
+                return false;
+            }
+            final AttachmentMessageRecord last = records.get(records.size() - 1);
+            cursor = new AttachmentPage.Cursor(last.timeSent, last.messageUuid);
+        }
+        return false;
+    }
+
+    private boolean isAvailable(final String accountUuid, final AttachmentMessageRecord record) {
+        try {
+            UUID.fromString(record.messageUuid);
+            if (!Config.SECURE_CONTENT_MEDIA_ROLLOUT) {
+                return findAvailableLegacyFile(accountUuid, record.relativeFilePath) != null;
+            }
+            SecureContentObject match = null;
+            for (final SecureContentObject candidate :
+                    storeProvider.get().findByMessage(accountUuid, record.messageUuid)) {
+                if (!isSecureMediaObject(candidate)) {
+                    continue;
+                }
+                if (match != null
+                        || !candidate.isReaderVisible()
+                        || !accountUuid.equals(candidate.getAccountUuid())
+                        || !record.messageUuid.equals(candidate.getMessageUuid())) {
+                    return false;
+                }
+                match = candidate;
+            }
+            return match != null;
+        } catch (final Exception unreadable) {
+            // An unreadable protected relation cannot authorize this attachment.
+            return false;
+        }
+    }
+
+    private static boolean isSecureMediaObject(final SecureContentObject object) {
+        return SecureMessageMediaCoordinator.NAMESPACE.equals(object.getNamespace())
+                && object.getMessageUuid() != null;
+    }
+
+    private SecureIndex buildSecureIndex(final String accountUuid, final SecureContentStore store) {
         final Map<String, SecureContentObject> byMessage = new HashMap<>();
         final Set<String> blocked = new HashSet<>();
         if (!Config.SECURE_CONTENT_MEDIA_ROLLOUT) {
             return new SecureIndex(byMessage, blocked);
         }
         try {
-            for (final SecureContentObject object : secureContentStore.findByAccount(accountUuid)) {
-                if (!SecureMessageMediaCoordinator.NAMESPACE.equals(object.getNamespace())
-                        || object.getMessageUuid() == null) {
+            for (final SecureContentObject object : store.findByAccount(accountUuid)) {
+                if (!isSecureMediaObject(object)) {
                     continue;
                 }
                 final String messageUuid = object.getMessageUuid();
@@ -142,7 +205,8 @@ public final class AttachmentBrowserRepository {
     private AttachmentEntry resolve(
             final String accountUuid,
             final AttachmentMessageRecord record,
-            final SecureIndex secureIndex) {
+            final SecureIndex secureIndex,
+            final SecureContentStore store) {
         if (secureIndex.blocked.contains("*") || secureIndex.blocked.contains(record.messageUuid)) {
             return null;
         }
@@ -156,7 +220,7 @@ public final class AttachmentBrowserRepository {
             final String resolvedMime = MimeUtils.resolvePresentationMime(storedMime, name);
             final AudioAttachmentPresentation.Metadata audio =
                     "application/ogg".equals(resolvedMime)
-                            ? SecureAudioPresentation.load(context, secureContentStore, accountUuid,
+                            ? SecureAudioPresentation.load(context, store, accountUuid,
                                     record.messageUuid, resolvedMime)
                             : SecureAudioPresentation.peek(context, accountUuid, record.messageUuid);
             final String mime = "application/ogg".equals(resolvedMime) && audio != null
@@ -191,15 +255,8 @@ public final class AttachmentBrowserRepository {
         if (Config.SECURE_CONTENT_MEDIA_ROLLOUT) {
             return null;
         }
-        if (Strings.isNullOrEmpty(record.relativeFilePath)) {
-            return null;
-        }
-        final File file = fileBackend.getFileForPath(record.relativeFilePath);
-        if (fileBackend.isInsidePlaintextMediaNamespace(file)
-                && !fileBackend.isAccountScopedPlaintextMediaFile(accountUuid, file)) {
-            return null;
-        }
-        if (!file.isFile()) {
+        final File file = findAvailableLegacyFile(accountUuid, record.relativeFilePath);
+        if (file == null) {
             return null;
         }
         final String visibleName =
@@ -229,6 +286,19 @@ public final class AttachmentBrowserRepository {
                 params.width,
                 params.height,
                 record.timeSent);
+    }
+
+    @Nullable
+    private File findAvailableLegacyFile(final String accountUuid, @Nullable final String path) {
+        if (Strings.isNullOrEmpty(path)) {
+            return null;
+        }
+        final File file = fileBackend.getFileForPath(path);
+        if (fileBackend.isInsidePlaintextMediaNamespace(file)
+                && !fileBackend.isAccountScopedPlaintextMediaFile(accountUuid, file)) {
+            return null;
+        }
+        return file.isFile() ? file : null;
     }
 
     private static FileParams parseFileParams(@Nullable final String body) {

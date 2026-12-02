@@ -3,6 +3,8 @@ package eu.siacs.conversations.persistance;
 import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import android.database.Cursor;
 
+import androidx.annotation.Nullable;
+
 import net.zetetic.database.sqlcipher.SQLiteDatabase;
 
 import org.whispersystems.libsignal.IdentityKey;
@@ -160,6 +162,17 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
             long beforeTimeSent,
             String beforeMessageUuid,
             int limit);
+
+    @FunctionalInterface
+    interface AttachmentChangeListener {
+        /** A null account or JID means the change may affect all values in that dimension. */
+        void onAttachmentsChanged(@Nullable String account, @Nullable Jid bareJid);
+    }
+
+    default void addAttachmentChangeListener(final AttachmentChangeListener listener) {}
+    default void removeAttachmentChangeListener(final AttachmentChangeListener listener) {}
+    default void onAttachmentRelationIndexRebuilt() {}
+
     Map<Integer, FilePath> getRelativeFilePathsForConversationForMonth(String uuid, int year, int month);
     /** Stored even when the target has not yet been loaded from MAM. */
     boolean recordMessageModeration(Conversation conversation, String roomStanzaId,
