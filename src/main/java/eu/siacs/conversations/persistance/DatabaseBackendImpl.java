@@ -4021,15 +4021,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     static String historicalMamIdentitySql() {
         return "UPDATE messages SET serverMsgId=coalesce(nullif(serverMsgId,''),?9),"
-                + " roomStanzaId=coalesce(nullif(roomStanzaId,''),?10) WHERE " + historicalMamIdentitySelection();
+                + " roomStanzaId=coalesce(nullif(roomStanzaId,''),?10), mucIdentityUnresolved=0 WHERE " + historicalMamIdentitySelection();
     }
 
     private static String historicalMamIdentitySelection() {
         return "uuid=?1 AND conversationUuid=?2 AND nullif(serverMsgId,'') IS nullif(?4,'')"
                 + " AND nullif(roomStanzaId,'') IS nullif(?5,'') AND counterpart=?6"
                 + " AND nullif(remoteMsgId,'') IS nullif(?7,'') AND nullif(occupantId,'') IS nullif(?8,'')"
-                // Require both a missing field and a server identity already present in this row.
-                + " AND (nullif(serverMsgId,'') IS NULL OR nullif(roomStanzaId,'') IS NULL)"
+                // Require a missing field or an unresolved row, plus a server identity already present.
+                + " AND (nullif(serverMsgId,'') IS NULL OR nullif(roomStanzaId,'') IS NULL OR mucIdentityUnresolved<>0)"
+                + " AND mucObservedRoomId IS NULL"
+                + " AND (roomStanzaId=?10 OR NOT EXISTS (SELECT 1 FROM messages observed"
+                + " WHERE observed.conversationUuid=?2 AND observed.mucObservedRoomId=?10))"
+                + " AND NOT EXISTS (SELECT 1 FROM messages observed WHERE observed.conversationUuid=?2"
+                + " AND observed.mucObservedRoomId=?10 AND coalesce(observed.deleted,0)=0"
+                + " AND observed.moderated=0 AND observed.retracted=0)"
                 + " AND (roomStanzaId=?10 OR (nullif(roomStanzaId,'') IS NULL"
                 + " AND serverMsgId IN (?9,?10)))"
                 + " AND type NOT IN (" + Message.TYPE_PRIVATE + "," + Message.TYPE_PRIVATE_FILE + ")"
@@ -7567,7 +7573,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     || getHistoricalMamIdentityCandidates(room, roomId, roomId).stream()
                             .anyMatch(row -> !row.getUuid().equals(sent.getUuid())))) return false;
             final var values = new ContentValues();
-            values.put(Message.STATUS, Message.STATUS_SEND_RECEIVED);
             values.put(Message.COUNTERPART, sender.toString());
             if (occupantId != null) values.put(Message.OCCUPANT_ID, occupantId);
             if (roomId == null && smSlot != null) {
@@ -7579,14 +7584,19 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 values.put(Message.SERVER_MSG_ID, roomId);
             }
             final String predicate = "uuid=? AND conversationUuid=? AND counterpart=?"
-                    + " AND status IN (" + Message.STATUS_UNSEND + "," + Message.STATUS_SEND + ")"
+                    + " AND status=? AND " + OWN_REFLECTION_SM_SLOT + " IS NULL"
                     + " AND coalesce(carbon,0)=0 AND coalesce(deleted,0)=0 AND moderated=0 AND retracted=0"
                     + " AND (edited IS NULL OR edited='[]')"
-                    + " AND (nullif(roomStanzaId,'') IS NULL OR roomStanzaId=?)"
+                    + " AND nullif(roomStanzaId,'') IS NULL"
                     + " AND (nullif(serverMsgId,'') IS NULL OR serverMsgId=?)";
+            final int previousStatus = sent.getStatus();
+            if (!Message.canAcknowledgeOwnMucReflection(previousStatus)
+                    || (roomId == null && smSlot == null && previousStatus >= Message.STATUS_SEND_RECEIVED)) return false;
+            values.put(Message.STATUS, previousStatus == Message.STATUS_SEND_DISPLAYED
+                    ? Message.STATUS_SEND_DISPLAYED : Message.STATUS_SEND_RECEIVED);
             if (db.update(Message.TABLENAME, values, predicate,
                     new String[]{sent.getUuid(), room.getUuid(), sent.getCounterpart().toString(),
-                            Strings.nullToEmpty(roomId), Strings.nullToEmpty(roomId)}) != 1 || !admission.getAsBoolean()) return false;
+                            Integer.toString(previousStatus), Strings.nullToEmpty(roomId)}) != 1 || !admission.getAsBoolean()) return false;
             db.setTransactionSuccessful();
             return true;
         } finally {
@@ -7596,10 +7606,30 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public boolean hasConflictingMucRoomObservation(Conversation room, String first, String second) {
+        return hasMucRoomObservation(room, first, second, false);
+    }
+
+    @Override
+    public boolean hasActiveMucRoomObservation(Conversation room, String roomId) {
+        return hasMucRoomObservation(room, roomId, null, true);
+    }
+
+    private boolean hasMucRoomObservation(Conversation room, String first, String second, boolean activeOnly) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
                 "SELECT 1 FROM messages WHERE conversationUuid=? AND mucObservedRoomId IS NOT NULL"
-                        + " AND mucObservedRoomId IN (nullif(?,''),nullif(?,'')) LIMIT 1",
+                        + " AND mucObservedRoomId IN (nullif(?,''),nullif(?,''))"
+                        + (activeOnly ? " AND coalesce(deleted,0)=0 AND retracted=0 AND moderated=0" : "")
+                        + " LIMIT 1",
                 new String[]{room.getUuid(), Strings.nullToEmpty(first), Strings.nullToEmpty(second)})) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    @Override
+    public boolean hasUnresolvedMucIdentity(Conversation room, String uuid) {
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM messages WHERE conversationUuid=? AND uuid=? AND mucIdentityUnresolved<>0",
+                new String[]{room.getUuid(), uuid})) {
             return cursor.moveToFirst();
         }
     }
@@ -7616,11 +7646,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         try {
             if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
             final var matches = getScopedMucClientIdCandidates(room, clientId, null, target.getCounterpart(), occupantId, null);
-            if (matches.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
+            if (matches.size() != 1 || hasUnresolvedMucIdentity(room, target.getUuid()))
+                return IncomingMucEditResult.AMBIGUOUS_TARGET;
             final Message current = matches.get(0);
             final String roomId = current.getRoomStanzaId();
             if (roomId != null && (getMessageModeration(room, roomId) != null
-                    || hasVerifiedMucRetractionForRoomStanzaId(room, roomId))) return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                    || hasVerifiedMucRetractionForRoomStanzaId(room, roomId)
+                    || hasActiveMucRoomObservation(room, roomId))) return IncomingMucEditResult.AMBIGUOUS_TARGET;
             if (!current.getUuid().equals(target.getUuid()) || current.isDeleted() || current.isRetracted()
                     || current.isModerated() || !java.util.Objects.equals(current.getCounterpart(), target.getCounterpart())
                     || !java.util.Objects.equals(current.getOccupantId(), target.getOccupantId())

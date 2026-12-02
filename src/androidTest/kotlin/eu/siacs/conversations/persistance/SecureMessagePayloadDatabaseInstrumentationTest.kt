@@ -581,6 +581,12 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
                 assertEquals(0, it.getInt(0))
             }
         }
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET mucIdentityUnresolved=1 WHERE uuid=?", arrayOf(original.uuid))
+        reject(true)
+        val archived = databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single()
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, archived, "archive", "verified-room-id"))
+        assertFalse(databaseBackend.hasUnresolvedMucIdentity(room, original.uuid))
+
         // A crash after Store commit but before the reference swap leaves only a candidate.
         val orphan = journal.copy(publicationId = "incoming-muc/" + UUID.randomUUID(),
             contentId = freshId("candidate"), previousContentId = expected.contentId)
@@ -605,8 +611,33 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertEquals(expected, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
         assertFalse(databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single().edited())
         val second = mamReplay(room).also { it.remoteMsgId = "client"; it.serverMsgId = "second" }
-        assertTrue(databaseBackend.createMessageForMam(second))
-        reject(true) // The detached target was selected before the second row existed.
+        val realDb = databaseBackend
+        val competingWriter = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val concurrentDb = object : DatabaseBackend by realDb {
+            override fun acceptIncomingMucEdit(target: Message, clientId: String, occupantId: String?,
+                expected: eu.siacs.conversations.storage.secure.SecureMessagePayloadReference,
+                replacement: eu.siacs.conversations.storage.secure.SecureMessagePayloadReference,
+                admission: java.util.function.BooleanSupplier,
+            ): eu.siacs.conversations.storage.secure.IncomingMucEditResult {
+                // SQL publication was called only after the runtime Store committed its candidate.
+                assertEquals(SecureContentState.COMMITTED, store.find(account, replacement.contentId)?.state)
+                assertTrue(competingWriter.submit<Boolean> { realDb.createMessageForMam(second) }
+                    .get(5, java.util.concurrent.TimeUnit.SECONDS))
+                return realDb.acceptIncomingMucEdit(target, clientId, occupantId, expected, replacement, admission)
+            }
+        }
+        try {
+            val concurrentRepo = SecureMessageTextRepository(
+                DatabaseSecureMessagePayloadCoordinator(store, concurrentDb), concurrentDb,
+            )
+            val rejected = runCatching { concurrentRepo.replaceIncomingMuc(target, expected, "client", null) { true } }
+            assertTrue(rejected.exceptionOrNull() is eu.siacs.conversations.storage.secure.IncomingMucEditResult.Rejected)
+            assertEquals(expected, realDb.findSecureMessagePayloadReference(account, original.uuid))
+            assertFalse(realDb.getMessagesByLocalUuids(room, listOf(original.uuid)).single().edited())
+            assertTrue(realDb.getSecureMessagePayloadPublications(account, original.uuid).isEmpty())
+        } finally {
+            competingWriter.shutdownNow()
+        }
         databaseBackend.writableDatabase.delete("messages", "uuid=?", arrayOf(second.uuid))
         val accepted = repo.replaceIncomingMuc(target, expected, "client", null) { true }
         assertFalse(expected.contentId == accepted.contentId)
@@ -641,6 +672,47 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
     }
 
     @Test
+    fun inactiveObservationCannotAcquireAnIdButDoesNotBlockTheProvenOwner() {
+        val (room, owner, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, owner, "archive", "room-id"))
+        val observer = mamReplay(room).also {
+            it.counterpart = Jid.of("room@example/conflicting")
+            it.roomStanzaId = "room-id"
+            it.serverMsgId = "room-id"
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("distinct-client", null, true) { true })
+        }
+        assertTrue(databaseBackend.createMessageForMam(observer))
+        assertTrue(databaseBackend.hasConflictingMucRoomObservation(room, "room-id", null))
+        assertTrue(databaseBackend.hasActiveMucRoomObservation(room, "room-id"))
+        val db = databaseBackend.writableDatabase
+        db.execSQL("UPDATE messages SET mucIdentityUnresolved=1 WHERE uuid=?", arrayOf(owner.uuid))
+        val exact = databaseBackend.getMessagesByLocalUuids(room, listOf(owner.uuid)).single()
+        assertFalse(databaseBackend.linkHistoricalMamIdentity(room, exact, "archive", "room-id"))
+
+        for (flag in listOf("deleted", "moderated", "retracted")) {
+            db.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(observer.uuid))
+            assertFalse(databaseBackend.hasActiveMucRoomObservation(room, "room-id"))
+            assertTrue(databaseBackend.hasConflictingMucRoomObservation(room, "room-id", null))
+            assertNull(databaseBackend.getMessagesByLocalUuids(room, listOf(observer.uuid)).single().roomStanzaId)
+            db.execSQL("UPDATE messages SET $flag=0 WHERE uuid=?", arrayOf(observer.uuid))
+        }
+        db.execSQL("UPDATE messages SET moderated=1 WHERE uuid=?", arrayOf(observer.uuid))
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, exact, "archive", "room-id"))
+        assertFalse(databaseBackend.hasUnresolvedMucIdentity(room, owner.uuid))
+        db.delete("messages", "uuid=?", arrayOf(owner.uuid))
+        val replay = mamReplay(room).also {
+            it.roomStanzaId = "room-id"
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert(null, null))
+        }
+        assertFalse(databaseBackend.createMessageForMam(replay))
+        assertTrue(databaseBackend.hasConflictingMucRoomObservation(room, "room-id", null))
+        db.delete("messages", "uuid=?", arrayOf(observer.uuid))
+        assertFalse(databaseBackend.hasConflictingMucRoomObservation(room, "room-id", null))
+    }
+
+    @Test
     fun smSlotRetriesAProtectedOriginalWithNoArchiveOrRoomId() {
         val (room, pending, journal) = mamOriginal(
             SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
@@ -650,7 +722,10 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         databaseBackend.writableDatabase.execSQL("UPDATE messages SET serverMsgId=NULL WHERE uuid=?", arrayOf(slot))
         val store = RuntimeSecureContentStore(context, registeredRegistry(account))
         publishStoreObject(store, account, slot, journal.contentId, "historical".toByteArray())
-        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        val reopenedStore = RuntimeSecureContentStore(context, registeredRegistry(account))
+        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(reopenedStore, databaseBackend), databaseBackend)
         val replay = mamReplay(room).also { it.uuid = slot; it.serverMsgId = null }
         assertEquals(Reason.SCS_JOURNAL_CONFLICT, repo.retryInitialFromMam(replay, slot, freshId("different-slot")))
         assertNull(databaseBackend.findSecureMessagePayloadReference(account, slot))
@@ -682,11 +757,16 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
 
     @Test
     fun ownReflectionSlotAndStatusCommitTogether() {
-        val (room, sent, _) = mamOriginal(
-            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        val (room, sent, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
         )
+        val registry = registeredRegistry(room.account.uuid)
+        val store = RuntimeSecureContentStore(context, registry)
+        publishStoreObject(store, room.account.uuid, sent.uuid, journal.contentId, "historical".toByteArray())
+        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+        assertNull(repo.retryInitialFromMam(mamReplay(room), sent.uuid))
         sent.serverMsgId = null
-        sent.status = Message.STATUS_UNSEND
+        sent.status = Message.STATUS_SEND
         databaseBackend.writableDatabase.execSQL(
             "UPDATE messages SET status=?,serverMsgId=NULL WHERE uuid=?", arrayOf(sent.status, sent.uuid),
         )
@@ -697,7 +777,7 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
             ++admissionChecks == 1
         })
         assertNull(databaseBackend.getOwnMucReflectionBySmSlot(room, slot))
-        assertEquals(Message.STATUS_UNSEND, databaseBackend.getMessagesByLocalUuids(room, listOf(sent.uuid)).single().status)
+        assertEquals(Message.STATUS_SEND, databaseBackend.getMessagesByLocalUuids(room, listOf(sent.uuid)).single().status)
 
         assertTrue(databaseBackend.acknowledgeOwnMucReflection(room, sent, sender, null, null, slot) { true })
         databaseBackend.close()
@@ -708,7 +788,87 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertEquals(sender, receipt.counterpart)
         assertNull(receipt.roomStanzaId)
         assertNull(receipt.serverMsgId)
+        assertEquals(journal.contentId, databaseBackend.findSecureMessagePayloadReference(room.account.uuid, sent.uuid)?.contentId)
+        val reopenedStore = RuntimeSecureContentStore(context, registry)
+        val reopened = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(reopenedStore, databaseBackend), databaseBackend,
+        )
+        databaseBackend.loadSecureMessagePayloadModes(room.account.uuid, listOf(receipt))
+        assertTrue(reopened.hydrate(receipt))
+        assertEquals("historical", receipt.body)
         assertNull(databaseBackend.getOwnMucReflectionBySmSlot(room, UUID.randomUUID().toString()))
+    }
+
+    @Test
+    fun smCounterWaitsForCommittedRowsToBeVerifiedAfterDatabaseReopen() {
+        for (protectedText in listOf(false, true)) {
+            val (room, _, _) = mamOriginal(
+                SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+            )
+            val account = room.account
+            val service = object : eu.siacs.conversations.services.XmppConnectionService() {
+                init { attachBaseContext(context) }
+            }
+            val connection = eu.siacs.conversations.xmpp.XmppConnection(account, service)
+            account.setXmppConnection(connection)
+            fun field(name: String) = connection.javaClass.getDeclaredField(name).also { it.isAccessible = true }
+            val running = field("runningAttemptGeneration").get(connection) as ThreadLocal<*>
+            @Suppress("UNCHECKED_CAST")
+            val attempt = running as ThreadLocal<Long>
+            field("mThread").set(connection, Thread.currentThread())
+            field("inSmacksSession").setBoolean(connection, true)
+            field("connectionAttemptTerminated").setBoolean(connection, false)
+            field("inboundSmEpoch").set(connection, UUID.randomUUID().toString())
+            field("connectionAttemptGeneration").setLong(connection, 11)
+            attempt.set(11L)
+            val handled = field("stanzasReceived")
+            val handle = connection.javaClass.getDeclaredMethod("handleInboundMessage", Runnable::class.java)
+                .also { it.isAccessible = true }
+            val slot = requireNotNull(connection.inboundMucDeliveryUuid())
+            val incoming = mamReplay(room).also {
+                it.uuid = slot
+                it.serverMsgId = null
+                it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("live-client", null, true) { true })
+            }
+            val registry = registeredRegistry(account.uuid)
+            val store = RuntimeSecureContentStore(context, registry)
+            val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+            val interruption = runCatching {
+                handle.invoke(connection, Runnable {
+                    if (protectedText) repo.publishInitial(incoming)
+                    else assertTrue(databaseBackend.createMessageForMam(incoming))
+                    // Stop between the real SQLite/Store commit and the transport counter increment.
+                    throw eu.siacs.conversations.xmpp.XmppConnection.InboundPersistenceException()
+                })
+            }.exceptionOrNull()
+            assertTrue(interruption is java.lang.reflect.InvocationTargetException)
+            assertTrue(interruption?.cause is eu.siacs.conversations.xmpp.XmppConnection.InboundPersistenceException)
+            assertEquals(0, handled.getInt(connection))
+            databaseBackend.close()
+            databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+            val reopenedStore = RuntimeSecureContentStore(context, registry)
+            val reopenedRepo = SecureMessageTextRepository(
+                DatabaseSecureMessagePayloadCoordinator(reopenedStore, databaseBackend), databaseBackend,
+            )
+            field("connectionAttemptGeneration").setLong(connection, 12)
+            attempt.set(12L)
+            handle.invoke(connection, Runnable {
+                assertEquals(slot, connection.inboundMucDeliveryUuid())
+                val row = databaseBackend.getMessagesByLocalUuids(room, listOf(slot)).single()
+                assertNull(row.roomStanzaId)
+                assertNull(row.serverMsgId)
+                assertTrue(databaseBackend.hasUnresolvedMucIdentity(room, slot))
+                if (protectedText) {
+                    databaseBackend.loadSecureMessagePayloadModes(account.uuid, listOf(row))
+                    assertTrue(reopenedRepo.hydrate(row))
+                }
+                assertEquals("historical", row.body)
+                assertEquals(0, handled.getInt(connection))
+            })
+            assertEquals(1, handled.getInt(connection))
+            assertEquals(1, databaseBackend.getMessagesByLocalUuids(room, listOf(slot)).size)
+            assertFalse(slot == connection.inboundMucDeliveryUuid())
+        }
     }
 
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):

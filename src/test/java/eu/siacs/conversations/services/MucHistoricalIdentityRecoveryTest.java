@@ -23,33 +23,48 @@ import org.robolectric.annotation.Config;
 public class MucHistoricalIdentityRecoveryTest {
     @Test
     public void firstOwnEchoAndVerifiedRenameAcknowledgeTheLocalRow() throws Exception {
-        for (boolean rename : new boolean[]{false, true}) {
-            final var h = new MamTestHarness();
-            h.join();
-            final var options = h.f.room.getMucOptions();
-            final var oldNick = options.getSelf().getFullJid();
-            final Jid from = rename ? Jid.of("room@conference.example/new-nick") : oldNick;
-            if (rename) options.noteServerConfirmedSelfNickChange(oldNick, from);
-            final Message sent = new Message(h.f.room, "locally composed", Message.ENCRYPTION_NONE, Message.STATUS_UNSEND);
-            sent.setCounterpart(oldNick);
-            final var outgoing = new eu.siacs.conversations.generator.MessageGenerator(h.service).generateChat(sent);
-            assertEquals(sent.getWireUuid(), outgoing.getId());
-            h.f.room.add(sent);
-            h.service.rows.put("local", sent);
-            h.service.simulatedCommitted.add(sent.getUuid());
-            final var echo = h.live(10, h.floorTime + 10_000);
-            echo.removeChild(echo.findChild("delay", "urn:xmpp:delay"));
-            echo.setFrom(from);
-            echo.setId(rename ? "rewritten-by-room" : outgoing.getId());
-            if (rename) echo.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", outgoing.getId());
-            echo.findChild("body").setContent("reflected body");
-            h.parser.accept(echo);
-            assertEquals(Message.STATUS_SEND_RECEIVED, sent.getStatus());
-            assertEquals("locally composed", sent.getBody());
-            assertEquals("archive-10", sent.getRoomStanzaId());
-            assertEquals(from, sent.getCounterpart());
-            assertEquals(0, h.service.writes);
+        for (int initialStatus : new int[]{Message.STATUS_UNSEND, Message.STATUS_SEND,
+                Message.STATUS_SEND_RECEIVED, Message.STATUS_SEND_DISPLAYED}) {
+            firstOwnReflection(initialStatus, false, false);
+            firstOwnReflection(initialStatus, true, false);
+            firstOwnReflection(initialStatus, true, true);
         }
+    }
+
+    private void firstOwnReflection(int initialStatus, boolean rename, boolean useOccupant) throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = useOccupant;
+        h.join();
+        final var options = h.f.room.getMucOptions();
+        final var oldNick = options.getSelf().getFullJid();
+        final Jid from = rename ? Jid.of("room@conference.example/new-nick") : oldNick;
+        if (useOccupant) options.getSelf().setOccupantId("confirmed-self");
+        else if (rename) options.noteServerConfirmedSelfNickChange(oldNick, from);
+        final Message sent = new Message(h.f.room, "locally composed", Message.ENCRYPTION_NONE, initialStatus);
+        sent.setCounterpart(oldNick);
+        final var outgoing = new eu.siacs.conversations.generator.MessageGenerator(h.service).generateChat(sent);
+        assertEquals(sent.getWireUuid(), outgoing.getId());
+        h.f.room.add(sent);
+        h.service.rows.put("local", sent);
+        h.service.simulatedCommitted.add(sent.getUuid());
+        final var echo = h.live(10, h.floorTime + 10_000);
+        echo.removeChild(echo.findChild("delay", "urn:xmpp:delay"));
+        echo.setFrom(from);
+        echo.setId(rename ? "rewritten-by-room" : outgoing.getId());
+        if (rename) echo.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", outgoing.getId());
+        if (useOccupant) {
+            final var occupant = new OccupantId();
+            occupant.setAttribute("id", "confirmed-self");
+            echo.addExtension(occupant);
+        }
+        echo.findChild("body").setContent("reflected body");
+        h.parser.accept(echo);
+        assertEquals(initialStatus == Message.STATUS_SEND_DISPLAYED
+                ? Message.STATUS_SEND_DISPLAYED : Message.STATUS_SEND_RECEIVED, sent.getStatus());
+        assertEquals("locally composed", sent.getBody());
+        assertEquals("archive-10", sent.getRoomStanzaId());
+        assertEquals(from, sent.getCounterpart());
+        assertEquals(0, h.service.writes);
     }
 
     @Test
@@ -162,6 +177,27 @@ public class MucHistoricalIdentityRecoveryTest {
         h.finishMessages(0, true, 11, 11);
         assertNull(h.f.room.getMucRecoveryState());
         assertEquals(2, h.service.writes);
+    }
+
+    @Test
+    public void archiveEvidenceCannotBeInventedForAnOriginalLiveDeliveryWithoutSid() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var packet = h.live(10, h.floorTime + 10_000);
+        packet.removeChild(packet.findChild("stanza-id", Namespace.STANZA_IDS));
+        h.parser.accept(packet);
+        final var stored = h.service.rows.get(null);
+        assertNotNull(stored);
+        assertNull(stored.getServerMsgId());
+        assertNull(stored.getRoomStanzaId());
+
+        // The archive now has its own UID and SID, but there is no shared identifier.
+        h.result(0, 10);
+        h.finishMessages(0, true, 10, 10);
+        assertNotNull(h.f.room.getMucRecoveryState());
+        assertNull(stored.getRoomStanzaId());
+        assertEquals(1, h.service.writes);
+        assertFalse(h.service.rows.containsKey("archive-10"));
     }
 
     @Test

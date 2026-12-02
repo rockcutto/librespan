@@ -527,6 +527,12 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
         return false;
     }
 
+    default boolean hasActiveMucRoomObservation(Conversation room, String roomId) {
+        return hasConflictingMucRoomObservation(room, roomId, null);
+    }
+
+    default boolean hasUnresolvedMucIdentity(Conversation room, String uuid) { return false; }
+
     default IncomingMucEditResult acceptIncomingMucEdit(Message target, String clientId, String occupantId,
             SecureMessagePayloadReference expected, SecureMessagePayloadReference replacement,
             java.util.function.BooleanSupplier admission) { return IncomingMucEditResult.RETRYABLE_FAILURE; }

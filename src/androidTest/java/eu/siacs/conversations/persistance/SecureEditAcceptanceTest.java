@@ -101,26 +101,89 @@ public class SecureEditAcceptanceTest {
         assertFalse(accept());
     }
 
-    @Test public void helperUpgrades64WithoutClassifyingExistingRows() {
-        // Reconstruct the two v64 tables in the isolated test database, then reopen through
-        // the actual SQLCipher SQLiteOpenHelper upgrade callback.
-        db.execSQL("DROP TABLE secure_message_edit_receipt");
-        db.execSQL("ALTER TABLE secure_message_payload_reference DROP COLUMN edit_basis");
-        db.execSQL("ALTER TABLE secure_message_payload_publication DROP COLUMN edit_intent");
+    @Test public void helperUpgrades64WithoutClassifyingExistingRows() throws Exception {
+        upgradeLargeHistory(64);
+    }
+
+    @Test public void helperUpgrades65WithoutClassifyingExistingRows() throws Exception {
+        upgradeLargeHistory(65);
+    }
+
+    private void upgradeLargeHistory(int previousVersion) throws Exception {
+        final int currentVersion = db.getVersion();
+        final String checkpoint = new org.json.JSONObject()
+                .put("muc_recovery_anchor", new org.json.JSONObject()
+                        .put("account", "a").put("room", "r@example").put("time", 1).put("id", "anchor")
+                        .put("progress", new org.json.JSONObject().put("after", "checkpoint").put("floor", 0)
+                                .put("namespace", "urn:xmpp:mam:2").put("pages", 5)).toString())
+                .toString();
+        db.execSQL("UPDATE conversations SET attributes=? WHERE uuid='room'", new Object[]{checkpoint});
+        db.execSQL("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<100000)"
+                + " INSERT INTO messages(uuid,conversationUuid,status,type,body,encryption,remoteMsgId,"
+                + "serverMsgId,counterpart,edited,read,reactions)"
+                + " SELECT 'legacy-'||n,'room',0,0,'legacy body',0,'client','legacy-server',"
+                + "'r@example/nick','[]',1,'[]' FROM seq");
+
+        if (previousVersion < 65) {
+            db.execSQL("DROP TABLE secure_message_edit_receipt");
+            db.execSQL("ALTER TABLE secure_message_payload_reference DROP COLUMN edit_basis");
+            db.execSQL("ALTER TABLE secure_message_payload_publication DROP COLUMN edit_intent");
+        }
         db.execSQL("DROP INDEX muc_own_reflection_sm_slot");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucOwnReflectionSmSlot");
         db.execSQL("DROP INDEX muc_observed_room_id");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucIdentityUnresolved");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucObservedRoomId");
-        db.setVersion(64);
+        db.setVersion(previousVersion);
+
+        // Roll back the migration at the same transaction boundary used by SQLiteOpenHelper.
+        db.beginTransaction();
+        try {
+            backend.onUpgrade(db, previousVersion, currentVersion);
+            assertEquals("1", scalar("SELECT COUNT(*) FROM pragma_table_info('messages')"
+                    + " WHERE name='mucOwnReflectionSmSlot'"));
+        } finally {
+            db.endTransaction();
+        }
+        assertEquals(previousVersion, db.getVersion());
+        assertEquals("0", scalar("SELECT COUNT(*) FROM pragma_table_info('messages')"
+                + " WHERE name='mucOwnReflectionSmSlot'"));
+
+        backend.close();
+        final long started = android.os.SystemClock.elapsedRealtime();
+        open();
+        android.util.Log.i("LibreSpanMigrationTest", "renew history from schema " + previousVersion
+                + " with 100001 rows, elapsed_ms=" + (android.os.SystemClock.elapsedRealtime() - started));
+        assertEquals(currentVersion, db.getVersion());
+        assertEquals("100001", scalar("SELECT COUNT(*) FROM messages"));
+        assertEquals("100000", scalar("SELECT COUNT(*) FROM messages WHERE serverMsgId='legacy-server'"
+                + " AND body='legacy body' AND mucIdentityUnresolved=0 AND mucObservedRoomId IS NULL"
+                + " AND mucOwnReflectionSmSlot IS NULL"));
+        assertEquals(checkpoint, scalar("SELECT attributes FROM conversations WHERE uuid='room'"));
+        assertEquals("[]", scalar("SELECT edited FROM messages WHERE uuid='m'"));
+        assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
+        assertEquals(previousVersion >= 65, backend.getSecureMessagePayloadPublications().get(0).getHasEditIntent());
+        assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference WHERE message_uuid='m'"));
+        assertEquals("protected", scalar("SELECT mode FROM secure_message_payload_mode WHERE message_uuid='m'"));
+        assertEquals("STORE_COMMITTED", scalar("SELECT phase FROM secure_message_payload_publication WHERE message_uuid='m'"));
+        assertEquals(previousVersion < 65 ? null : "original",
+                scalar("SELECT edit_basis FROM secure_message_payload_reference WHERE message_uuid='m'"));
+        assertEquals(previousVersion < 65 ? null : edit.encode(),
+                scalar("SELECT edit_intent FROM secure_message_payload_publication WHERE message_uuid='m'"));
+        assertEquals("2", scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index'"
+                + " AND name IN ('muc_own_reflection_sm_slot','muc_observed_room_id')"));
+        db.execSQL("UPDATE messages SET mucOwnReflectionSmSlot='slot' WHERE uuid='legacy-1'");
+        try {
+            db.execSQL("UPDATE messages SET mucOwnReflectionSmSlot='slot' WHERE uuid='legacy-2'");
+            fail("Two rows in the same room must not own one slot");
+        } catch (android.database.sqlite.SQLiteConstraintException expected) {
+            assertEquals("1", scalar("SELECT COUNT(*) FROM messages WHERE mucOwnReflectionSmSlot='slot'"));
+        }
         backend.close();
         open();
-        assertEquals(67, db.getVersion());
-        assertNull(scalar("SELECT mucOwnReflectionSmSlot FROM messages"));
-        assertNull(scalar("SELECT edit_basis FROM secure_message_payload_reference"));
-        assertNull(scalar("SELECT edit_intent FROM secure_message_payload_publication"));
-        assertOld();
-        assertFalse(backend.getSecureMessagePayloadPublications().get(0).getHasEditIntent());
+        assertEquals(currentVersion, db.getVersion());
+        assertEquals("100001", scalar("SELECT COUNT(*) FROM messages"));
+        assertEquals(checkpoint, scalar("SELECT attributes FROM conversations WHERE uuid='room'"));
     }
 
     @Test public void typedIntentRemainsVisibleToReadAndRepairExclusion() {

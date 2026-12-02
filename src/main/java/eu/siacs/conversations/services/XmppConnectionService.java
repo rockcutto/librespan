@@ -11575,6 +11575,11 @@ public class XmppConnectionService extends Service {
             }
             final boolean hasInternet = hasInternetConnection();
             if (account.isConnectionEnabled() && hasInternet) {
+                final long persistenceRetryDelay = connection.getInboundPersistenceRetryDelayMillis();
+                if (persistenceRetryDelay > 0L) {
+                    scheduleWakeUpCall(persistenceRetryDelay, account.getUuid().hashCode());
+                    return;
+                }
                 // Covers Push timeout, normal ping, network recovery and manual reconnect.
                 // A vault failure must not create a tight OFFLINE/reconnect loop.
                 final long vaultRetryDelay = connection.getOmemoVaultRetryDelayMillis();

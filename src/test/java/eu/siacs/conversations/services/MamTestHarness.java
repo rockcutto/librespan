@@ -94,7 +94,9 @@ final class MamTestHarness {
                 if (candidates.size() != 1 || !service.simulatedCommitted.contains(sent.getUuid())) return false;
                 final Message row = candidates.get(0);
                 if (row.isCarbon() || row.isDeleted() || row.isModerated() || row.isRetracted() || row.edited()
-                        || row.getStatus() != Message.STATUS_UNSEND && row.getStatus() != Message.STATUS_SEND
+                        || !Message.canAcknowledgeOwnMucReflection(row.getStatus())
+                        || service.ownReflectionReceipts.containsValue(row)
+                        || (roomId == null && slot == null && row.getStatus() >= Message.STATUS_SEND_RECEIVED)
                         || !Objects.equals(row.getCounterpart(), sent.getCounterpart())
                         || row.getRoomStanzaId() != null && !row.getRoomStanzaId().equals(roomId)
                         || row.getServerMsgId() != null && !row.getServerMsgId().equals(roomId)

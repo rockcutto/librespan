@@ -1334,6 +1334,32 @@ public class XmppConnection implements Runnable {
     public static final class InboundPersistenceException extends RuntimeException {}
 
     private volatile String inboundSmEpoch;
+    private static final long MAX_INBOUND_PERSISTENCE_RETRY_MS = 60_000L;
+    private volatile long inboundPersistenceRetryAt;
+    private long inboundPersistenceDelay;
+    private volatile String failedInboundSlot;
+
+    private synchronized void deferInboundPersistenceRetry(String slot) {
+        if (!ownsInboundMessage()) return;
+        final long now = SystemClock.elapsedRealtime();
+        if (now - inboundPersistenceRetryAt > 600_000L) inboundPersistenceDelay = 0;
+        inboundPersistenceDelay = Math.min(MAX_INBOUND_PERSISTENCE_RETRY_MS,
+                Math.max(2_000L, inboundPersistenceDelay * 2));
+        failedInboundSlot = slot;
+        inboundPersistenceRetryAt = now + inboundPersistenceDelay;
+    }
+
+    private synchronized void clearInboundPersistenceRetry(String slot) {
+        if (slot != null && slot.equals(failedInboundSlot) && ownsInboundMessage()) {
+            failedInboundSlot = null;
+            inboundPersistenceRetryAt = 0;
+            inboundPersistenceDelay = 0;
+        }
+    }
+
+    public long getInboundPersistenceRetryDelayMillis() {
+        return Math.max(0L, inboundPersistenceRetryAt - SystemClock.elapsedRealtime());
+    }
 
     /** Local delivery slot survives a stream resume. Never persist the server's resume token. */
     public synchronized String inboundMucDeliveryUuid() {
@@ -1799,13 +1825,19 @@ public class XmppConnection implements Runnable {
         // In particular, do not count a message whose Signal session failed to persist.
         // A thrown failure leaves the pre-message SM counter intact for stream resume.
         OmemoSessionWriteGuard.beginInbound(account.getUuid(), this::ownsInboundMessage);
+        final String failedSlot = failedInboundSlot;
+        final String retrySlot = failedSlot == null ? null : inboundMucDeliveryUuid();
         boolean completed = false;
         try {
             handler.run();
             completed = true;
+        } catch (InboundPersistenceException unavailable) {
+            deferInboundPersistenceRetry(inboundMucDeliveryUuid());
+            throw unavailable;
         } finally {
             OmemoSessionWriteGuard.finishInbound(completed && ownsInboundMessage());
         }
+        clearInboundPersistenceRetry(retrySlot);
         markInboundMessageHandled();
     }
 

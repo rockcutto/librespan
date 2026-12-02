@@ -69,21 +69,33 @@ public final class MamDiagnostics {
             };
         }
 
+        private IdentityClassification classification(String proof) {
+            return "NONE".equals(proof) ? IdentityClassification.UNRESOLVED : classification();
+        }
+
         String proof(MamArchiveIdentity.RoomId wire, MamArchiveIdentity.Selection candidates) {
             return switch (classification()) {
-                case DISTINCT -> "UNEQUAL_ROOM_STANZA_IDS";
+                case DISTINCT -> wire != null && wire.id() != null && candidates != null
+                        && candidates.matches().contains(MamArchiveIdentity.Match.DISTINCT_ROOM)
+                        ? "UNEQUAL_ROOM_STANZA_IDS" : "NONE";
                 case UNRESOLVED -> "NONE";
                 case SAME -> {
                     if (candidates == null || candidates.row() == null) yield "NONE";
                     final var match = candidates.matches();
+                    if (candidates.collision() != MamArchiveIdentity.Collision.NONE) {
+                        yield wire != null && wire.id() != null && wire.id().equals(candidates.row().getRoomStanzaId())
+                                ? "ROOM_STANZA_ID" : "NONE";
+                    }
                     if (match.contains(MamArchiveIdentity.Match.LEGACY_ROOM) && match.size() == 1) {
-                        yield "LEGACY_SERVER_ROOM_MATCH";
+                        yield wire != null && wire.id() != null ? "LEGACY_SERVER_ROOM_MATCH" : "NONE";
                     }
                     if (match.contains(MamArchiveIdentity.Match.ROOM)
                             || match.contains(MamArchiveIdentity.Match.ARCHIVE_AND_ROOM)) {
-                        yield wire.id() == null ? "MAM2_UID_TO_ROOM_STANZA_ID" : "ROOM_STANZA_ID";
+                        if (wire != null && wire.id() != null) yield "ROOM_STANZA_ID";
+                        if (match.contains(MamArchiveIdentity.Match.ARCHIVE_AND_ROOM)) yield "ARCHIVE_UID_TO_SERVER_ID";
+                        yield wire != null && wire.permitsArchiveUid() ? "MAM2_UID_TO_ROOM_STANZA_ID" : "NONE";
                     }
-                    yield "ARCHIVE_UID_TO_SERVER_ID";
+                    yield match.contains(MamArchiveIdentity.Match.ARCHIVE) ? "ARCHIVE_UID_TO_SERVER_ID" : "NONE";
                 }
             };
         }
@@ -170,13 +182,16 @@ public final class MamDiagnostics {
 
         void archiveIdentity(long attempt, MessageArchiveService.Version version, MamArchiveIdentity.RoomId wire,
                 MamArchiveIdentity.Selection candidates, ArchiveIdentityOutcome outcome) {
-            log("event=ARCHIVE_IDENTITY io=" + attempt + " mam=" + version + " room_id=" + wire.status()
-                    + " raw=" + wire.raw() + " room_issuer=" + wire.roomIssuer() + " sid_support=" + wire.advertised()
+            final String proof = outcome.proof(wire, candidates);
+            log("event=ARCHIVE_IDENTITY io=" + attempt + " mam=" + version
+                    + (wire == null ? " room_id=ABSENT raw=0 room_issuer=0 sid_support=false"
+                        : " room_id=" + wire.status() + " raw=" + wire.raw()
+                            + " room_issuer=" + wire.roomIssuer() + " sid_support=" + wire.advertised())
                     + (candidates == null ? "" : " candidates=" + candidates.matches().size()
                         + " saturated=" + (candidates.collision() == MamArchiveIdentity.Collision.SATURATED)
                         + " matches=" + candidates.matches() + " collision=" + candidates.collision()
                         + " archive_claimed_elsewhere=" + candidates.archiveClaimedElsewhere())
-                    + " classification=" + outcome.classification() + " proof=" + outcome.proof(wire, candidates)
+                    + " classification=" + outcome.classification(proof) + " proof=" + proof
                     + " incoming_uid_scope=ROOM_ARCHIVE local_server_scope=ARCHIVE_OR_STANZA"
                     + " room_stanza_scope=ROOM_ISSUER outcome=" + outcome);
         }

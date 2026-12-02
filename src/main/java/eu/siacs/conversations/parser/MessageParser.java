@@ -1327,41 +1327,46 @@ public class MessageParser extends AbstractParser
                         }
                     }
                 }
-                if (currentSelf || verifiedRenameEcho) {
+                final String reflectedOccupant = occupant == null ? null : mucOptions.acceptedOccupantId(occupant.getId());
+                final boolean verifiedSelfOccupant = reflectedOccupant != null && mucOptions.isSelf(reflectedOccupant);
+                if (currentSelf || verifiedRenameEcho || verifiedSelfOccupant) {
                     status = Message.STATUS_SEND_RECEIVED;
                     isCarbon = true; // not really carbon but received from another resource
                     final String reflectedRoomId = MamArchiveIdentity.inspect(packet, conversation.getJid().asBareJid(),
                             mucOptions.hasFeature(Namespace.STANZA_IDS)).id();
                     final Message sent = remoteMsgId == null ? null : conversation.findSentMessageWithUuid(remoteMsgId);
-                    final String reflectedOccupant = occupant == null ? null : mucOptions.acceptedOccupantId(occupant.getId());
                     if (mucOptions.online() && sent != null && !sent.isCarbon() && !sent.isPrivateMessage()
-                            && (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
+                            && Message.canAcknowledgeOwnMucReflection(sent.getStatus())
                             && sent.getCounterpart() != null
-                            && (sent.getCounterpart().equals(counterpart) || verifiedRenameEcho)
+                            && (sent.getCounterpart().equals(counterpart) || verifiedRenameEcho || verifiedSelfOccupant)
                             && replacementId == null && !hasMessageCorrection
                             && !isForwarded && !packet.hasChild("delay", "urn:xmpp:delay")
                             && sent.getWireUuid().equals(remoteMsgId)
                             && (originId != null || Objects.equals(remoteMsgId, packet.getId()))
-                            && (occupant == null || sent.getOccupantId() == null || sent.getOccupantId().equals(occupant.getId()))
-                            && mXmppConnectionService.isMamMessagePersisted(sent)
-                            && mXmppConnectionService.databaseBackend.acknowledgeOwnMucReflection(
-                                    conversation, sent, counterpart, reflectedRoomId, reflectedOccupant,
-                                    reflectedRoomId == null ? account.getXmppConnection().inboundMucDeliveryUuid() : null,
-                                    ownsInboundStream)) {
-                        synchronized (sent) {
-                            if (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
-                                sent.setStatus(status);
-                            sent.setCounterpart(counterpart);
-                            if (reflectedOccupant != null) sent.setOccupantId(reflectedOccupant);
-                            if (reflectedRoomId != null) {
-                                sent.setRoomStanzaId(reflectedRoomId);
-                                sent.setServerMsgId(reflectedRoomId);
-                            }
+                            && !sent.isDeleted() && !sent.isModerated() && !sent.isRetracted()
+                            && (occupant == null || sent.getOccupantId() == null || sent.getOccupantId().equals(occupant.getId()))) {
+                        if (!ownsInboundStream.getAsBoolean() || !mXmppConnectionService.isMamMessagePersisted(sent)) {
+                            throw new XmppConnection.InboundPersistenceException();
                         }
-                        conversation.markTimelineChanged();
-                        mXmppConnectionService.updateConversationUi();
-                        mamOutcome(mamResult, true);
-                        return;
+                        if (mXmppConnectionService.databaseBackend.acknowledgeOwnMucReflection(
+                                conversation, sent, counterpart, reflectedRoomId, reflectedOccupant,
+                                reflectedRoomId == null ? account.getXmppConnection().inboundMucDeliveryUuid() : null,
+                                ownsInboundStream)) {
+                            synchronized (sent) {
+                                if (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
+                                    sent.setStatus(status);
+                                sent.setCounterpart(counterpart);
+                                if (reflectedOccupant != null) sent.setOccupantId(reflectedOccupant);
+                                if (reflectedRoomId != null) {
+                                    sent.setRoomStanzaId(reflectedRoomId);
+                                    sent.setServerMsgId(reflectedRoomId);
+                                }
+                            }
+                            conversation.markTimelineChanged();
+                            mXmppConnectionService.updateConversationUi();
+                            mamOutcome(mamResult, true);
+                            return;
+                        }
                     }
                     // Without a confirmed target the reflection follows the same original-message
                     // identity checks as a delivery from another device.
@@ -1974,14 +1979,11 @@ public class MessageParser extends AbstractParser
                     final String archiveId = message.getServerMsgId();
                     final Message exact;
                     final String roomId;
+                    final boolean archiveUidLookup = historicalIdentity && wireRoomId == null
+                            && historicalRoomId.permitsArchiveUid()
+                            && query.version == MessageArchiveService.Version.MAM_2
+                            && conversation.getMucOptions().hasFeature(query.version.namespace);
                     if (historicalIdentity) {
-                        if (database.hasConflictingMucRoomObservation(conversation, archiveId, wireRoomId)) {
-                            mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_ROOM_CONFLICT);
-                            return;
-                        }
-                        final boolean archiveUidLookup = wireRoomId == null && historicalRoomId.permitsArchiveUid()
-                                && query.version == MessageArchiveService.Version.MAM_2
-                                && conversation.getMucOptions().hasFeature(query.version.namespace);
                         final String lookupRoomId = archiveUidLookup ? archiveId : wireRoomId;
                         final var candidates = database.getHistoricalMamIdentityCandidates(conversation, archiveId, lookupRoomId);
                         historicalSelection = MamArchiveIdentity.select(candidates, archiveId, lookupRoomId, wireRoomId != null);
@@ -2006,8 +2008,24 @@ public class MessageParser extends AbstractParser
                         roomId = wireRoomId;
                     }
 
+                    final boolean provenRoomOwner = exact != null && roomId != null
+                            && roomId.equals(exact.getRoomStanzaId());
+                    final String observedRoom = roomId != null ? roomId
+                            : archiveUidLookup && (exact == null || Strings.isNullOrEmpty(exact.getRoomStanzaId()))
+                                ? archiveId : null;
+                    // An active dispute needs independent archive evidence in addition to the SID.
+                    // A retired observation can never establish ownership of an otherwise unclaimed SID.
+                    final boolean independentArchiveMatch = provenRoomOwner
+                            && !archiveId.equals(observedRoom) && archiveId.equals(exact.getServerMsgId());
+                    if (historicalIdentity && observedRoom != null
+                            && database.hasConflictingMucRoomObservation(conversation, observedRoom, null)
+                            && (!provenRoomOwner || (!independentArchiveMatch
+                                && database.hasActiveMucRoomObservation(conversation, observedRoom)))) {
+                        mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_ROOM_CONFLICT);
+                        return;
+                    }
                     if (exact != null) {
-                        if (database.hasUnresolvedMucPeer(conversation, exact, message.getRemoteMsgId(), packet.getId(),
+                        if (!provenRoomOwner && database.hasUnresolvedMucPeer(conversation, exact, message.getRemoteMsgId(), packet.getId(),
                                 conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()))) {
                             mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY);
                             return;
@@ -2099,7 +2117,12 @@ public class MessageParser extends AbstractParser
                                 && !duplicate.isDeleted() && !duplicate.isModerated() && !duplicate.isRetracted()
                                 && message.getRoomStanzaId() != null
                                 && (Strings.isNullOrEmpty(duplicate.getServerMsgId())
-                                    || Strings.isNullOrEmpty(duplicate.getRoomStanzaId()));
+                                    || Strings.isNullOrEmpty(duplicate.getRoomStanzaId())
+                                    || (message.getRoomStanzaId().equals(duplicate.getRoomStanzaId())
+                                        && !mXmppConnectionService.databaseBackend.hasActiveMucRoomObservation(
+                                            conversation, message.getRoomStanzaId())
+                                        && mXmppConnectionService.databaseBackend.hasUnresolvedMucIdentity(
+                                            conversation, duplicate.getUuid())));
                         if (canLink && !persistHistoricalIdentity(conversation, duplicate, message)) {
                             query.observeArchiveIdentity(historicalRoomId, historicalSelection,
                                     MamDiagnostics.ArchiveIdentityOutcome.LINK_REJECTED);

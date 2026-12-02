@@ -78,6 +78,11 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     public static final int STATUS_SEND_RECEIVED = 7;
     public static final int STATUS_SEND_DISPLAYED = 8;
 
+    public static boolean canAcknowledgeOwnMucReflection(int status) {
+        return status == STATUS_UNSEND || status == STATUS_SEND
+                || status == STATUS_SEND_RECEIVED || status == STATUS_SEND_DISPLAYED;
+    }
+
     public static final int ENCRYPTION_NONE = 0;
     public static final int ENCRYPTION_PGP = 1;
     public static final int ENCRYPTION_OTR = 2;

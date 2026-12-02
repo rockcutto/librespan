@@ -1570,7 +1570,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         public synchronized void observeArchiveIdentity(MamArchiveIdentity.RoomId wire,
                 MamArchiveIdentity.Selection candidates, MamDiagnostics.ArchiveIdentityOutcome outcome) {
             if (!eu.siacs.conversations.BuildConfig.DEBUG || !isHistoricalMucRecovery()) return;
-            final String kind = wire.status().name() + '/' + outcome
+            final String kind = (wire == null ? "NO_WIRE" : wire.status().name()) + '/' + outcome
                     + (candidates == null ? "" : "/" + candidates.collision() + candidates.matches());
             if (archiveIdentityEvents.add(kind)) recovery.trace.archiveIdentity(ioAttempt, version, wire, candidates, outcome);
         }

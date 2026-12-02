@@ -87,6 +87,36 @@ public class OmemoVaultFailureBoundaryTest {
         assertNotEquals(slot, connection.inboundMucDeliveryUuid());
     }
 
+    @Test public void persistentInboundFailuresBackOffWithoutConsumingTheSlot() throws Exception {
+        field("inboundSmEpoch").set(connection, java.util.UUID.randomUUID().toString());
+        final String slot = connection.inboundMucDeliveryUuid();
+        for (long expected : new long[]{2_000, 4_000, 8_000, 16_000, 32_000, 60_000, 60_000}) {
+            assertThrows(XmppConnection.InboundPersistenceException.class, () ->
+                    connection.handleInboundMessage(() -> { throw new XmppConnection.InboundPersistenceException(); }));
+            assertEquals(expected, connection.getInboundPersistenceRetryDelayMillis());
+            assertEquals(slot, connection.inboundMucDeliveryUuid());
+            assertEquals(3, handled());
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(expected));
+        }
+        final long previousDeadline = field("inboundPersistenceRetryAt").getLong(connection);
+        assertThrows(XmppConnection.InboundPersistenceException.class, () ->
+                connection.handleInboundMessage(() -> {
+                    try {
+                        field("connectionAttemptGeneration").setLong(connection, 8L);
+                    } catch (Exception error) {
+                        throw new AssertionError(error);
+                    }
+                    throw new XmppConnection.InboundPersistenceException();
+                }));
+        assertEquals(previousDeadline, field("inboundPersistenceRetryAt").getLong(connection));
+        assertEquals(3, handled());
+        ((ThreadLocal<Long>) field("runningAttemptGeneration").get(connection)).set(8L);
+        connection.handleInboundMessage(() -> assertEquals(slot, connection.inboundMucDeliveryUuid()));
+        assertEquals(4, handled());
+        assertEquals(0, connection.getInboundPersistenceRetryDelayMillis());
+        assertEquals(0, field("inboundPersistenceDelay").getLong(connection));
+    }
+
     @Test public void supersededHandlerCannotAdvanceNewAttemptCounter() throws Exception {
         connection.handleInboundMessage(() -> {
             try { field("connectionAttemptGeneration").setLong(connection, 8L); }
