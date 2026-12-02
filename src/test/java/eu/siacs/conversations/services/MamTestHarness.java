@@ -83,6 +83,21 @@ final class MamTestHarness {
                 service.updates++;
                 return !service.failMessageUpdate;
             }
+            @Override public DeferredMamArchive findDeferredMamArchive(Conversation room, String uid) {
+                return service.deferred.get(uid);
+            }
+            @Override public int countUnavailableDeferredMamArchive(Conversation room) {
+                return (int) service.deferred.values().stream().filter(DeferredMamArchive::unresolved).count();
+            }
+            @Override public boolean resolveDeferredMamArchive(Conversation room, String uid, DeferredMamArchive deferred,
+                    Message peer, String verifiedRoomId, String stanzaId, String occupantId, boolean same,
+                    java.util.function.BooleanSupplier admission) {
+                if (!admission.getAsBoolean() || !same || !peer.getUuid().equals(deferred.peerUuid())
+                        || !verifiedRoomId.equals(peer.getRoomStanzaId()) || peer.isDeleted()
+                        || peer.isModerated() || peer.isRetracted()) return false;
+                service.deferred.put(uid, new DeferredMamArchive(deferred.message(), deferred.peerUuid(), false));
+                return true;
+            }
             @Override public Message getOwnMucReflectionBySmSlot(Conversation room, String slot) {
                 final Message row = service.ownReflectionReceipts.get(slot);
                 return row != null && room.getUuid().equals(row.getConversationUuid()) ? row : null;
@@ -271,6 +286,33 @@ final class MamTestHarness {
     }
     static class RecordingService extends TestService {
         final Map<String, Message> rows = new LinkedHashMap<>();
+        final Map<String, eu.siacs.conversations.persistance.DatabaseBackend.DeferredMamArchive> deferred = new HashMap<>();
+        boolean deferredScsAvailable;
+        boolean deferredPrivacyAllowed = true;
+        @Override public java.util.function.BooleanSupplier deferredMamAdmission(Message message,
+                java.util.function.BooleanSupplier ownsStream) {
+            return () -> deferredPrivacyAllowed && ownsStream.getAsBoolean();
+        }
+        @Override public boolean persistDeferredMamArchive(Message message, java.util.function.BooleanSupplier admission,
+                Consumer<MamDiagnostics.Reason> failure) {
+            if (!deferredScsAvailable) {
+                // Older fixtures model the fail-closed result, without configuring a durable Store.
+                failure.accept(MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY);
+                return false;
+            }
+            if (!admission.getAsBoolean() || !persistIncomingMessage(message, failure)) return false;
+            final var proof = message.getHistoricalDistinctInsert();
+            message.setServerMsgId(null);
+            deferred.put(proof.deferredArchiveUid(), new eu.siacs.conversations.persistance.DatabaseBackend.DeferredMamArchive(
+                    message, proof.deferredPeerUuid(), true));
+            return true;
+        }
+        @Override public boolean verifyDeferredMamArchive(Message replay, Message stored,
+                java.util.function.BooleanSupplier admission, boolean retry) {
+            return admission.getAsBoolean() && isMamMessagePersisted(stored);
+        }
+        @Override public void retireMatchedDeferredMamArchive(Conversation room, String uuid,
+                java.util.function.BooleanSupplier admission) {}
         final Set<String> simulatedCommitted = new HashSet<>();
         final Map<String, Boolean> readAtInsert = new LinkedHashMap<>();
         final Map<String, eu.siacs.conversations.persistance.DatabaseBackend.Moderation> moderations =

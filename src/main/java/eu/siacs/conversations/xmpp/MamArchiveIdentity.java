@@ -53,7 +53,12 @@ public final class MamArchiveIdentity {
 
     /** The client IDs scope candidate discovery. Only an explicit room ID can exclude a candidate. */
     public record DistinctInsert(String alternateClientId, String acceptedOccupantId, boolean live,
-                                 java.util.function.BooleanSupplier admission) {
+                                 java.util.function.BooleanSupplier admission, String deferredArchiveUid,
+                                 String deferredPeerUuid) {
+        public DistinctInsert(String alternateClientId, String acceptedOccupantId, boolean live,
+                              java.util.function.BooleanSupplier admission) {
+            this(alternateClientId, acceptedOccupantId, live, admission, null, null);
+        }
         public DistinctInsert(String alternateClientId, String acceptedOccupantId) {
             this(alternateClientId, acceptedOccupantId, false, () -> true);
         }
@@ -135,12 +140,13 @@ public final class MamArchiveIdentity {
     }
 
     private static Match match(Message row, String archive, String room) {
-        final boolean sameArchive = archive.equals(row.getServerMsgId());
+        final boolean sameArchive = !row.hasVerifiedMamArchiveUid() && archive.equals(row.getServerMsgId());
         if (room != null && room.equals(row.getRoomStanzaId())) {
             return sameArchive ? Match.ARCHIVE_AND_ROOM : Match.ROOM;
         }
         if (sameArchive) return Match.ARCHIVE;
-        if (room != null && Strings.isNullOrEmpty(row.getRoomStanzaId()) && room.equals(row.getServerMsgId())) {
+        if (room != null && !row.hasVerifiedMamArchiveUid()
+                && Strings.isNullOrEmpty(row.getRoomStanzaId()) && room.equals(row.getServerMsgId())) {
             return Match.LEGACY_ROOM;
         }
         return Match.NONE;

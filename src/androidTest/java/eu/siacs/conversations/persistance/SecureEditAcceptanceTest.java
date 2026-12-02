@@ -1,5 +1,7 @@
 package eu.siacs.conversations.persistance;
 
+import eu.siacs.conversations.entities.Message;
+
 import static org.junit.Assert.*;
 
 import android.content.Context;
@@ -129,6 +131,9 @@ public class SecureEditAcceptanceTest {
             db.execSQL("ALTER TABLE secure_message_payload_reference DROP COLUMN edit_basis");
             db.execSQL("ALTER TABLE secure_message_payload_publication DROP COLUMN edit_intent");
         }
+        db.execSQL("DROP INDEX muc_deferred_archive_uid");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucDeferredArchiveUid");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucDeferredArchivePeer");
         db.execSQL("DROP INDEX muc_own_reflection_sm_slot");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucOwnReflectionSmSlot");
         db.execSQL("DROP INDEX muc_observed_room_id");
@@ -158,7 +163,7 @@ public class SecureEditAcceptanceTest {
         assertEquals("100001", scalar("SELECT COUNT(*) FROM messages"));
         assertEquals("100000", scalar("SELECT COUNT(*) FROM messages WHERE serverMsgId='legacy-server'"
                 + " AND body='legacy body' AND mucIdentityUnresolved=0 AND mucObservedRoomId IS NULL"
-                + " AND mucOwnReflectionSmSlot IS NULL"));
+                + " AND mucOwnReflectionSmSlot IS NULL AND mucDeferredArchiveUid IS NULL AND mucDeferredArchivePeer IS NULL"));
         assertEquals(checkpoint, scalar("SELECT attributes FROM conversations WHERE uuid='room'"));
         assertEquals("[]", scalar("SELECT edited FROM messages WHERE uuid='m'"));
         assertEquals("0", scalar("SELECT COUNT(*) FROM secure_message_edit_receipt"));
@@ -170,8 +175,8 @@ public class SecureEditAcceptanceTest {
                 scalar("SELECT edit_basis FROM secure_message_payload_reference WHERE message_uuid='m'"));
         assertEquals(previousVersion < 65 ? null : edit.encode(),
                 scalar("SELECT edit_intent FROM secure_message_payload_publication WHERE message_uuid='m'"));
-        assertEquals("2", scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index'"
-                + " AND name IN ('muc_own_reflection_sm_slot','muc_observed_room_id')"));
+        assertEquals("3", scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='index'"
+                + " AND name IN ('muc_own_reflection_sm_slot','muc_observed_room_id','muc_deferred_archive_uid')"));
         db.execSQL("UPDATE messages SET mucOwnReflectionSmSlot='slot' WHERE uuid='legacy-1'");
         try {
             db.execSQL("UPDATE messages SET mucOwnReflectionSmSlot='slot' WHERE uuid='legacy-2'");

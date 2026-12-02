@@ -116,6 +116,17 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     public static final String MEDIA_GROUP_ID = "mediaGroupId";
     public static final String SERVER_MSG_ID = "serverMsgId";
     public static final String ROOM_STANZA_ID = "roomStanzaId";
+    public static final String DEFERRED_ARCHIVE_UID = "mucDeferredArchiveUid";
+    public static final String DEFERRED_ARCHIVE_PEER = "mucDeferredArchivePeer";
+    private String deferredArchivePeer;
+    private boolean verifiedMamArchiveUid;
+    private transient String deferredArchiveReplayUid;
+
+    public boolean isDeferredArchiveHidden() { return deferredArchivePeer != null; }
+    public boolean hasVerifiedMamArchiveUid() { return verifiedMamArchiveUid; }
+    public String getDeferredArchiveReplayUid() { return deferredArchiveReplayUid; }
+    public void setDeferredArchiveReplayUid(String uid) { deferredArchiveReplayUid = uid; }
+
     public static final String MODERATED = "moderated";
     public static final String MODERATION_REASON = "moderationReason";
     public static final String MODERATED_BY = "moderatedBy";
@@ -367,6 +378,10 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
           );
         message.mediaGroupId = cursor.getString(cursor.getColumnIndexOrThrow(MEDIA_GROUP_ID));
         message.roomStanzaId = cursor.getString(cursor.getColumnIndexOrThrow(ROOM_STANZA_ID));
+        final int deferred = cursor.getColumnIndex(DEFERRED_ARCHIVE_PEER);
+        if (deferred >= 0) message.deferredArchivePeer = cursor.getString(deferred);
+        final int typedArchive = cursor.getColumnIndex(DEFERRED_ARCHIVE_UID);
+        message.verifiedMamArchiveUid = typedArchive >= 0 && !cursor.isNull(typedArchive);
         message.moderated = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATED)) != 0;
         message.moderationReason = cursor.getString(cursor.getColumnIndexOrThrow(MODERATION_REASON));
         message.moderatedBy = cursor.getString(cursor.getColumnIndexOrThrow(MODERATED_BY));
@@ -606,7 +621,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public synchronized String getBody() {
-        if (moderated || retracted) return "";
+        if (moderated || retracted || isDeferredArchiveHidden()) return "";
         if (secureMessagePayloadMode != null) {
             final String verified = getVerifiedProtectedBodyOrNull();
             return verified == null ? "" : verified;

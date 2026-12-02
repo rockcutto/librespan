@@ -1062,6 +1062,78 @@ public class XmppConnectionService extends Service {
         }
     }
 
+    public java.util.function.BooleanSupplier deferredMamAdmission(Message message,
+            java.util.function.BooleanSupplier ownsStream) {
+        final long privacy = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+        return () -> ownsStream.getAsBoolean() && isSecureContentAccountAvailableForMutation(message)
+                && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(privacy);
+    }
+
+    public boolean persistDeferredMamArchive(Message message, java.util.function.BooleanSupplier admission,
+            java.util.function.Consumer<MamDiagnostics.Reason> failure) {
+        if (!isProtectedTextCandidate(message) || !admission.getAsBoolean()) return false;
+        try {
+            return persistIncomingMamMessage(message, failure) && admission.getAsBoolean();
+        } finally {
+            final var repository = getSecureMessageTextRepository();
+            if (repository != null) repository.invalidate(
+                    message.getConversation().getAccount().getUuid(), message.getUuid());
+        }
+    }
+
+    public boolean verifyDeferredMamArchive(Message replay, Message stored,
+            java.util.function.BooleanSupplier admission, boolean retry) {
+        if (!admission.getAsBoolean() || !mamSecureStorageAvailable()) return false;
+        final var repository = getSecureMessageTextRepository();
+        if (repository == null) return false;
+        synchronized (repository) {
+            try {
+                databaseBackend.loadSecureMessagePayloadModes(stored.getConversation().getAccount().getUuid(), List.of(stored));
+                if (stored.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED) {
+                    return repository.hydrate(stored) && admission.getAsBoolean();
+                }
+                return retry && repository.retryInitialFromMam(replay, stored.getUuid(), null, admission) == null
+                        && admission.getAsBoolean();
+            } catch (IOException | RuntimeException unavailable) {
+                return false;
+            } finally {
+                repository.invalidate(stored.getConversation().getAccount().getUuid(), stored.getUuid());
+                stored.clearVerifiedProtectedBody();
+            }
+        }
+    }
+
+    public void retireMatchedDeferredMamArchive(Conversation room, String uuid,
+            java.util.function.BooleanSupplier admission) {
+        if (!admission.getAsBoolean()) return;
+        try {
+            final var coordinator = getSecureMessagePayloadCoordinator();
+            if (coordinator != null) coordinator.retire(room.getAccount().getUuid(), uuid);
+        } catch (RuntimeException unavailable) {
+            // The receipt stays hidden. The ordinary Store retirement journal handles interruption.
+            Log.w(Config.LOGTAG, "deferred archive retirement pending");
+        }
+    }
+
+    public void presentResolvedDeferredMamArchive(Conversation room, String uuid,
+            java.util.function.BooleanSupplier admission) {
+        if (!admission.getAsBoolean() || room.findMessageWithUuid(uuid) != null) return;
+        final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
+        if (rows.size() != 1) return;
+        final Message row = rows.get(0);
+        try {
+            final var repository = getSecureMessageTextRepository();
+            databaseBackend.loadSecureMessagePayloadModes(room.getAccount().getUuid(), rows);
+            if (repository != null && !row.isDeleted() && !row.isModerated() && !row.isRetracted()
+                    && repository.hydrate(row) && admission.getAsBoolean()) {
+                room.addMucCatchupMessage(row);
+            }
+        } catch (IOException | RuntimeException ignored) {
+            // The committed row is loaded through ordinary history after the Store recovers.
+            row.clearVerifiedProtectedBody();
+        }
+    }
+
     public MamDiagnostics.Reason retryMamProtectedOriginal(Message replay, Message duplicate) {
         return retryProtectedMucOriginal(replay, duplicate, null, () -> true);
     }
@@ -8434,6 +8506,15 @@ public class XmppConnectionService extends Service {
     }
 
     public enum MucHistoryRecoveryState { NONE, SYNCING, INCOMPLETE }
+    public enum MucArchiveCoverage { UNCOVERED, COVERED_WITH_UNRESOLVED, COVERED_CONSISTENT }
+
+    public MucArchiveCoverage getMucArchiveCoverage(Conversation room) {
+        if (room == null || !isRootMucConversation(room) || !confirmedRootMembership(room.getMucOptions())
+                || mucRecoveryStart(room) != null || room.getMucReconnectGap() != null)
+            return MucArchiveCoverage.UNCOVERED;
+        return room.hasUnavailableDeferredMamArchive() ? MucArchiveCoverage.COVERED_WITH_UNRESOLVED
+                : MucArchiveCoverage.COVERED_CONSISTENT;
+    }
 
     public MucHistoryRecoveryState getMucHistoryRecoveryState(Conversation room) {
         if (room == null || !isRootMucConversation(room) || !confirmedRootMembership(room.getMucOptions()))
@@ -8441,7 +8522,7 @@ public class XmppConnectionService extends Service {
         synchronized (pendingMucCatchups) {
             if (pendingMucCatchups.containsKey(room) || dispatchedMucCatchups.containsKey(room))
                 return MucHistoryRecoveryState.SYNCING;
-            return mucRecoveryStart(room) == null
+            return mucRecoveryStart(room) == null && !room.hasUnavailableDeferredMamArchive()
                     ? MucHistoryRecoveryState.NONE : MucHistoryRecoveryState.INCOMPLETE;
         }
     }

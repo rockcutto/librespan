@@ -533,6 +533,13 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     default boolean hasUnresolvedMucIdentity(Conversation room, String uuid) { return false; }
 
+    record DeferredMamArchive(Message message, String peerUuid, boolean unresolved) {}
+    default DeferredMamArchive findDeferredMamArchive(Conversation room, String archiveUid) { return null; }
+    default int countUnavailableDeferredMamArchive(Conversation room) { return 0; }
+    default boolean resolveDeferredMamArchive(Conversation room, String uid, DeferredMamArchive deferred,
+            Message peer, String verifiedRoomId, String clientId, String occupantId, boolean same,
+            java.util.function.BooleanSupplier admission) { return false; }
+
     /** The wire SID has already been checked against the room issuer and its advertised support. */
     default Message findVerifiedLiveMucOwner(Conversation room, Message incoming) {
         final String roomId = incoming.getRoomStanzaId();

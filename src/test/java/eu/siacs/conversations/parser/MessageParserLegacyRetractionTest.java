@@ -19,15 +19,13 @@ public class MessageParserLegacyRetractionTest {
     }
 
     @Test
-    public void trustedMucMamResultIdSuppressesKnownModeratedReplay() {
-        org.junit.Assert.assertTrue(
-                MessageParser.shouldSuppressTrustedMucMamReplay("room-id", true));
-        org.junit.Assert.assertFalse(
-                MessageParser.shouldSuppressTrustedMucMamReplay("room-id", false));
-        org.junit.Assert.assertFalse(
-                MessageParser.shouldSuppressTrustedMucMamReplay(null, true));
-        org.junit.Assert.assertFalse(
-                MessageParser.shouldSuppressTrustedMucMamReplay("", true));
+    public void moderationDispositionRequiresARoomStanzaIdEvenWithADurableMarker() {
+        assertEquals(RoomStanzaIdentityDisposition.NONE,
+                MessageParser.classifyRoomStanzaIdentity(null, true, false));
+        assertEquals(RoomStanzaIdentityDisposition.NONE,
+                MessageParser.classifyRoomStanzaIdentity("", true, false));
+        assertEquals(RoomStanzaIdentityDisposition.SUPPRESS_MODERATED_REPLAY,
+                MessageParser.classifyRoomStanzaIdentity("room-id", true, false));
     }
 
     @Test

@@ -7,6 +7,10 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import eu.siacs.conversations.entities.Account
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
+import eu.siacs.conversations.entities.ServiceDiscoveryResult
+import eu.siacs.conversations.parser.MessageParser
+import eu.siacs.conversations.services.MessageArchiveService
+import eu.siacs.conversations.services.XmppConnectionService
 import eu.siacs.conversations.services.MamDiagnostics.Reason
 import eu.siacs.conversations.storage.secure.DatabaseSecureMessagePayloadCoordinator
 import eu.siacs.conversations.storage.secure.MessagePayloadClassification
@@ -22,10 +26,18 @@ import eu.siacs.conversations.storage.secure.SecureMessagePayloadRetirementPhase
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadRetirementRecord
 import eu.siacs.conversations.storage.secure.SecureOutgoingTextPayloadContext
 import eu.siacs.conversations.storage.secure.SecureMessageTextRepository
+import eu.siacs.conversations.xml.Namespace
 import eu.siacs.conversations.xmpp.Jid
 import eu.siacs.conversations.xmpp.MamArchiveIdentity
+import eu.siacs.conversations.xmpp.XmppConnection
+import eu.siacs.conversations.xmpp.mam.MamReference
+import im.conversations.android.xmpp.model.forward.Forwarded
+import im.conversations.android.xmpp.model.stanza.Iq
+import im.conversations.android.xmpp.model.stanza.Message as MessageStanza
 import java.io.IOException
+import java.time.Instant
 import java.util.UUID
+import java.util.function.Consumer
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -885,6 +897,160 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
             assertEquals(1, databaseBackend.getMessagesByLocalUuids(room, listOf(slot)).size)
             assertFalse(slot == connection.inboundMucDeliveryUuid())
         }
+    }
+
+    @Test
+    fun deferredArchiveReplaysThroughParserAfterSqlCipherReopenBeforeAndAfterDistinct() {
+        val (room, peer, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val registry = registeredRegistry(account)
+        val store = RuntimeSecureContentStore(context, registry)
+        publishStoreObject(store, account, peer.uuid, journal.contentId, "historical".toByteArray())
+        val repo = SecureMessageTextRepository(DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend)
+        val db = databaseBackend.writableDatabase
+        db.execSQL("UPDATE messages SET remoteMsgId='shared-client' WHERE uuid=?", arrayOf(peer.uuid))
+        assertNull(repo.retryInitialFromMam(mamReplay(room).also { it.remoteMsgId = "shared-client" }, peer.uuid))
+        val peerRef = requireNotNull(databaseBackend.findSecureMessagePayloadReference(account, peer.uuid))
+
+        fun deferredMessage() = mamReplay(room, "independent archived text").also {
+            it.remoteMsgId = "shared-client"
+            it.serverMsgId = "verified-uid"
+            it.markRead()
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert(
+                "shared-client", null, false, { true }, "verified-uid", peer.uuid,
+            ))
+        }
+        val archived = deferredMessage()
+        assertFalse(databaseBackend.createMessageForMam(archived)) // Cannot write a plaintext fallback.
+        val ref = repo.publishInitial(archived)
+        assertFalse(databaseBackend.createProtectedTextMessage(deferredMessage(), account))
+        assertEquals(1, db.update(Conversation.TABLENAME, room.contentValues, "uuid=?", arrayOf(room.uuid)))
+
+        val local = databaseBackend.getMessagesByLocalUuids(room, listOf(peer.uuid)).single()
+        assertTrue(databaseBackend.linkHistoricalMamIdentity(room, local, "archive", "peer-sid"))
+        val reopenedRoom = replayDeferredArchiveAfterReopen(room, registry)
+
+        val held = requireNotNull(databaseBackend.findDeferredMamArchive(reopenedRoom, "verified-uid"))
+        assertEquals(archived.uuid, held.message().uuid)
+        assertEquals(peer.uuid, held.peerUuid())
+        assertTrue(held.unresolved())
+        assertTrue(held.message().isRead)
+        assertTrue(held.message().isDeferredArchiveHidden)
+        assertNull(held.message().serverMsgId)
+        assertNull(held.message().roomStanzaId)
+        assertEquals("", held.message().body)
+        assertNull(databaseBackend.findDeferredMamArchive(reopenedRoom, "archive"))
+        assertEquals(1, databaseBackend.countUnavailableDeferredMamArchive(reopenedRoom))
+        assertTrue(databaseBackend.getMessagesByLocalUuids(reopenedRoom, listOf(archived.uuid)).isEmpty())
+        assertTrue(databaseBackend.getMessages(reopenedRoom, 50).none { it.uuid == archived.uuid })
+        assertEquals(ref, databaseBackend.findSecureMessagePayloadReference(account, archived.uuid))
+        assertEquals(peerRef, databaseBackend.findSecureMessagePayloadReference(account, peer.uuid))
+
+        val original = databaseBackend.getMessagesByLocalUuids(reopenedRoom, listOf(peer.uuid)).single()
+        assertEquals("peer-sid", original.roomStanzaId)
+        assertFalse(databaseBackend.resolveDeferredMamArchive(reopenedRoom, "verified-uid", held, original,
+            "archive-sid", "shared-client", null, false) { false })
+        assertTrue(databaseBackend.hasUnresolvedMucIdentity(reopenedRoom, original.uuid))
+        // Each policy independently blocks publication, even after an authoritative SID arrives.
+        for (flag in listOf("deleted", "moderated", "retracted")) {
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(peer.uuid))
+            assertFalse(databaseBackend.resolveDeferredMamArchive(reopenedRoom, "verified-uid", held, original,
+                "archive-sid", "shared-client", null, false) { true })
+            assertEquals(1, databaseBackend.countUnavailableDeferredMamArchive(reopenedRoom))
+            assertTrue(databaseBackend.getMessages(reopenedRoom, 50).none { it.uuid == archived.uuid })
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=0 WHERE uuid=?", arrayOf(peer.uuid))
+        }
+        assertTrue(databaseBackend.resolveDeferredMamArchive(reopenedRoom, "verified-uid", held, original,
+            "archive-sid", "shared-client", null, false) { true })
+        assertFalse(databaseBackend.hasUnresolvedMucIdentity(reopenedRoom, original.uuid))
+        assertEquals(0, databaseBackend.countUnavailableDeferredMamArchive(reopenedRoom))
+        val resolved = databaseBackend.getMessages(reopenedRoom, 50).single { it.uuid == archived.uuid }
+        assertEquals("archive-sid", resolved.roomStanzaId)
+        assertNull(resolved.serverMsgId)
+        assertTrue(resolved.hasVerifiedMamArchiveUid())
+        assertTrue(resolved.isRead)
+        assertTrue(databaseBackend.getHistoricalMamIdentityCandidates(reopenedRoom, "verified-uid", null).isEmpty())
+        assertEquals(archived.uuid, databaseBackend.getHistoricalMamIdentityCandidates(
+            reopenedRoom, "other-uid", "archive-sid",
+        ).single().uuid)
+
+        val secondReopen = replayDeferredArchiveAfterReopen(reopenedRoom, registry)
+        val repeated = requireNotNull(databaseBackend.findDeferredMamArchive(secondReopen, "verified-uid"))
+        assertFalse(repeated.unresolved())
+        assertNull(repeated.peerUuid())
+        assertNull(repeated.message().serverMsgId)
+        assertEquals("archive-sid", repeated.message().roomStanzaId)
+        assertEquals(archived.uuid, repeated.message().uuid)
+        assertTrue(repeated.message().isRead)
+        assertEquals(ref, databaseBackend.findSecureMessagePayloadReference(account, archived.uuid))
+        assertEquals(peerRef, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+    }
+
+    private fun replayDeferredArchiveAfterReopen(
+        originalRoom: Conversation,
+        registry: SecureContentAccountRegistry,
+    ): Conversation {
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        val room = requireNotNull(databaseBackend.findConversation(originalRoom.uuid))
+        val account = originalRoom.account
+        room.account = account
+        account.setStatus(Account.State.ONLINE)
+        val namespace = MessageArchiveService.Version.MAM_2.namespace
+        val capabilities = Iq(Iq.Type.RESULT)
+        val disco = capabilities.addChild("query", Namespace.DISCO_INFO)
+        disco.addChild("feature").setAttribute("var", namespace)
+        disco.addChild("feature").setAttribute("var", Namespace.STANZA_IDS)
+        room.mucOptions.updateConfiguration(ServiceDiscoveryResult(capabilities))
+        room.mucOptions.setOnline()
+        val store = RuntimeSecureContentStore(context, registry)
+        val reopenedRepo = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        var request: Iq? = null
+        val service = object : XmppConnectionService() {
+            init { attachBaseContext(this@SecureMessagePayloadDatabaseInstrumentationTest.context) }
+            override fun findAccountByUuid(uuid: String): Account? = account.takeIf { it.uuid == uuid }
+            override fun getSecureMessageTextRepository() = reopenedRepo
+            override fun getAutomaticMessageDeletionDate() = 0L
+            override fun sendIqPacket(owner: Account, packet: Iq, callback: Consumer<Iq>) {
+                request = packet
+            }
+        }
+        service.databaseBackend = databaseBackend
+        service.conversations.add(room)
+        account.setXmppConnection(XmppConnection(account, service))
+        val query = requireNotNull(service.messageArchiveService.query(room, MamReference(0L), 0L, false))
+        val queryId = requireNotNull(request).findChild("query", namespace).getAttribute("queryid")
+        assertEquals(query.queryId, queryId)
+
+        val envelope = MessageStanza().also {
+            it.setFrom(room.jid.asBareJid())
+            it.setTo(account.jid)
+        }
+        val result = envelope.addChild("result", namespace).setAttribute("queryid", queryId)
+            .setAttribute("id", "verified-uid")
+        val forwarded = Forwarded()
+        result.addChild(forwarded)
+        forwarded.addChild("delay", "urn:xmpp:delay").setAttribute("stamp", Instant.now().toString())
+        forwarded.addChild(MessageStanza().also {
+            it.setFrom(room.jid.withResource("peer"))
+            it.setTo(account.jid)
+            it.setAttribute("type", "groupchat")
+            it.setId("shared-client")
+            it.setBody("independent archived text")
+        })
+        MessageParser(service, account).accept(envelope)
+        assertEquals(1, query.actualInThisQuery)
+        assertTrue(query.persistence.finishPage())
+        databaseBackend.readableDatabase.rawQuery("SELECT COUNT(*) FROM messages WHERE conversationUuid=?",
+            arrayOf(room.uuid)).use {
+            assertTrue(it.moveToFirst())
+            assertEquals(2, it.getInt(0))
+        }
+        return room
     }
 
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):

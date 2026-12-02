@@ -809,6 +809,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             final boolean blockedByGap = complete && !query.recovery.reconnectGap
                     && query.conversation.getMucReconnectGap() != null;
             final var reason = blockedByGap ? MamDiagnostics.Reason.OLDER_RANGE_COVERED : query.reportReason();
+            query.traceDeferredArchive(false, complete && locallyDurable && !blockedByGap);
             query.recovery.trace.stop(reason, complete && locallyDurable && !blockedByGap,
                     blockedByGap || reason == query.diagnosticReason || query.diagnosticReason == MamDiagnostics.Reason.ERROR
                             ? null : query.diagnosticReason);
@@ -1324,6 +1325,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 if (progress != null) page.traceMucQueryResult(true);
                 recovery.trace.page(reason, page.pageResultCount, progress == null
                         ? recovery.progress.pages() + (page.pageResultCount == 0 ? 0 : 1) : progress.pages());
+                page.traceDeferredArchive(true, progress == null && page.conversation.getMucReconnectGap() == null);
                 if (progress == null) {
                     finishTerminalQuery(page, false, true);
                     return;
@@ -1745,6 +1747,22 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
         public int getVisibleInThisQuery() {
             return visibleInThisQuery;
+        }
+
+        private int deferredStored;
+        private int deferredReplayed;
+        private int deferredResolved;
+
+        public synchronized void noteDeferredArchive(boolean replay, boolean resolved) {
+            if (replay) deferredReplayed++;
+            else deferredStored++;
+            if (resolved) deferredResolved++;
+        }
+
+        private synchronized void traceDeferredArchive(boolean checkpointed, boolean covered) {
+            if (recovery == null) return;
+            recovery.trace.deferredArchive(deferredStored, deferredReplayed, deferredResolved,
+                    conversation.getUnavailableDeferredMamArchiveCount(), checkpointed, covered);
         }
 
         public void noteStoredMessage() {

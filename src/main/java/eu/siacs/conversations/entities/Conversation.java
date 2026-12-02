@@ -1882,6 +1882,11 @@ public class Conversation extends AbstractEntity
     }
 
     /** Both attributes come from the same immutable root. */
+    private volatile int unavailableDeferredMamArchive;
+    public boolean hasUnavailableDeferredMamArchive() { return unavailableDeferredMamArchive != 0; }
+    public int getUnavailableDeferredMamArchiveCount() { return unavailableDeferredMamArchive; }
+    public void setUnavailableDeferredMamArchive(int unavailable) { unavailableDeferredMamArchive = unavailable; }
+
     public MucRecoveryState getMucRecoveryState() {
         return readMucRecoveryState(ATTRIBUTE_MUC_RECOVERY_ANCHOR);
     }

@@ -209,6 +209,15 @@ public final class MamDiagnostics {
                         ? " local_room=UNPROVEN server_id_provenance=AMBIGUOUS client_match=false" : ""));
         }
 
+        void deferredArchive(int stored, int replayed, int resolved, int unavailable,
+                boolean checkpointed, boolean covered) {
+            if (stored == 0 && replayed == 0 && resolved == 0 && unavailable == 0) return;
+            log("event=DEFERRED_ARCHIVE stored_unresolved=" + stored + " replayed=" + replayed
+                    + " resolved=" + resolved + " display_unavailable=" + unavailable
+                    + " checkpointed=" + checkpointed + " archive_coverage=" + (covered ? "COVERED" : "UNCOVERED")
+                    + " identity_consistency=" + (unavailable != 0 ? "UNRESOLVED" : "CONSISTENT"));
+        }
+
         void historicalIdentity(long attempt, HistoricalIdentity facts) {
             log("event=HISTORICAL_IDENTITY io=" + attempt + " issue=" + facts.issue()
                     + " in_archive=" + facts.incomingArchive() + " in_room=" + facts.incomingRoom()

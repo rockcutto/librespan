@@ -41,6 +41,97 @@ public class MucArchiveIdentityCollisionTest {
     }
 
     @Test
+    public void manualAndOrdinaryMamFailClosedOnAmbiguousDispositionsEvenOutsideGroupchat() throws Exception {
+        for (boolean manual : new boolean[]{true, false}) {
+            for (boolean moderated : new boolean[]{true, false}) {
+                for (String type : new String[]{"groupchat", "chat"}) {
+                    final var h = new MamTestHarness();
+                    h.join();
+                    h.finish(0, true, null, null);
+                    assertNull(h.f.room.getMucRecoveryState());
+                    final var query = startOlderQuery(h, manual);
+                    if (moderated) {
+                        h.service.moderations.put("archive-10",
+                                new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(null, null, h.floorTime));
+                    } else {
+                        h.service.retractions.add("archive-10");
+                    }
+                    final var packet = replay(h, 1, 10, "archive-10", false);
+                    inner(packet).setAttribute("type", type);
+                    h.parser.accept(packet);
+
+                    assertFalse(query.persistence.canFallback());
+                    assertEquals(0, query.getActualInThisQuery());
+                    assertEquals(0, h.service.writes);
+                    assertEquals(0, h.f.room.countMessages());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void manualMamAcceptsAProvenDispositionAndPreservesAnIndependentReplay() throws Exception {
+        for (boolean explicitSid : new boolean[]{true, false}) {
+            final var h = new MamTestHarness();
+            h.join();
+            h.finish(0, true, null, null);
+            final var stored = live(h, 10);
+            // The marker points to a room SID previously obtained from the live stanza.
+            h.service.retractions.add("archive-10");
+            h.service.moderations.put("unrelated-archive-uid",
+                    new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(null, null, h.floorTime));
+            final var query = startOlderQuery(h, true);
+            h.parser.accept(replay(h, 1, 10, "archive-10", explicitSid));
+            assertTrue(query.persistence.canFallback());
+            assertEquals(1, query.getActualInThisQuery());
+            assertEquals(1, h.service.writes);
+            assertEquals("archive-10", stored.getRoomStanzaId());
+
+            // Here the incoming, independently verified SID differs from the UID tombstone.
+            h.parser.accept(replay(h, 1, 11, "unrelated-archive-uid", true));
+            final Message independent = h.service.rows.get("unrelated-archive-uid");
+            assertNotNull(independent);
+            assertEquals("archive-11", independent.getRoomStanzaId());
+            assertFalse(independent.isModerated());
+            assertTrue(query.persistence.finishPage());
+        }
+    }
+
+    @Test
+    public void localLegacyServerIdDoesNotProveTheRoomTombstone() throws Exception {
+        for (boolean legacyCopiedByModeration : new boolean[]{true, false}) {
+            final var h = new MamTestHarness();
+            h.join();
+            h.finish(0, true, null, null);
+            final var stored = live(h, 10);
+            if (legacyCopiedByModeration) {
+                stored.markModerated(null, null, h.floorTime);
+                h.service.moderations.put("archive-10",
+                        new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(null, null, h.floorTime));
+            } else {
+                stored.setRoomStanzaId(null);
+                h.service.retractions.add("archive-10");
+            }
+            final var query = startOlderQuery(h, true);
+            h.parser.accept(replay(h, 1, 10, "archive-10", false));
+            assertFalse(query.persistence.finishPage());
+            assertEquals(1, h.service.writes);
+            assertEquals(legacyCopiedByModeration ? "archive-10" : null, stored.getRoomStanzaId());
+            assertFalse(stored.isRetracted());
+        }
+    }
+
+    private static MessageArchiveService.Query startOlderQuery(MamTestHarness h, boolean manual) {
+        final var archive = h.service.getMessageArchiveService();
+        final long end = h.floorTime + 40_000;
+        final var query = manual ? archive.queryHistoryPage(h.f.room, end, true, null)
+                : archive.query(h.f.room, new eu.siacs.conversations.xmpp.mam.MamReference(0), end, false);
+        assertSame(query, h.query(1));
+        if (manual) assertEquals(MessageArchiveService.MucHistoryPurpose.MANUAL_PAGE, query.getMucHistoryPurpose());
+        return query;
+    }
+
+    @Test
     public void differentUidWithoutRoomProofPreservesConfirmedCursorForReusedClientId() throws Exception {
         final var h = new MamTestHarness();
         h.join();
