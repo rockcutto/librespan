@@ -180,6 +180,7 @@ public class Conversation extends AbstractEntity
     public static final String ATTRIBUTE_PINNED_ON_TOP = "pinned_on_top";
     public static final String ATTRIBUTE_MUC_EXPLICITLY_LEFT = "muc_explicitly_left";
     private static final String ATTRIBUTE_MUC_RECOVERY_ANCHOR = "muc_recovery_anchor";
+    private static final String ATTRIBUTE_MUC_DEFERRED_HISTORY = "muc_deferred_history";
     private static final String ATTRIBUTE_MUC_RECONNECT_GAP = "muc_reconnect_gap";
     static final String ATTRIBUTE_MUC_PASSWORD = "muc_password";
     static final String ATTRIBUTE_MEMBERS_ONLY = "members_only";
@@ -1414,10 +1415,19 @@ public class Conversation extends AbstractEntity
         private final String anchor;
         private final MucRecoveryState recovery;
         private final MucRecoveryState requiredOlder;
+        private final DeferredHistoryChange deferredHistory;
+        private java.util.function.BooleanSupplier admission = () -> true;
+
+        public AttributeWrite requireAdmission(java.util.function.BooleanSupplier check) {
+            admission = check;
+            return this;
+        }
+
+        public boolean isAdmitted() { return admission.getAsBoolean(); }
 
         private AttributeWrite(ContentValues row, JSONObject previous, JSONObject current,
                                boolean anchorWrite, String anchor, MucRecoveryState recovery,
-                               MucRecoveryState requiredOlder) {
+                               MucRecoveryState requiredOlder, DeferredHistoryChange deferredHistory) {
             this.row = row;
             this.previous = previous;
             this.current = current;
@@ -1425,6 +1435,7 @@ public class Conversation extends AbstractEntity
             this.anchor = anchor;
             this.recovery = recovery;
             this.requiredOlder = requiredOlder;
+            this.deferredHistory = deferredHistory;
         }
 
         public boolean needsAttributes() {
@@ -1441,6 +1452,7 @@ public class Conversation extends AbstractEntity
 
         /** Null rejects a checked write whose durable anchor has changed under another owner. */
         public String merge(String stored) throws JSONException {
+            if (!isAdmitted()) return null;
             JSONObject disk = Strings.isNullOrEmpty(stored) ? new JSONObject() : new JSONObject(stored);
             if (anchorWrite && !Objects.equals(
                     disk.optString(ATTRIBUTE_MUC_RECOVERY_ANCHOR, null),
@@ -1449,6 +1461,10 @@ public class Conversation extends AbstractEntity
             }
             if (recovery != null) {
                 if (!recovery.matches(disk) || (requiredOlder != null && !requiredOlder.matches(disk))) return null;
+                if (deferredHistory != null) {
+                    if (!deferredHistory.matches(disk)) return null;
+                    disk.put(ATTRIBUTE_MUC_DEFERRED_HISTORY, deferredHistory.next());
+                }
                 disk.put(recovery.attribute(), anchor);
                 return serializeAttributes(disk);
             }
@@ -1465,7 +1481,8 @@ public class Conversation extends AbstractEntity
         }
 
         private void mergeKey(JSONObject disk, String key) throws JSONException {
-            if (ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key) || ATTRIBUTE_MUC_RECONNECT_GAP.equals(key)) return;
+            if (ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key) || ATTRIBUTE_MUC_RECONNECT_GAP.equals(key)
+                    || ATTRIBUTE_MUC_DEFERRED_HISTORY.equals(key)) return;
             // A detached owner or account cleanup may have superseded the captured base.
             Object before = previous.opt(key);
             Object found = disk.opt(key);
@@ -1494,6 +1511,12 @@ public class Conversation extends AbstractEntity
     private boolean persistAttributes(Predicate<AttributeWrite> writer,
                                       boolean anchorWrite, String anchor, MucRecoveryState expected,
                                       MucRecoveryState requiredOlder) {
+        return persistAttributes(writer, anchorWrite, anchor, expected, requiredOlder, null);
+    }
+
+    private boolean persistAttributes(Predicate<AttributeWrite> writer,
+                                      boolean anchorWrite, String anchor, MucRecoveryState expected,
+                                      MucRecoveryState requiredOlder, DeferredHistoryChange deferredHistory) {
         long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_WAIT);
         synchronized (persistenceLock) {
             UiPerformanceDiagnostics.end(wait);
@@ -1501,11 +1524,13 @@ public class Conversation extends AbstractEntity
             try {
                 JSONObject snapshot = attributes;
                 if ((expected != null && !expected.matches(snapshot))
-                        || (requiredOlder != null && !requiredOlder.matches(snapshot))) return false;
+                        || (requiredOlder != null && !requiredOlder.matches(snapshot))
+                        || (deferredHistory != null && !deferredHistory.matches(snapshot))) return false;
                 AttributeWrite write = new AttributeWrite(rowValues(), persistedAttributes, snapshot,
-                        anchorWrite, anchor, expected, requiredOlder);
+                        anchorWrite, anchor, expected, requiredOlder, deferredHistory);
                 if (!writer.test(write)) return false;
                 if (expected == null) persistedAttributes = snapshot;
+                if (deferredHistory != null) setAttribute(ATTRIBUTE_MUC_DEFERRED_HISTORY, deferredHistory.next());
                 if (anchorWrite) setAttribute(expected == null ? ATTRIBUTE_MUC_RECOVERY_ANCHOR : expected.attribute(), anchor);
                 return true;
             } finally {
@@ -1881,11 +1906,116 @@ public class Conversation extends AbstractEntity
         return state == null ? null : state.anchor();
     }
 
-    /** Both attributes come from the same immutable root. */
-    private volatile int unavailableDeferredMamArchive;
-    public boolean hasUnavailableDeferredMamArchive() { return unavailableDeferredMamArchive != 0; }
-    public int getUnavailableDeferredMamArchiveCount() { return unavailableDeferredMamArchive; }
-    public void setUnavailableDeferredMamArchive(int unavailable) { unavailableDeferredMamArchive = unavailable; }
+    public record DeferredMamStats(int count, long newest) {}
+    private volatile DeferredMamStats unavailableDeferredMamArchive = new DeferredMamStats(0, 0);
+    public boolean hasUnavailableDeferredMamArchive() { return unavailableDeferredMamArchive.count() != 0; }
+    public boolean hasUnavailableDeferredMamArchiveSince(long floor) {
+        final var stats = unavailableDeferredMamArchive;
+        return stats.count() != 0 && stats.newest() >= floor;
+    }
+    public int getUnavailableDeferredMamArchiveCount() { return unavailableDeferredMamArchive.count(); }
+    public void setUnavailableDeferredMamArchive(DeferredMamStats stats) { unavailableDeferredMamArchive = stats; }
+
+    /** The interval is half-open. Its RSM cursor is scoped to the same MUC archive and version. */
+    public record MucDeferredHistory(long start, long end, String namespace, String after, String clear, String origin) {
+        public MucDeferredHistory(long start, long end, String namespace, String after, String clear) {
+            this(start, end, namespace, after, clear, after);
+        }
+    }
+
+    private record DeferredHistoryChange(String before, String next) {
+        boolean matches(JSONObject snapshot) {
+            return Objects.equals(before, snapshot.optString(ATTRIBUTE_MUC_DEFERRED_HISTORY, null));
+        }
+    }
+
+    public List<MucDeferredHistory> getMucDeferredHistory() {
+        return readMucDeferredHistory(attributes);
+    }
+
+    private List<MucDeferredHistory> readMucDeferredHistory(JSONObject snapshot) {
+        final var result = new ArrayList<MucDeferredHistory>();
+        final String encoded = snapshot.optString(ATTRIBUTE_MUC_DEFERRED_HISTORY, null);
+        if (encoded == null || account == null || mode != MODE_MULTI || nextCounterpart != null) return result;
+        final String clear = snapshot.optString(ATTRIBUTE_LAST_CLEAR_HISTORY, null);
+        try {
+            final var owner = new JSONObject(encoded);
+            if (!account.getUuid().equals(owner.getString("account"))
+                    || !contactJid.asBareJid().toString().equals(owner.getString("room"))) return result;
+            final var ranges = owner.getJSONArray("ranges");
+            for (int i = 0; i < ranges.length(); i++) {
+                final var range = ranges.getJSONObject(i);
+                if (!Objects.equals(clear, range.optString("clear", null))) continue;
+                final long start = range.getLong("start");
+                final long end = range.getLong("end");
+                final String after = range.optString("after", null);
+                if (start < 0 || end <= start || (after != null && (after.isBlank() || after.length() > 1024))) continue;
+                result.add(new MucDeferredHistory(start, end, range.getString("namespace"), after, clear,
+                        range.optString("origin", null)));
+            }
+        } catch (JSONException invalid) {
+            return new ArrayList<>();
+        }
+        return result;
+    }
+
+    private String encodeMucDeferredHistory(List<MucDeferredHistory> ranges) {
+        if (ranges.isEmpty()) return null;
+        final var encoded = new org.json.JSONArray();
+        try {
+            for (final var range : ranges) {
+                final var value = new JSONObject();
+                value.put("start", range.start());
+                value.put("end", range.end());
+                value.put("namespace", range.namespace());
+                value.put("after", range.after());
+                value.put("clear", range.clear());
+                value.put("origin", range.origin());
+                encoded.put(value);
+            }
+            return new JSONObject().put("account", account.getUuid())
+                    .put("room", contactJid.asBareJid().toString()).put("ranges", encoded).toString();
+        } catch (JSONException invalid) {
+            throw new IllegalStateException("Cannot encode deferred MUC history", invalid);
+        }
+    }
+
+    private DeferredHistoryChange appendDeferredHistory(MucDeferredHistory skipped) {
+        if (skipped == null) return null;
+        final JSONObject snapshot = attributes;
+        final var ranges = readMucDeferredHistory(snapshot);
+        final int index = java.util.stream.IntStream.range(0, ranges.size()).filter(i -> {
+            final var range = ranges.get(i);
+            return range.namespace().equals(skipped.namespace())
+                    && (range.end() == skipped.start()
+                        || range.start() == skipped.start() && Objects.equals(range.origin(), skipped.origin()));
+        }).findFirst().orElse(-1);
+        if (index >= 0) {
+            final var range = ranges.get(index);
+            if (range.end() >= skipped.end()) return null;
+            ranges.set(index, new MucDeferredHistory(range.start(), skipped.end(), range.namespace(), range.after(),
+                    range.clear(), range.origin()));
+        } else {
+            ranges.add(skipped);
+        }
+        return new DeferredHistoryChange(snapshot.optString(ATTRIBUTE_MUC_DEFERRED_HISTORY, null),
+                encodeMucDeferredHistory(ranges));
+    }
+
+    public boolean advanceMucDeferredHistory(MucDeferredHistory expected, String namespace, String after, boolean complete,
+            Predicate<AttributeWrite> writer) {
+        final JSONObject snapshot = attributes;
+        final var ranges = readMucDeferredHistory(snapshot);
+        final int index = ranges.indexOf(expected);
+        if (index < 0 || (!complete && (Strings.isNullOrEmpty(after)
+                || after.length() > 1024 || after.equals(expected.after())))) return false;
+        if (complete) ranges.remove(index);
+        else ranges.set(index, new MucDeferredHistory(expected.start(), expected.end(), namespace, after,
+                expected.clear(), expected.origin()));
+        final var guard = new MucRecoveryState(snapshot.optString(ATTRIBUTE_MUC_DEFERRED_HISTORY, null),
+                expected.clear(), null, null, ATTRIBUTE_MUC_DEFERRED_HISTORY);
+        return persistAttributes(writer, true, encodeMucDeferredHistory(ranges), guard);
+    }
 
     public MucRecoveryState getMucRecoveryState() {
         return readMucRecoveryState(ATTRIBUTE_MUC_RECOVERY_ANCHOR);
@@ -1935,14 +2065,18 @@ public class Conversation extends AbstractEntity
                 final String after = progress.optString("after", null);
                 if (after != null && (after.isBlank() || after.length() > 1024)) return null;
                 return new MucRecoveryProgress(after, progress.optBoolean("recent"),
-                        Math.max(0, progress.getLong("pages")));
+                        Math.max(0, progress.getLong("pages")), Math.max(0, progress.optLong("deferredUntil", 0)));
             } catch (JSONException invalid) {
                 return null;
             }
         }
     }
 
-    public record MucRecoveryProgress(String after, boolean recent, long pages) {}
+    public record MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil) {
+        public MucRecoveryProgress(String after, boolean recent, long pages) {
+            this(after, recent, pages, 0);
+        }
+    }
 
     // Gap creation is a checked write on an existing room. It never rewrites the older marker.
     public boolean persistMucReconnectGap(MucRecoveryState older, MamReference start,
@@ -1954,6 +2088,11 @@ public class Conversation extends AbstractEntity
 
     public boolean persistMucRecoveryProgress(MucRecoveryState expected, long floor, String namespace,
             MucRecoveryProgress progress, Predicate<AttributeWrite> writer) {
+        return persistMucRecoveryProgress(expected, floor, namespace, progress, null, writer);
+    }
+
+    public boolean persistMucRecoveryProgress(MucRecoveryState expected, long floor, String namespace,
+            MucRecoveryProgress progress, MucDeferredHistory skipped, Predicate<AttributeWrite> writer) {
         final String replacement;
         try {
             final JSONObject value = new JSONObject(encodeMucRecoveryAnchor(expected.anchor()));
@@ -1964,16 +2103,21 @@ public class Conversation extends AbstractEntity
             data.put("floor", floor);
             data.put("clear", expected.clear());
             data.put("namespace", namespace);
+            if (progress.deferredUntil() > 0) data.put("deferredUntil", progress.deferredUntil());
             value.put("progress", data);
             replacement = value.toString();
         } catch (JSONException invalid) {
             throw new IllegalStateException("Cannot encode MUC recovery progress", invalid);
         }
-        return persistAttributes(writer, true, replacement, expected);
+        return persistAttributes(writer, true, replacement, expected, null, appendDeferredHistory(skipped));
     }
 
     public boolean clearMucRecovery(MucRecoveryState expected, Predicate<AttributeWrite> writer) {
-        return persistAttributes(writer, true, null, expected);
+        return clearMucRecovery(expected, null, writer);
+    }
+
+    public boolean clearMucRecovery(MucRecoveryState expected, MucDeferredHistory skipped, Predicate<AttributeWrite> writer) {
+        return persistAttributes(writer, true, null, expected, null, appendDeferredHistory(skipped));
     }
 
     public void setMucRecoveryAnchor(final MamReference start) {

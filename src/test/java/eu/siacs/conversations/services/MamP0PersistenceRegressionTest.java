@@ -108,7 +108,7 @@ public class MamP0PersistenceRegressionTest {
     }
     @Test public void successfulRecentPageDoesNotHideFailureOfChronologicalRange() throws Exception {
         var h = new MamTestHarness();
-        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86_400_000L, "old"));
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old"));
         h.join();
         assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
         h.result(0, 10); h.finishMessages(0, true, 10, 10);

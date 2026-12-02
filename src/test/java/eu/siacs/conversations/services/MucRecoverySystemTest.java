@@ -434,7 +434,7 @@ public class MucRecoverySystemTest {
         for (Iq preview : List.of(completeMam(), Iq.TIMEOUT, new Iq(Iq.Type.ERROR))) {
             Fixture f = fixture(); SystemService s = (SystemService) f.service;
             Message a = new Message(f.room, "old A", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
-            a.setTime(System.currentTimeMillis() - 8 * 86_400_000L);
+            a.setTime(System.currentTimeMillis() - 2 * 86_400_000L);
             a.setServerMsgId("A"); f.room.add(a);
             s.joinMuc(f.room); mamDisco(f, 0); f.selfPresence(); s.runCatchups();
             assertEquals(1, s.mamRequests.size());

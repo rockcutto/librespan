@@ -204,6 +204,14 @@
         app:showAsAction="never" />
 
     <item
+        android:id="@+id/action_deferred_muc_history"
+        android:icon="@drawable/ic_refresh_24dp"
+        android:orderInCategory="906"
+        android:title="@string/muc_deferred_history"
+        android:visible="false"
+        app:showAsAction="never" />
+
+    <item
         android:id="@+id/action_retry_muc_history"
         android:icon="@drawable/ic_refresh_24dp"
         android:orderInCategory="906"

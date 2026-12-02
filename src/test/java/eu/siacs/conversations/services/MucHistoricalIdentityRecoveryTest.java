@@ -431,8 +431,8 @@ public class MucHistoricalIdentityRecoveryTest {
 
         final var persisted = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(persisted);
-        assertEquals(1, persisted.progress(0, MAM).pages());
-        assertEquals("archive-1", persisted.progress(0, MAM).after());
+        assertEquals(1, persisted.progress(System.currentTimeMillis(), MAM).pages());
+        assertEquals("archive-1", persisted.progress(System.currentTimeMillis(), MAM).after());
         assertEquals(2, h.service.writes);
         assertNull(stored.getServerMsgId());
         assertNull(stored.getRoomStanzaId());
@@ -530,7 +530,7 @@ public class MucHistoricalIdentityRecoveryTest {
         assertNull(h.service.rows.get("archive-14"));
         final var restored = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(restored);
-        assertEquals("archive-1", restored.progress(0, MAM).after());
+        assertEquals("archive-1", restored.progress(System.currentTimeMillis(), MAM).after());
         assertTrue(MamDiagnostics.recoveryReport().contains("classification=UNRESOLVED proof=NONE"));
     }
 

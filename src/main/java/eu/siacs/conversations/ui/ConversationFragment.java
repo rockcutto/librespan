@@ -1098,6 +1098,7 @@ public class ConversationFragment extends XmppFragment
         switch (result) {
             case STARTED: return R.string.mam_action_started;
             case RECOVERY_COMPLETED: return R.string.mam_recovery_completed;
+            case RECOVERY_WINDOW_COVERED: return R.string.muc_history_window_covered;
             case RECOVERY_INCOMPLETE: return R.string.mam_recovery_incomplete;
             case QUERY_IN_PROGRESS: return R.string.mam_action_busy;
             case NO_ANCHOR: return R.string.mam_action_no_anchor;
@@ -4107,6 +4108,8 @@ public class ConversationFragment extends XmppFragment
                     activity != null && activity.xmppConnectionService != null
                     && activity.xmppConnectionService.getMucHistoryRecoveryState(conversation)
                         == XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE);
+            menu.findItem(R.id.action_deferred_muc_history).setVisible(
+                    conversation.getMode() == Conversation.MODE_MULTI && !conversation.getMucDeferredHistory().isEmpty());
             ConversationMenuConfigurator.configureAttachmentMenu(conversation, menu);
             ConversationMenuConfigurator.configureEncryptionMenu(conversation, menu);
 
@@ -5925,6 +5928,9 @@ public class ConversationFragment extends XmppFragment
             case R.id.action_message_action_preview:
                 MessageActionPreview.show(requireActivity());
                 break;
+            case R.id.action_deferred_muc_history:
+                chooseDeferredMucHistory();
+                break;
             case R.id.action_retry_muc_history:
                 if (activity != null && activity.xmppConnectionService != null && conversation != null) {
                     final Conversation requestedRoom = conversation;
@@ -5941,6 +5947,48 @@ public class ConversationFragment extends XmppFragment
                 break;
         }
         return super.onOptionsItemSelected(item);
+    }
+
+    private void chooseDeferredMucHistory() {
+        if (activity == null || activity.xmppConnectionService == null || conversation == null) return;
+        final Conversation room = conversation;
+        final var ranges = room.getMucDeferredHistory();
+        if (ranges.isEmpty()) return;
+        if (ranges.size() == 1) {
+            loadDeferredMucHistory(room, ranges.get(0));
+            return;
+        }
+        final var dates = java.text.DateFormat.getDateTimeInstance();
+        final String[] labels = ranges.stream().map(range -> {
+            final String last = dates.format(new java.util.Date(range.end() - 1));
+            return range.start() == 0 ? getString(R.string.muc_deferred_history_before, last)
+                    : getString(R.string.muc_deferred_history_between,
+                            dates.format(new java.util.Date(range.start())), last);
+        }).toArray(String[]::new);
+        new MaterialAlertDialogBuilder(activity)
+                .setTitle(R.string.muc_deferred_history)
+                .setItems(labels, (dialog, selected) -> loadDeferredMucHistory(room, ranges.get(selected)))
+                .show();
+    }
+
+    private void loadDeferredMucHistory(Conversation room, Conversation.MucDeferredHistory range) {
+        if (activity == null || activity.xmppConnectionService == null || conversation != room) return;
+        showHistoryActionResult(activity.xmppConnectionService.loadDeferredMucHistory(room, range,
+                new XmppConnectionService.OnMoreMessagesLoaded() {
+                    @Override public void onMoreMessagesLoaded(int count, Conversation loaded) {
+                        runOnUiThread(() -> {
+                            if (conversation == loaded) {
+                                publishLoadedHistoryPage(loaded, count, false, false, null);
+                                if (activity != null) activity.invalidateOptionsMenu();
+                            }
+                        });
+                    }
+
+                    @Override public void onHistoryActionResult(XmppConnectionService.HistoryActionResult result,
+                            Conversation loaded) {
+                        runOnUiThread(() -> { if (conversation == loaded) showHistoryActionResult(result); });
+                    }
+                }));
     }
 
     private void applyConversationMenuVisuals(final Menu menu) {

@@ -126,7 +126,7 @@ public class MamDeferredArchiveRecoveryTest {
             else h.service.failureAt = h.service.calls + 1;
             h.parser.accept(conflict(h, 1, 25, 80, null));
             h.finishMessages(1, true, 25, 25);
-            assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MamTestHarness.MAM).after());
+            assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MamTestHarness.MAM).after());
             assertTrue(h.service.deferred.isEmpty());
         }
     }

@@ -19,13 +19,13 @@ public final class MamDiagnostics {
     }
     public static final String TAG = "LibreSpanMAM";
     public enum Reason {
-        NEXT, COMPLETE, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
+        NEXT, COMPLETE, WINDOW_COVERED, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
         TIMEOUT_NO_RESULT, TIMEOUT_AWAITING_FIN, TIMEOUT_LOCAL_PROCESSING, SERVER_WAIT, GAP_COVERED, OLDER_RANGE_COVERED,
         GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED,
         TRANSPORT_WRITE_PENDING, RESULT_REJECTED_BY_CLIENT, SCHEDULER_REJECTED, SERVICE_SHUTDOWN,
         RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
-        RESULT_REJECTED, RESULT_UNACKNOWLEDGED, RESULT_IN_FLIGHT, PARSER_FAILURE,
+        RESULT_REJECTED, RESULT_UNACKNOWLEDGED, RESULT_IN_FLIGHT, PARSER_FAILURE, RESULT_OUTSIDE_AUTOMATIC_WINDOW,
         SQL_INSERT_REJECTED, SQL_WRITE_FAILED, SQL_DUPLICATE_UPDATE, DUPLICATE_NOT_DURABLE,
         SCS_UNAVAILABLE, SCS_REPLAY_BODY, SCS_METADATA_REJECTED, SCS_METADATA_WRITE,
         SCS_STORE_BEGIN, SCS_STORE_WRITE, SCS_PUBLICATION_COMMIT, SCS_PAYLOAD_VERIFY,
@@ -168,6 +168,18 @@ public final class MamDiagnostics {
 
         void start(long savedPages, boolean recent) {
             log("event=START saved_pages=" + savedPages + " recent_first=" + recent);
+        }
+
+        void automaticWindow(boolean expiredAnchor, boolean resumedCheckpoint, boolean cursor) {
+            final long days = java.util.concurrent.TimeUnit.MILLISECONDS.toDays(eu.siacs.conversations.Config.MAM_MAX_CATCHUP);
+            log("event=AUTO_WINDOW max_days=" + days + " expired_anchor=" + expiredAnchor
+                    + " checkpoint_reused=" + resumedCheckpoint + " cursor=" + cursor);
+        }
+
+        void automaticWindowPage(int results, int stored, int visible, long youngestDays, long oldestDays) {
+            log("event=AUTO_WINDOW_PAGE results=" + results + " stored_new=" + stored
+                    + " visible_new=" + visible + " youngest_days=" + youngestDays
+                    + " oldest_days=" + oldestDays);
         }
 
         void page(Reason reason, int results, long savedPages) {

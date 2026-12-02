@@ -1737,6 +1737,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     int updateConversationRow(Conversation.AttributeWrite write) {
+        if (!write.isAdmitted()) return 0;
         final SQLiteDatabase db = diagnosticWritable();
         String[] args = {write.row.getAsString(Conversation.UUID)};
         String where = Conversation.UUID + "=?";
@@ -1758,7 +1759,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final ContentValues values = write.isRecoveryProgressWrite() ? new ContentValues() : write.row;
             values.put(Conversation.ATTRIBUTES, merged);
             int rows = db.update(Conversation.TABLENAME, values, where, args);
-            if (rows == 1) db.setTransactionSuccessful();
+            if (rows != 1 || !write.isAdmitted()) return 0;
+            db.setTransactionSuccessful();
             return rows;
         } catch (JSONException invalid) {
             throw new IllegalStateException("Invalid stored conversation attributes", invalid);
@@ -2302,7 +2304,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         "SELECT conversations.*, (SELECT COUNT(*) FROM messages m"
                                 + " WHERE m.conversationUuid=conversations.uuid AND m.mucDeferredArchiveUid IS NOT NULL"
                                 + " AND m.mucDeferredArchivePeer IS NOT NULL AND m.mucIdentityUnresolved<>0)"
-                                + " AS unavailable_deferred_archive FROM "
+                                + " AS unavailable_deferred_archive,"
+                                + " (SELECT MAX(m.timeSent) FROM messages m"
+                                + " WHERE m.conversationUuid=conversations.uuid AND m.mucDeferredArchiveUid IS NOT NULL"
+                                + " AND m.mucDeferredArchivePeer IS NOT NULL AND m.mucIdentityUnresolved<>0)"
+                                + " AS newest_unavailable_deferred_archive FROM "
                                 + Conversation.TABLENAME
                                 + " where "
                                 + Conversation.STATUS
@@ -2318,8 +2324,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 continue;
             }
             if (conversation.getMode() == Conversation.MODE_MULTI) {
-                conversation.setUnavailableDeferredMamArchive(
-                        cursor.getInt(cursor.getColumnIndexOrThrow("unavailable_deferred_archive")));
+                conversation.setUnavailableDeferredMamArchive(new Conversation.DeferredMamStats(
+                        cursor.getInt(cursor.getColumnIndexOrThrow("unavailable_deferred_archive")),
+                        cursor.getLong(cursor.getColumnIndexOrThrow("newest_unavailable_deferred_archive"))));
             }
             list.add(conversation);
         }
@@ -4640,7 +4647,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         int num = db.delete(Message.TABLENAME, Message.CONVERSATION + "=?", args);
         db.setTransactionSuccessful();
         db.endTransaction();
-        conversation.setUnavailableDeferredMamArchive(0);
+        conversation.setUnavailableDeferredMamArchive(new Conversation.DeferredMamStats(0, 0));
         Log.d(
                 Config.LOGTAG,
                 "deleted "
@@ -7693,11 +7700,17 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public int countUnavailableDeferredMamArchive(Conversation room) {
+        return unavailableDeferredMamArchive(room).count();
+    }
+
+    @Override
+    public Conversation.DeferredMamStats unavailableDeferredMamArchive(Conversation room) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COUNT(*) FROM messages WHERE conversationUuid=? AND mucDeferredArchiveUid IS NOT NULL"
+                "SELECT COUNT(*), MAX(timeSent) FROM messages WHERE conversationUuid=? AND mucDeferredArchiveUid IS NOT NULL"
                         + " AND mucDeferredArchivePeer IS NOT NULL AND mucIdentityUnresolved<>0",
                 new String[]{room.getUuid()})) {
-            return cursor.moveToFirst() ? cursor.getInt(0) : 0;
+            return cursor.moveToFirst() ? new Conversation.DeferredMamStats(cursor.getInt(0), cursor.getLong(1))
+                    : new Conversation.DeferredMamStats(0, 0);
         }
     }
 

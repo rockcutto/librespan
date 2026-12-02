@@ -41,7 +41,7 @@ public class MucReconnectGapRecoveryTest {
         final var gap = MamTestHarness.restore(h.service.saved, h.f.account).getMucReconnectGap();
         assertNotNull(gap);
         assertEquals("archive-10", gap.anchor().getReference());
-        assertEquals("archive-11", gap.progress(0, MAM).after());
+        assertEquals("archive-11", gap.progress(System.currentTimeMillis(), MAM).after());
 
         h.result(4, 12);
         h.result(4, 13); // Present already through live delivery.
@@ -143,7 +143,7 @@ public class MucReconnectGapRecoveryTest {
 
         assertEquals("translated-10", h.cursor(4, "after"));
         assertEquals("translated-10", MamTestHarness.restore(h.service.saved, h.f.account)
-                .getMucReconnectGap().progress(0, MAM).after());
+                .getMucReconnectGap().progress(System.currentTimeMillis(), MAM).after());
         h.result(4, 11);
         h.result(4, 12);
         h.result(4, 13);
@@ -176,7 +176,7 @@ public class MucReconnectGapRecoveryTest {
     private static void assertOldCursor(MamTestHarness h) {
         final var marker = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(marker);
-        assertEquals("archive-1", marker.progress(0, MAM).after());
-        assertEquals(1, marker.progress(0, MAM).pages());
+        assertEquals("archive-1", marker.progress(System.currentTimeMillis(), MAM).after());
+        assertEquals(1, marker.progress(System.currentTimeMillis(), MAM).pages());
     }
 }

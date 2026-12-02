@@ -22,11 +22,11 @@ public class MamDurableRecoveryTest {
         h.service.holdRecoveryWrites = true;
         h.result(0, 1); h.finishMessages(0, false, 1, 1);
         assertEquals(1, h.service.mamRequests.size());
-        assertNull(restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM));
+        assertNull(restore(h.service.saved, h.f.account).getMucRecoveryState().progress(System.currentTimeMillis(), MAM));
         assertEquals(1, h.service.heldRecoveryWrites.size());
         h.service.heldRecoveryWrites.remove(0).run(); h.drain();
         assertEquals("archive-1", h.cursor(1, "after"));
-        assertEquals(1L, restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM).pages());
+        assertEquals(1L, restore(h.service.saved, h.f.account).getMucRecoveryState().progress(System.currentTimeMillis(), MAM).pages());
     }
 
     @Test public void rejectedWriteAndLateFinCannotAdvanceThePreviousCheckpoint() throws Exception {
@@ -36,7 +36,7 @@ public class MamDurableRecoveryTest {
         h.finishMessages(1, false, 2, 2);
         h.finishMessages(1, true, 2, 2);
         assertEquals(2, h.service.mamRequests.size());
-        assertEquals("archive-1", restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM).after());
+        assertEquals("archive-1", restore(h.service.saved, h.f.account).getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
         h.service.zeroConversationWrite = false;
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
         assertEquals("archive-1", h.cursor(2, "after"));
@@ -51,7 +51,7 @@ public class MamDurableRecoveryTest {
         h.service.failureAt = 2;
         h.service.realScsFailure = true;
         h.result(1, 2); h.finishMessages(1, true, 2, 2);
-        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
         assertEquals("archive-1", h.cursor(2, "after"));
         h.result(2, 2); h.finishMessages(2, true, 2, 2);
@@ -91,7 +91,7 @@ public class MamDurableRecoveryTest {
             }
         }
         assertEquals(4, h.service.mamRequests.size());
-        assertEquals(1L, h.f.room.getMucRecoveryState().progress(0, MAM).pages());
+        assertEquals(1L, h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).pages());
         assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_NO_RESULT"));
     }
 
@@ -117,7 +117,7 @@ public class MamDurableRecoveryTest {
         h.query(1).noteRecoveryFailure(MamDiagnostics.Reason.SCS_STORE_UNRESOLVED);
         h.result(1, 2); h.finishMessages(1, true, 2, 2);
         assertNotNull(h.f.room.getMucRecoveryAnchor());
-        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
         h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run(); h.drain();
         assertEquals("archive-1", h.cursor(2, "after"));
         h.result(2, 2); h.finishMessages(2, true, 2, 2);
@@ -131,7 +131,7 @@ public class MamDurableRecoveryTest {
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
         h.service.mamCallbacks.get(2).accept(itemNotFound()); h.drain();
         assertEquals(3, h.service.mamRequests.size());
-        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
     }
 
     @Test public void clearOrDisconnectAfterFinFencesPendingCheckpoint() throws Exception {
@@ -198,7 +198,7 @@ public class MamDurableRecoveryTest {
         assertNull(h.f.room.getMucRecoveryAnchor());
     }
 
-    @Test public void cursorBasedRecoveryHasNoDeviceClockUpperOrLowerBound() throws Exception {
+    @Test public void cursorBasedRecoveryKeepsItsCursorWithAClockAheadInsideThePolicy() throws Exception {
         var h = new MamTestHarness();
         h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() + 120_000, "opaque-future"));
         h.join();
@@ -224,7 +224,7 @@ public class MamDurableRecoveryTest {
             h.service.mamCallbacks.get(0).accept(fin); h.drain();
             assertNotNull(h.f.room.getMucRecoveryAnchor());
             assertEquals(foreign ? 0 : 1, h.service.writes);
-            assertNull(restore(h.service.saved, h.f.account).getMucRecoveryState().progress(0, MAM));
+            assertNull(restore(h.service.saved, h.f.account).getMucRecoveryState().progress(System.currentTimeMillis(), MAM));
         }
     }
 
@@ -234,6 +234,6 @@ public class MamDurableRecoveryTest {
         h.result(1, 2); h.finishMessages(1, false, 2, 2);
         h.result(2, 1); h.finishMessages(2, false, 1, 1);
         assertEquals(3, h.service.mamRequests.size());
-        assertEquals("archive-2", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+        assertEquals("archive-2", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
     }
 }

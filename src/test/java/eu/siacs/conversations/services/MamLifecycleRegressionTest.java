@@ -80,7 +80,7 @@ public class MamLifecycleRegressionTest {
         var h = new MamTestHarness(); h.join();
         h.service.mamCallbacks.get(0).accept(itemNotFound()); h.drain();
         assertEquals(2, h.service.mamRequests.size()); assertNull(h.cursor(1, "after"));
-        assertEquals(0, h.query(1).getStart());
+        assertTrue(h.query(1).getStart() >= MessageArchiveService.mucAutomaticCutoff(h.floorTime));
         h.service.mamCallbacks.get(1).accept(itemNotFound()); h.drain();
         assertEquals(2, h.service.mamRequests.size()); assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
@@ -98,7 +98,7 @@ public class MamLifecycleRegressionTest {
     @Test public void recentProbeCannotAuthorizeCompletion() throws Exception {
         for (boolean success : new boolean[]{false, true}) {
             var h = new MamTestHarness();
-            h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86_400_000L, "old")); h.join();
+            h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old")); h.join();
             assertEquals(1, h.service.mamRequests.size());
             h.service.mamCallbacks.get(0).accept(success ? fin(true, null, null) : Iq.TIMEOUT); h.drain();
             assertEquals(2, h.service.mamRequests.size());

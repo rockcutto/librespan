@@ -536,6 +536,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     record DeferredMamArchive(Message message, String peerUuid, boolean unresolved) {}
     default DeferredMamArchive findDeferredMamArchive(Conversation room, String archiveUid) { return null; }
     default int countUnavailableDeferredMamArchive(Conversation room) { return 0; }
+    default Conversation.DeferredMamStats unavailableDeferredMamArchive(Conversation room) {
+        // Implementations without a timestamp must keep their unavailable rows visible to the status path.
+        return new Conversation.DeferredMamStats(countUnavailableDeferredMamArchive(room), Long.MAX_VALUE);
+    }
     default boolean resolveDeferredMamArchive(Conversation room, String uid, DeferredMamArchive deferred,
             Message peer, String verifiedRoomId, String clientId, String occupantId, boolean same,
             java.util.function.BooleanSupplier admission) { return false; }

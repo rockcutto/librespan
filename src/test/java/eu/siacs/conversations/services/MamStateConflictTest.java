@@ -213,7 +213,7 @@ public class MamStateConflictTest {
         assertNull(h.cursor(1, "before")); assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void splitRangesReserveOneOwnerButSendOnlyOneRequestAtATime() throws Exception {
-        var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86400000L, "old"));
+        var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86400000L, "old"));
         h.join(); assertEquals(1, h.service.mamRequests.size());
         assertEquals(QUERY_IN_PROGRESS, h.service.retryMucHistoryRecoveryResult(h.f.room));
         h.finish(0, true, null, null); assertEquals(2, h.service.mamRequests.size());
@@ -279,9 +279,9 @@ public class MamStateConflictTest {
         assertEquals(1, concurrent.callbacks); assertEquals(List.of(QUERY_IN_PROGRESS), concurrent.reasons);
         h.finish(1, true, null, null); assertEquals(1, first.callbacks);
     }
-    @Test public void previewTimeoutStillAllowsAnUnboundedChronologicalProof() throws Exception {
+    @Test public void previewTimeoutStillAllowsChronologicalProofWithinTheAutomaticWindow() throws Exception {
         var h = new MamTestHarness();
-        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 8 * 86400000L, "old"));
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86400000L, "old"));
         h.join(); h.timeout(0); assertEquals(2, h.service.mamRequests.size());
         assertEquals("old", h.cursor(1, "after"));
         assertEquals(0, h.query(1).getEnd());
@@ -289,7 +289,7 @@ public class MamStateConflictTest {
         assertEquals(1, h.service.writes); assertNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void previewWriteFailureDoesNotCertifyOrPoisonTheChronologicalRange() throws Exception {
-        var h = new MamTestHarness(); long old = System.currentTimeMillis() - 8 * 86400000L;
+        var h = new MamTestHarness(); long old = System.currentTimeMillis() - 2 * 86400000L;
         h.f.room.setMucRecoveryAnchor(new MamReference(old, "old")); h.join(); h.service.failureAt = 1;
         h.parser.accept(h.envelope(h.id(0), 1, old + 1000)); h.finishMessages(0, true, 1, 1);
         assertEquals(2, h.service.mamRequests.size());

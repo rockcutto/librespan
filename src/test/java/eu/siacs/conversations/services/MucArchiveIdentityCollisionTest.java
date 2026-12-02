@@ -146,8 +146,8 @@ public class MucArchiveIdentityCollisionTest {
         h.finish(1, true, "different-archive", "different-archive");
         final var saved = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(saved);
-        assertEquals("archive-1", saved.progress(0, MAM).after());
-        assertEquals(1, saved.progress(0, MAM).pages());
+        assertEquals("archive-1", saved.progress(System.currentTimeMillis(), MAM).after());
+        assertEquals(1, saved.progress(System.currentTimeMillis(), MAM).pages());
         assertNull(stored.getServerMsgId());
         assertEquals(2, h.service.writes);
         assertTrue(MamDiagnostics.recoveryReport().contains("room_id=BY_MISMATCH"));

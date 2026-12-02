@@ -137,8 +137,8 @@ public class ServiceShutdownMucLifecycleTest {
 
         final var saved = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(saved);
-        assertEquals("archive-1", saved.progress(0, MAM).after());
-        assertEquals(1, saved.progress(0, MAM).pages());
+        assertEquals("archive-1", saved.progress(System.currentTimeMillis(), MAM).after());
+        assertEquals(1, saved.progress(System.currentTimeMillis(), MAM).pages());
     }
 
     @Test
@@ -157,8 +157,8 @@ public class ServiceShutdownMucLifecycleTest {
         assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
         final var saved = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(saved);
-        assertEquals("archive-1", saved.progress(0, MAM).after());
-        assertEquals(1, saved.progress(0, MAM).pages());
+        assertEquals("archive-1", saved.progress(System.currentTimeMillis(), MAM).after());
+        assertEquals(1, saved.progress(System.currentTimeMillis(), MAM).pages());
         assertTrue(MamDiagnostics.recoveryReport().contains("reason=SERVICE_SHUTDOWN complete=false"));
     }
 
@@ -179,8 +179,8 @@ public class ServiceShutdownMucLifecycleTest {
 
         final var saved = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
         assertNotNull(saved);
-        assertEquals("archive-1", saved.progress(0, MAM).after());
-        assertEquals(1, saved.progress(0, MAM).pages());
+        assertEquals("archive-1", saved.progress(System.currentTimeMillis(), MAM).after());
+        assertEquals(1, saved.progress(System.currentTimeMillis(), MAM).pages());
         assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
     }
 

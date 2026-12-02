@@ -572,7 +572,7 @@ public class MamInitialHistoryBootstrapTest {
                 h.f.room.snapshotMessages().stream().map(Message::getServerMsgId).toList());
     }
     @Test public void failedAuthoritativePageStillPreventsRecoveryCompletion() throws Exception {
-        var h = new MamTestHarness(); long oldStart = System.currentTimeMillis() - 8 * 86_400_000L;
+        var h = new MamTestHarness(); long oldStart = System.currentTimeMillis() - 2 * 86_400_000L;
         h.f.room.setMucRecoveryAnchor(new MamReference(oldStart, "old")); h.join();
         assertEquals(1, h.service.mamRequests.size());
         h.result(0, 10); h.finishMessages(0, true, 10, 10);

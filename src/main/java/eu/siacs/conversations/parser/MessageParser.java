@@ -808,6 +808,11 @@ public class MessageParser extends AbstractParser
                 mamOutcome(query, mamResult, false, MamDiagnostics.Reason.BOUNDARY);
                 return;
             }
+            if (!query.acceptsHistoryTimestamp(archiveTimestamp)) {
+                mamOutcome(query, mamResult, false, query.isDeferredHistoryPage()
+                        ? MamDiagnostics.Reason.BOUNDARY : MamDiagnostics.Reason.RESULT_OUTSIDE_AUTOMATIC_WINDOW);
+                return;
+            }
             if (query.muc() && !query.isGapCursorLookup()
                     && packet.getType() == im.conversations.android.xmpp.model.stanza.Message.Type.GROUPCHAT) {
                 historicalRoomId = MamArchiveIdentity.inspect(packet, query.getWith(),
@@ -2068,7 +2073,8 @@ public class MessageParser extends AbstractParser
                                 : weak.failure();
                         if (conflict != null) {
                             if (conflict == MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY && weak != null
-                                    && weak.peer() != null && deferredSupported && query.isHistoricalMucRecovery()
+                                    && weak.peer() != null && deferredSupported
+                                    && (query.isHistoricalMucRecovery() || query.isDeferredHistoryPage())
                                     && historicalRoomId.status() == MamArchiveIdentity.RoomIdStatus.ABSENT
                                     && isSafeRecentRecoveryOriginal(conversation, packet)
                                     && !database.hasConflictingMucRoomObservation(conversation, archiveId, null)
@@ -2209,7 +2215,7 @@ public class MessageParser extends AbstractParser
                                 throw new XmppConnection.InboundPersistenceException();
                             durable = true;
                         }
-                        if (!durable && query != null && query.isDurableMucRecovery()) {
+                        if (!durable && query != null && (query.isDurableMucRecovery() || query.isDeferredHistoryPage())) {
                             final var failure = query.isRecoveryPreview()
                                     ? MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE
                                     : historicalIdentity && historicalSelection.archiveClaimedElsewhere()
@@ -2270,7 +2276,7 @@ public class MessageParser extends AbstractParser
                         }
                         throw new XmppConnection.InboundPersistenceException();
                     }
-                } else if (query.isDurableMucRecovery()) {
+                } else if (query.isDurableMucRecovery() || query.isDeferredHistoryPage()) {
                     mamPersisted = mXmppConnectionService.persistIncomingMamMessage(message, query::noteRecoveryFailure);
                 } else {
                     mamPersisted = mXmppConnectionService.persistIncomingMamMessage(message);
@@ -2328,7 +2334,7 @@ public class MessageParser extends AbstractParser
                     && !query.isDurableMucRecovery()) {
                 conversation.prepend(query.isBoundedMucPage()
                         ? query.getVisibleInThisQuery() : query.getActualInThisQuery(), message);
-            } else if (query != null && query.isCatchup() && isTypeGroupChat
+            } else if (query != null && (query.isCatchup() || query.isDeferredHistoryPage()) && isTypeGroupChat
                     && conversation.getMode() == Conversation.MODE_MULTI) {
                 // Archived MUC rows can arrive after newer live rows during MAM catch-up.
                 conversation.addMucCatchupMessage(message);
@@ -2943,7 +2949,7 @@ public class MessageParser extends AbstractParser
             final boolean durable = mXmppConnectionService.persistDeferredMamArchive(
                     message, admission, query::noteRecoveryFailure);
             // A failed SCS attempt may still have committed the withheld metadata.
-            room.setUnavailableDeferredMamArchive(mXmppConnectionService.databaseBackend.countUnavailableDeferredMamArchive(room));
+            room.setUnavailableDeferredMamArchive(mXmppConnectionService.databaseBackend.unavailableDeferredMamArchive(room));
             if (durable) {
                 query.noteDeferredArchive(false, false);
                 query.noteStoredMessage();
@@ -2998,7 +3004,7 @@ public class MessageParser extends AbstractParser
             durable = matchedReceipt
                     ? admission.getAsBoolean()
                     : mXmppConnectionService.verifyDeferredMamArchive(replay, saved, admission,
-                            deferred.unresolved() && query.isHistoricalMucRecovery());
+                            deferred.unresolved() && (query.isHistoricalMucRecovery() || query.isDeferredHistoryPage()));
         } finally {
             replay.clearVerifiedProtectedBody();
             replay.setDeferredArchiveReplayUid(null);
@@ -3025,7 +3031,7 @@ public class MessageParser extends AbstractParser
         if (matched) {
             mXmppConnectionService.retireMatchedDeferredMamArchive(room, saved.getUuid(), admission);
         }
-        room.setUnavailableDeferredMamArchive(database.countUnavailableDeferredMamArchive(room));
+        room.setUnavailableDeferredMamArchive(database.unavailableDeferredMamArchive(room));
         query.noteDeferredArchive(true, resolved);
         query.incrementActualMessageCount();
         mamOutcome(query, result, admission.getAsBoolean(), MamDiagnostics.Reason.OWNER_CHANGED);
