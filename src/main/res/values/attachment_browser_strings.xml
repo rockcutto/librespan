@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="attachments_title">Attachments</string>
+    <string name="media_gallery_title">Media Gallery</string>
     <string name="attachments_media">Media</string>
     <string name="attachments_files">Files</string>
     <string name="attachments_audio">Audio</string>

@@ -201,7 +201,6 @@ import eu.siacs.conversations.utils.MessageUtils;
 import eu.siacs.conversations.utils.NickValidityChecker;
 import eu.siacs.conversations.utils.PermissionUtils;
 import eu.siacs.conversations.utils.QuickLoader;
-import eu.siacs.conversations.utils.SerialSingleThreadExecutor;
 import eu.siacs.conversations.utils.StylingHelper;
 import eu.siacs.conversations.utils.TimeFrameUtils;
 import eu.siacs.conversations.utils.UIHelper;
@@ -281,13 +280,6 @@ public class ConversationFragment extends XmppFragment
     private Runnable omemoUiCheckingPublish;
     private boolean omemoUiCheckingDelayElapsed;
 
-    private static final SerialSingleThreadExecutor GALLERY_EXECUTOR =
-            new SerialSingleThreadExecutor("ChatAttachmentAvailability");
-    private final ConversationGalleryVisibility galleryVisibility =
-            new ConversationGalleryVisibility(
-                    new Handler(Looper.getMainLooper())::post,
-                    GALLERY_EXECUTOR,
-                    this::updateGalleryMenu);
     private MenuItem mucGalleryItem;
     private MenuItem chatGalleryItem;
 
@@ -3994,6 +3986,7 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onDetach() {
+        detachGalleryConversation();
         omemoUiForeground = false;
         omemoComposerOwner = null;
         omemoUiViewOwner = null;
@@ -4173,9 +4166,22 @@ public class ConversationFragment extends XmppFragment
         if (mucGalleryItem == null || chatGalleryItem == null) {
             return;
         }
-        final boolean available = conversation != null && galleryVisibility.isVisibleFor(conversation);
+        final boolean available = isGalleryAvailable();
         mucGalleryItem.setVisible(available && conversation.getMode() == Conversational.MODE_MULTI);
         chatGalleryItem.setVisible(available && conversation.getMode() == Conversational.MODE_SINGLE);
+    }
+
+    private boolean isGalleryAvailable() {
+        final Conversation selected = conversation;
+        return activity != null && selected != null && selected.getAccount() != null
+                && activity.galleryVisibility.isVisibleFor(
+                        this, selected.getAccount().getUuid(), selected.getJid().asBareJid());
+    }
+
+    private void detachGalleryConversation() {
+        if (activity != null) {
+            activity.galleryVisibility.detach(this);
+        }
     }
 
     private void selectGalleryConversation() {
@@ -4183,14 +4189,16 @@ public class ConversationFragment extends XmppFragment
         final Conversation selected = conversation;
         if (!isResumed() || binding == null || service == null || service.databaseBackend == null
                 || selected == null || selected.getAccount() == null) {
-            galleryVisibility.clear();
+            detachGalleryConversation();
+            updateGalleryMenu();
             return;
         }
         final String account = selected.getAccount().getUuid();
         final Jid jid = selected.getJid().asBareJid();
-        galleryVisibility.select(
-                selected, service.databaseBackend, account, jid,
-                isCurrent -> service.hasAvailableChatAttachments(account, jid, isCurrent));
+        activity.galleryVisibility.select(
+                this, service.databaseBackend, account, jid,
+                isCurrent -> service.getChatAttachmentAvailability(account, jid, isCurrent),
+                this::updateGalleryMenu);
     }
 
     @Override
@@ -4652,7 +4660,7 @@ public class ConversationFragment extends XmppFragment
 
     @Override
     public void onDestroyView() {
-        galleryVisibility.clear();
+        detachGalleryConversation();
         ownEditRequest = null;
         ownEditBase = null;
         omemoComposerOwner = null;
@@ -5929,7 +5937,7 @@ public class ConversationFragment extends XmppFragment
             case R.id.action_muc_gallery:
             case R.id.action_chat_gallery:
                 if ((item == mucGalleryItem || item == chatGalleryItem)
-                        && galleryVisibility.isVisibleFor(conversation)) {
+                        && isGalleryAvailable()) {
                     MediaBrowserActivity.launch(activity, conversation);
                 }
                 return true;
@@ -7829,7 +7837,7 @@ public class ConversationFragment extends XmppFragment
     public void onStop() {
         final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_STOP);
         try {
-        galleryVisibility.clear();
+        detachGalleryConversation();
         omemoUiForeground = false;
         releaseOmemoUiTrustTarget();
         unregisterOmemoChatKeyListener();

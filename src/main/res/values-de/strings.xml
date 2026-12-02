@@ -2005,6 +2005,7 @@
     <string name="neocont_data_management">Datenverwaltung</string>
 
     <string name="attachments_title">Anhänge</string>
+    <string name="media_gallery_title">Mediengalerie</string>
     <string name="attachments_media">Medien</string>
     <string name="attachments_files">Dateien</string>
     <string name="attachments_audio">Audio</string>

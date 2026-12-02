@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="attachments_title">Вложения</string>
+    <string name="media_gallery_title">Медиагалерея</string>
     <string name="attachments_media">Медиа</string>
     <string name="attachments_files">Файлы</string>
     <string name="attachments_audio">Аудио</string>

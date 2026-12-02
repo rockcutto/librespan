@@ -110,10 +110,12 @@ public final class AttachmentBrowserRepository {
         return new AttachmentPage(entries, scanCursor, hasMore);
     }
 
-    /** Checks all browser categories without building the account index or opening content. */
-    public boolean hasAvailableAttachment(
+    /** Checks all browser categories. Null indicates cancellation or an unavailable lookup. */
+    @Nullable
+    public Boolean getAttachmentAvailability(
             final String accountUuid, final Jid jid, final BooleanSupplier isCurrent) {
         AttachmentPage.Cursor cursor = null;
+        boolean incomplete = false;
         while (isCurrent.getAsBoolean()) {
             final List<AttachmentMessageRecord> records =
                     databaseBackend.getAttachmentMessageRecords(
@@ -124,22 +126,25 @@ public final class AttachmentBrowserRepository {
                             RAW_BATCH);
             for (final AttachmentMessageRecord record : records) {
                 if (!isCurrent.getAsBoolean()) {
-                    return false;
+                    return null;
                 }
-                if (isAvailable(accountUuid, record)) {
+                final Boolean available = isAvailable(accountUuid, record);
+                if (Boolean.TRUE.equals(available)) {
                     return true;
                 }
+                incomplete |= available == null;
             }
             if (records.size() < RAW_BATCH) {
-                return false;
+                return incomplete ? null : false;
             }
             final AttachmentMessageRecord last = records.get(records.size() - 1);
             cursor = new AttachmentPage.Cursor(last.timeSent, last.messageUuid);
         }
-        return false;
+        return null;
     }
 
-    private boolean isAvailable(final String accountUuid, final AttachmentMessageRecord record) {
+    @Nullable
+    private Boolean isAvailable(final String accountUuid, final AttachmentMessageRecord record) {
         try {
             UUID.fromString(record.messageUuid);
             if (!Config.SECURE_CONTENT_MEDIA_ROLLOUT) {
@@ -161,8 +166,8 @@ public final class AttachmentBrowserRepository {
             }
             return match != null;
         } catch (final Exception unreadable) {
-            // An unreadable protected relation cannot authorize this attachment.
-            return false;
+            // A failed lookup cannot confirm the presence or absence of this attachment.
+            return null;
         }
     }
 

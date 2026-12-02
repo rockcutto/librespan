@@ -83,7 +83,7 @@ public class MediaBrowserActivity extends XmppActivity {
         this.binding = DataBindingUtil.setContentView(this, R.layout.activity_media_browser);
         setSupportActionBar(binding.toolbar);
         configureActionBar(getSupportActionBar());
-        setTitle(R.string.attachments_title);
+        setTitle(R.string.media_gallery_title);
         final Intent launchIntent = getIntent();
         final String launchTitle =
                 launchIntent == null ? null : launchIntent.getStringExtra("title");

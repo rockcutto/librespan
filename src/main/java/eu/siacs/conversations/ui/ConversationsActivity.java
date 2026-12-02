@@ -130,6 +130,7 @@ import eu.siacs.conversations.ui.widget.PresenceIndicator;
 import eu.siacs.conversations.utils.ExceptionHelper;
 import eu.siacs.conversations.utils.PhoneNumberUtilWrapper;
 import eu.siacs.conversations.utils.QuickLoader;
+import eu.siacs.conversations.utils.SerialSingleThreadExecutor;
 import eu.siacs.conversations.utils.SignupUtils;
 import eu.siacs.conversations.utils.UIHelper;
 import eu.siacs.conversations.utils.XmppUri;
@@ -185,7 +186,12 @@ public class ConversationsActivity extends XmppActivity
     private boolean mActivityPaused = true;
     private final AtomicBoolean mRedirectInProcess = new AtomicBoolean(false);
 
+    private static final SerialSingleThreadExecutor GALLERY_EXECUTOR =
+            new SerialSingleThreadExecutor("ChatAttachmentAvailability");
+
     private final Handler handler = new Handler(Looper.getMainLooper());
+    final ConversationGalleryVisibility galleryVisibility =
+            new ConversationGalleryVisibility(handler::post, GALLERY_EXECUTOR);
     private final Runnable refreshTitleRunnable = this::invalidateActionBarTitle;
     private boolean showLastSeen = false;
 
@@ -985,6 +991,12 @@ public class ConversationsActivity extends XmppActivity
         this.mActivityPaused = false;
         invalidateOptionsMenu();
         handler.post(this::showDialogsIfMainIsOverview);
+    }
+
+    @Override
+    protected void onDestroy() {
+        galleryVisibility.destroy();
+        super.onDestroy();
     }
 
     private void initializeFragments() {

@@ -14,8 +14,7 @@ import eu.siacs.conversations.xmpp.Jid
 import java.io.IOException
 import java.util.UUID
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNull
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -46,8 +45,8 @@ class AttachmentAvailabilityTest {
     fun anyCommittedCategoryMakesGalleryAvailableWithoutReadingContent() {
         val message = addRow()
         for (mime in listOf("image/jpeg", "video/mp4", "audio/ogg", "application/pdf")) {
-            assertTrue(repository { listOf(media(message, mime = mime)) }
-                .hasAvailableAttachment(account, chat) { true })
+            assertEquals(true, repository { listOf(media(message, mime = mime)) }
+                .getAttachmentAvailability(account, chat) { true })
         }
         assertEquals(List(4) { message }, lookups)
     }
@@ -65,12 +64,24 @@ class AttachmentAvailabilityTest {
             listOf(committed.copy(metadata = committed.metadata.copy(namespace = "text"))),
         )
         for (relations in fixtures) {
-            assertFalse(repository { relations }.hasAvailableAttachment(account, chat) { true })
+            assertEquals(false, repository { relations }.getAttachmentAvailability(account, chat) { true })
         }
-        assertFalse(repository { throw IOException() }.hasAvailableAttachment(account, chat) { true })
+        assertNull(repository { throw IOException() }.getAttachmentAvailability(account, chat) { true })
         rows.clear()
-        assertFalse(repository { throw AssertionError("empty chat must not look up SCS objects") }
-            .hasAvailableAttachment(account, chat) { true })
+        assertEquals(false, repository { throw AssertionError("empty chat must not look up SCS objects") }
+            .getAttachmentAvailability(account, chat) { true })
+    }
+
+    @Test
+    fun anUnreadableRelationDoesNotHideAnotherAvailableAttachment() {
+        val unavailable = addRow()
+        val available = addRow()
+        val repository = repository {
+            if (it == unavailable) throw IOException()
+            listOf(media(available))
+        }
+        assertEquals(true, repository.getAttachmentAvailability(account, chat) { true })
+        assertEquals(listOf(unavailable, available), lookups)
     }
 
     @Test
@@ -78,8 +89,8 @@ class AttachmentAvailabilityTest {
         repeat(80) { addRow() }
         val available = addRow()
         addRow()
-        assertTrue(repository { if (it == available) listOf(media(it)) else emptyList() }
-            .hasAvailableAttachment(account, chat) { true })
+        assertEquals(true, repository { if (it == available) listOf(media(it)) else emptyList() }
+            .getAttachmentAvailability(account, chat) { true })
         assertEquals(listOf(Long.MAX_VALUE to null, rows[79].timeSent to rows[79].messageUuid), cursors)
         assertEquals(rows.take(81).map { it.messageUuid }, lookups)
     }
@@ -88,8 +99,8 @@ class AttachmentAvailabilityTest {
     fun supersededProbeStopsBeforeAnotherLookup() {
         addRow()
         addRow()
-        assertFalse(repository { emptyList() }
-            .hasAvailableAttachment(account, chat) { lookups.isEmpty() })
+        assertNull(repository { emptyList() }
+            .getAttachmentAvailability(account, chat) { lookups.isEmpty() })
         assertEquals(1, lookups.size)
     }
 

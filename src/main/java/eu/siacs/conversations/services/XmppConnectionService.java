@@ -10032,15 +10032,18 @@ public class XmppConnectionService extends Service {
                 });
     }
 
-    /** Background-only contextual gallery probe. */
-    public boolean hasAvailableChatAttachments(
+    /** Background-only contextual gallery probe. Null means availability could not be confirmed. */
+    @Nullable
+    public Boolean getChatAttachmentAvailability(
             final String accountUuid, final Jid jid, final BooleanSupplier isCurrent) {
         try {
-            return SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(this)
-                    && isCurrent.getAsBoolean()
-                    && attachmentBrowserRepository().hasAvailableAttachment(accountUuid, jid, isCurrent);
+            if (!SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(this)
+                    || !isCurrent.getAsBoolean()) {
+                return null;
+            }
+            return attachmentBrowserRepository().getAttachmentAvailability(accountUuid, jid, isCurrent);
         } catch (final Exception unavailable) {
-            return false;
+            return null;
         }
     }
 
