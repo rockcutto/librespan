@@ -485,9 +485,15 @@ public class ConversationsActivity extends XmppActivity
             conversationActionBar.setTitle(R.string.app_name);
             captureOverviewToolbarTextStyle(conversationToolbar);
         }
-        conversationToolbar.setOverflowIcon(
+        final var overflowIcon =
                 androidx.appcompat.content.res.AppCompatResources.getDrawable(
-                        this, R.drawable.ic_header_overflow));
+                        this, R.drawable.ic_header_overflow);
+        if (overflowIcon != null) {
+            overflowIcon.mutate().setTint(
+                    com.google.android.material.color.MaterialColors.getColor(
+                            conversationToolbar, com.google.android.material.R.attr.colorPrimary));
+        }
+        conversationToolbar.setOverflowIcon(overflowIcon);
         this.getFragmentManager().addOnBackStackChangedListener(this::invalidateActionBarTitle);
         this.getFragmentManager().addOnBackStackChangedListener(this::showDialogsIfMainIsOverview);
         this.initializeFragments();
@@ -701,7 +707,7 @@ public class ConversationsActivity extends XmppActivity
                     ColorStateList.valueOf(
                             com.google.android.material.color.MaterialColors.getColor(
                                     avatarView,
-                                    com.google.android.material.R.attr.colorOnSurfaceVariant)));
+                                    com.google.android.material.R.attr.colorPrimary)));
         } else {
             final RoundedBitmapDrawable avatar =
                     RoundedBitmapDrawableFactory.create(getResources(), source);
@@ -1206,6 +1212,28 @@ public class ConversationsActivity extends XmppActivity
         }
     }
 
+    private void updateOverviewToolbarLogo(@NonNull final MaterialToolbar toolbar) {
+        toolbar.setLogo(R.drawable.ic_librespan_roster_logo);
+        toolbar.setLogoDescription(null);
+        final ImageView logoView = ToolbarUtils.getLogoImageView(toolbar);
+        if (logoView != null) {
+            final float density = getResources().getDisplayMetrics().density;
+            final Toolbar.LayoutParams params = (Toolbar.LayoutParams) logoView.getLayoutParams();
+            params.width = getResources().getDimensionPixelSize(
+                    R.dimen.avatar_on_conversation_overview);
+            params.height = Math.round(density * 24f);
+            params.setMarginStart(Math.round(density * 8f));
+            params.setMarginEnd(0);
+            logoView.setScaleType(ImageView.ScaleType.CENTER);
+            logoView.setLayoutParams(params);
+            // The shared Toolbar can reuse the previous conversation avatar's ImageView.
+            logoView.setOnClickListener(null);
+            logoView.setClickable(false);
+            logoView.setFocusable(false);
+            logoView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+    }
+
     private void updateConversationToolbarAvatar(
             @NonNull final MaterialToolbar toolbar, @Nullable final Conversation conversation) {
         final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TOOLBAR_BITMAP);
@@ -1235,9 +1263,12 @@ public class ConversationsActivity extends XmppActivity
             // Keep identical avatar geometry for direct and group conversations.
             params.width = Math.round(density * 48f);
             params.height = Math.round(density * 48f);
+            params.setMarginStart(0);
             params.setMarginEnd(Math.round(density * 6f));
             logoView.setScaleType(ImageView.ScaleType.CENTER);
             logoView.setLayoutParams(params);
+            logoView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            logoView.setFocusable(true);
             logoView.setOnClickListener(v -> openConversationDetails(conversation));
         }
 
@@ -1428,6 +1459,12 @@ public class ConversationsActivity extends XmppActivity
         final FragmentManager fragmentManager = getFragmentManager();
         final Fragment mainFragment = fragmentManager.findFragmentById(R.id.main_fragment);
         final Conversation conversation = getToolbarConversation(fragmentManager);
+        toolbar.setTitleTextColor(
+                com.google.android.material.color.MaterialColors.getColor(
+                        toolbar,
+                        conversation == null
+                                ? com.google.android.material.R.attr.colorPrimary
+                                : com.google.android.material.R.attr.colorOnSurface));
         if (conversation != null) {
             setChatEdgeToEdgeEnabled(true);
             binding.overviewHeaderProtection.setVisibility(View.GONE);
@@ -1508,7 +1545,7 @@ public class ConversationsActivity extends XmppActivity
         setChatEdgeToEdgeEnabled(true);
         applyOverviewChrome();
         setToolbarHeight(toolbar, DEFAULT_TOOLBAR_HEIGHT_DP);
-        updateConversationToolbarAvatar(toolbar, null);
+        updateOverviewToolbarLogo(toolbar);
         actionBar.setTitle(R.string.app_name);
         actionBar.setSubtitle("");
         restoreOverviewToolbarTextStyle(toolbar);

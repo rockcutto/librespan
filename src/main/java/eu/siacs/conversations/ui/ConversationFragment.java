@@ -9666,11 +9666,6 @@ public class ConversationFragment extends XmppFragment
         this.binding.textinput.setFocusableInTouchMode(canWrite);
         this.binding.textSendButton.setEnabled(canWrite);
         this.binding.textAttachButton.setEnabled(canWrite);
-        final int attachIconColor =
-                MaterialColors.getColor(
-                        this.binding.textAttachButton,
-                        com.google.android.material.R.attr.colorOnSurfaceVariant);
-        this.binding.textAttachButton.setIconTint(ColorStateList.valueOf(attachIconColor));
         this.binding.textAttachButton.setAlpha(canWrite ? 1f : 0.38f);
         this.binding.textSendButton.setAlpha(canWrite ? 1f : 0.38f);
         if (canWrite || swapComposerButtons) {
@@ -9712,8 +9707,12 @@ public class ConversationFragment extends XmppFragment
         renderedComposerLayout = layout;
         final MaterialButton button = binding.textAttachButton;
         button.setIconResource(layout.microphoneAtStart() ? R.drawable.ic_mic_24dp : R.drawable.ic_attach_file_24dp);
-        button.setIconTint(ColorStateList.valueOf(
-                MaterialColors.getColor(button, com.google.android.material.R.attr.colorOnSurfaceVariant)));
+        button.setIconTint(
+                layout.microphoneAtStart()
+                        ? ColorStateList.valueOf(MaterialColors.getColor(
+                                button, com.google.android.material.R.attr.colorOnSurfaceVariant))
+                        : androidx.appcompat.content.res.AppCompatResources.getColorStateList(
+                                button.getContext(), R.color.composer_attachment_icon_tint));
         button.setContentDescription(getString(switch (layout) {
             case STANDARD -> R.string.attachment_menu;
             case MICROPHONE_AND_ATTACHMENTS -> R.string.hold_microphone_to_record;
@@ -9787,7 +9786,11 @@ public class ConversationFragment extends XmppFragment
                     SendButtonTool.getSendButtonImageResource(action));
             final int sendIconColor =
                     canWrite
-                            ? SendButtonTool.getSendButtonColor(this.binding.textSendButton, status)
+                            ? (action == SendButtonAction.ATTACH
+                                    ? MaterialColors.getColor(
+                                            this.binding.textSendButton,
+                                            com.google.android.material.R.attr.colorPrimary)
+                                    : SendButtonTool.getSendButtonColor(this.binding.textSendButton, status))
                             : MaterialColors.getColor(
                                     this.binding.textSendButton,
                                     com.google.android.material.R.attr.colorOnSurfaceVariant);

@@ -27,7 +27,7 @@
                 android:layout_height="wrap_content"
                 android:text="@string/profile_manage_accounts_title"
                 android:textAppearance="@style/TextAppearance.Material3.HeadlineSmall"
-                android:textColor="?attr/colorOnSurface" />
+                android:textColor="?attr/colorPrimary" />
 
             <TextView
                 android:id="@+id/manage_accounts_summary"
@@ -60,7 +60,7 @@
             android:contentDescription="@string/more_options"
             android:padding="12dp"
             android:src="@drawable/ic_more_horiz_24dp"
-            app:tint="?attr/colorOnSurfaceVariant" />
+            app:tint="?attr/colorPrimary" />
     </LinearLayout>
 
     <FrameLayout

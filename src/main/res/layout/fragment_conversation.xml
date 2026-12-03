@@ -277,7 +277,8 @@
                                 app:icon="@drawable/ic_attach_file_24dp"
                                 app:iconGravity="textStart"
                                 app:iconPadding="0dp"
-                                app:iconSize="24dp" />
+                                app:iconSize="24dp"
+                                app:iconTint="@color/composer_attachment_icon_tint" />
 
                             <LinearLayout
                                 android:id="@+id/voice_recording_panel"
