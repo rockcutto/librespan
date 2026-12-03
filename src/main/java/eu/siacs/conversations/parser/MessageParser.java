@@ -781,7 +781,10 @@ public class MessageParser extends AbstractParser
                 return;
             }
             timestamp = f.second;
-            if (query.muc()) archiveTimestamp = archiveDelayTime(result);
+            if (query.muc()) {
+                archiveTimestamp = archiveDelayTime(result);
+                if (archiveTimestamp != null) timestamp = archiveTimestamp;
+            }
             packet = f.first;
             isForwarded = true;
             serverMsgId = result.getAttribute("id");

@@ -180,6 +180,7 @@ public class Conversation extends AbstractEntity
     public static final String ATTRIBUTE_PINNED_ON_TOP = "pinned_on_top";
     public static final String ATTRIBUTE_MUC_EXPLICITLY_LEFT = "muc_explicitly_left";
     private static final String ATTRIBUTE_MUC_RECOVERY_ANCHOR = "muc_recovery_anchor";
+    private static final String ATTRIBUTE_MUC_MANUAL_PAGE = "muc_manual_page";
     private static final String ATTRIBUTE_MUC_DEFERRED_HISTORY = "muc_deferred_history";
     private static final String ATTRIBUTE_MUC_RECONNECT_GAP = "muc_reconnect_gap";
     static final String ATTRIBUTE_MUC_PASSWORD = "muc_password";
@@ -1070,6 +1071,7 @@ public class Conversation extends AbstractEntity
     }
 
     public void setLastClearHistory(long time, String reference) {
+        setFirstMamReference(null);
         if (reference != null) {
             setAttribute(ATTRIBUTE_LAST_CLEAR_HISTORY, time + ":" + reference);
         } else {
@@ -1482,7 +1484,7 @@ public class Conversation extends AbstractEntity
 
         private void mergeKey(JSONObject disk, String key) throws JSONException {
             if (ATTRIBUTE_MUC_RECOVERY_ANCHOR.equals(key) || ATTRIBUTE_MUC_RECONNECT_GAP.equals(key)
-                    || ATTRIBUTE_MUC_DEFERRED_HISTORY.equals(key)) return;
+                    || ATTRIBUTE_MUC_DEFERRED_HISTORY.equals(key) || ATTRIBUTE_MUC_MANUAL_PAGE.equals(key)) return;
             // A detached owner or account cleanup may have superseded the captured base.
             Object before = previous.opt(key);
             Object found = disk.opt(key);
@@ -2017,6 +2019,49 @@ public class Conversation extends AbstractEntity
         return persistAttributes(writer, true, encodeMucDeferredHistory(ranges), guard);
     }
 
+    public record MucManualPage(String cursor, long start, long end, boolean rejected, boolean exhausted) {}
+
+    public MucRecoveryState getMucManualPageState() {
+        final JSONObject snapshot = attributes;
+        return new MucRecoveryState(snapshot.optString(ATTRIBUTE_MUC_MANUAL_PAGE, null),
+                snapshot.optString(ATTRIBUTE_LAST_CLEAR_HISTORY, null), null, null, ATTRIBUTE_MUC_MANUAL_PAGE);
+    }
+
+    public MucManualPage readMucManualPage(MucRecoveryState state, String namespace, long retention) {
+        if (state.encoded() == null) return null;
+        try {
+            final var data = new JSONObject(state.encoded());
+            if (!account.getUuid().equals(data.getString("account"))
+                    || !contactJid.asBareJid().toString().equals(data.getString("room"))
+                    || !namespace.equals(data.getString("namespace")) || retention != data.getLong("retention")
+                    || !Objects.equals(state.clear(), data.optString("clear", null))) return null;
+            final boolean exhausted = data.optBoolean("exhausted");
+            final boolean rejected = data.optBoolean("rejected");
+            final String before = data.optString("before", null);
+            final long start = data.getLong("start");
+            final long end = data.getLong("end");
+            if ((before == null ? !exhausted : before.isBlank() || before.length() > 1024)
+                    || start < 0 || end < 0 || (end != 0 && end < start) || (exhausted && rejected)) return null;
+            return new MucManualPage(before, start, end, rejected, exhausted);
+        } catch (JSONException invalid) {
+            return null;
+        }
+    }
+
+    public boolean writeMucManualPage(MucRecoveryState expected, String namespace, long start, long end,
+            long retention, String before, boolean rejected, boolean exhausted, Predicate<AttributeWrite> writer) {
+        try {
+            final String encoded = new JSONObject().put("account", account.getUuid())
+                    .put("room", contactJid.asBareJid().toString()).put("namespace", namespace)
+                    .put("start", start).put("end", end).put("clear", expected.clear())
+                    .put("retention", retention).put("before", before).put("rejected", rejected)
+                    .put("exhausted", exhausted).toString();
+            return persistAttributes(writer, true, encoded, expected);
+        } catch (JSONException invalid) {
+            throw new IllegalStateException("Cannot encode manual MUC page", invalid);
+        }
+    }
+
     public MucRecoveryState getMucRecoveryState() {
         return readMucRecoveryState(ATTRIBUTE_MUC_RECOVERY_ANCHOR);
     }
@@ -2057,8 +2102,13 @@ public class Conversation extends AbstractEntity
         }
 
         public MucRecoveryProgress progress(long floor, String namespace) {
+            return progress(floor, namespace, false);
+        }
+
+        public MucRecoveryProgress progress(long floor, String namespace, boolean cursorOnly) {
             try {
-                final JSONObject progress = new JSONObject(encoded).getJSONObject("progress");
+                final JSONObject progress = new JSONObject(encoded)
+                        .getJSONObject(cursorOnly ? "cursorOnlyProgress" : "progress");
                 if (!Objects.equals(clear, progress.optString("clear", null))
                         || !namespace.equals(progress.getString("namespace"))
                         || progress.getLong("floor") < 0 || floor < progress.getLong("floor")) return null;
@@ -2066,7 +2116,9 @@ public class Conversation extends AbstractEntity
                 if (after != null && (after.isBlank() || after.length() > 1024)) return null;
                 return new MucRecoveryProgress(after, progress.optBoolean("recent"),
                         Math.max(0, progress.getLong("pages")), Math.max(0, progress.optLong("deferredUntil", 0)),
-                        progress.optBoolean("rejectedAfter"), progress.optBoolean("rejectedAnchor"));
+                        progress.optBoolean("rejectedAfter"), progress.optBoolean("rejectedAnchor"), cursorOnly,
+                        cursorOnly && anchor.getReference() != null
+                                && anchor.getReference().equals(progress.optString("continuityAnchor", null)));
             } catch (JSONException invalid) {
                 return null;
             }
@@ -2074,7 +2126,13 @@ public class Conversation extends AbstractEntity
     }
 
     public record MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil,
-                                      boolean rejectedAfter, boolean rejectedAnchor) {
+                                      boolean rejectedAfter, boolean rejectedAnchor, boolean cursorOnly,
+                                      boolean continuousFromAnchor) {
+        public MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil,
+                                   boolean rejectedAfter, boolean rejectedAnchor) {
+            this(after, recent, pages, deferredUntil, rejectedAfter, rejectedAnchor, false, false);
+        }
+
         public MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil) {
             this(after, recent, pages, deferredUntil, false, false);
         }
@@ -2106,14 +2164,21 @@ public class Conversation extends AbstractEntity
             data.put("after", progress.after());
             data.put("recent", progress.recent());
             data.put("pages", progress.pages());
-            data.put("floor", progress.rejectedAfter()
+            data.put("floor", progress.rejectedAfter() && !progress.cursorOnly()
                     ? new JSONObject(expected.encoded()).getJSONObject("progress").getLong("floor") : floor);
             data.put("clear", expected.clear());
             data.put("namespace", namespace);
             if (progress.deferredUntil() > 0) data.put("deferredUntil", progress.deferredUntil());
             if (progress.rejectedAfter()) data.put("rejectedAfter", true);
             if (progress.rejectedAnchor()) data.put("rejectedAnchor", true);
-            value.put("progress", data);
+            if (progress.cursorOnly()) {
+                // A server cursor orders results but cannot establish the age of the covered interval.
+                value.put("progress", new JSONObject(expected.encoded()).optJSONObject("progress"));
+                if (progress.continuousFromAnchor()) data.put("continuityAnchor", expected.anchor().getReference());
+                value.put("cursorOnlyProgress", data);
+            } else {
+                value.put("progress", data);
+            }
             replacement = value.toString();
         } catch (JSONException invalid) {
             throw new IllegalStateException("Cannot encode MUC recovery progress", invalid);

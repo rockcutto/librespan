@@ -357,6 +357,127 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(1, h.service.mamRequests.size());
     }
 
+    @Test public void manualInvisiblePagesResumeFromLastCommittedCursorAfterColdRestore() throws Exception {
+        final var h = readyForManualHistory();
+        final long end = h.floorTime + 40_000;
+        manualPage(h, end);
+        archivedControl(h, 1, 30, false);
+        h.finishMessages(1, false, 30, 30);
+        archivedControl(h, 2, 20, false);
+        h.finishMessages(2, false, 20, 20);
+        assertEquals("archive-20", h.cursor(3, "before"));
+        h.service.holdRecoveryWrites = true;
+        archivedControl(h, 3, 10, false);
+        h.finishMessages(3, false, 10, 10);
+
+        assertEquals(4, h.service.mamRequests.size());
+        final var oldRow = new android.content.ContentValues(h.service.saved);
+        h.service.heldRecoveryWrites.remove(0).run();
+        h.drain();
+        final var committedRow = new android.content.ContentValues(h.service.saved);
+
+        final var beforeCommit = new MamTestHarness(oldRow, h.f.account, h.service.rows);
+        manualPage(beforeCommit, end + 1000);
+        assertEquals("archive-20", beforeCommit.cursor(0, "before"));
+        assertEquals(end, beforeCommit.query(0).getEnd());
+
+        final var afterCommit = new MamTestHarness(committedRow, h.f.account, h.service.rows);
+        manualPage(afterCommit, end + 1000);
+        assertEquals("archive-10", afterCommit.cursor(0, "before"));
+        assertEquals(end, afterCommit.query(0).getEnd());
+    }
+
+    @Test public void rejectedManualCursorIsSkippedAfterRestartAndReplaysOriginalBounds() throws Exception {
+        final var h = readyForManualHistory();
+        final long end = h.floorTime + 40_000;
+        manualPage(h, end);
+        archivedControl(h, 1, 30, false);
+        h.finishMessages(1, false, 30, 30);
+        h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        assertNull(h.cursor(3, "before"));
+        assertEquals(end, h.query(3).getEnd());
+
+        final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        manualPage(restarted, end - 5000);
+        assertNull(restarted.cursor(0, "before"));
+        assertEquals(end, restarted.query(0).getEnd());
+        archivedControl(restarted, 0, 30, false);
+        restarted.finishMessages(0, false, 30, 30);
+        assertEquals(1, restarted.service.mamRequests.size());
+    }
+
+    @Test public void secondManualCursorRejectionIsRememberedWithoutAnotherFallback() throws Exception {
+        final var h = readyForManualHistory();
+        final long end = h.floorTime + 40_000;
+        manualPage(h, end);
+        archivedControl(h, 1, 30, false);
+        h.finishMessages(1, false, 30, 30);
+        h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        archivedControl(h, 3, 29, false);
+        h.finishMessages(3, false, 29, 29);
+        assertEquals("archive-29", h.cursor(4, "before"));
+        h.service.mamCallbacks.get(4).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        assertEquals(5, h.service.mamRequests.size());
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        final var saved = reopened.f.room.readMucManualPage(reopened.f.room.getMucManualPageState(), MAM, 0);
+        assertEquals("archive-29", saved.cursor());
+        assertTrue(saved.rejected());
+        manualPage(reopened, end - 5000);
+        assertNull(reopened.cursor(0, "before"));
+        assertEquals(end, reopened.query(0).getEnd());
+    }
+
+    @Test public void stableEmptyManualPageStaysExhaustedAfterRestart() throws Exception {
+        final var h = readyForManualHistory();
+        final long end = h.floorTime + 40_000;
+        manualPage(h, end);
+        h.finish(1, true, null, null);
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        manualPage(reopened, end + 5000);
+        assertTrue(reopened.service.mamRequests.isEmpty());
+        assertFalse(reopened.f.room.hasMessagesLeftOnServer());
+    }
+
+    @Test public void clearHistoryFencesInFlightManualWriteAndInvalidatesSavedCursor() throws Exception {
+        final var h = readyForManualHistory();
+        final long end = h.floorTime + 40_000;
+        manualPage(h, end);
+        archivedControl(h, 1, 30, false);
+        h.finishMessages(1, false, 30, 30);
+        h.service.holdRecoveryWrites = true;
+        archivedControl(h, 2, 20, false);
+        h.finishMessages(2, false, 20, 20);
+        final var old = h.f.room.getMucManualPageState();
+        h.f.room.setLastClearHistory(h.floorTime, "clear-id");
+        h.service.heldRecoveryWrites.remove(0).run();
+        h.drain();
+        assertNull(h.f.room.readMucManualPage(h.f.room.getMucManualPageState(), MAM, 0));
+        assertEquals(old.encoded(), h.f.room.getMucManualPageState().encoded());
+        assertEquals(3, h.service.mamRequests.size());
+    }
+
+    private MamTestHarness readyForManualHistory() throws Exception {
+        final var h = fresh();
+        h.join();
+        h.finish(0, true, null, null);
+        return h;
+    }
+
+    private static void manualPage(MamTestHarness h, long end) {
+        final var opts = h.f.room.getMucOptions();
+        opts.setOnline();
+        if (!opts.mamSupport()) {
+            final var disco = new Iq(Iq.Type.RESULT);
+            disco.addChild("query", Namespace.DISCO_INFO).addChild("feature").setAttribute("var", MAM);
+            opts.updateConfiguration(new eu.siacs.conversations.entities.ServiceDiscoveryResult(disco));
+        }
+        h.service.getMessageArchiveService().queryHistoryPage(h.f.room, end, true, (count, room) -> {});
+        h.drain();
+    }
+
     private static void archivedControl(MamTestHarness h, int page, int n, boolean tombstone) {
         final var envelope = h.envelope(h.id(page), n, h.floorTime + n * 1000L);
         final var forwarded = (Forwarded) envelope.findChild("result", MAM).findChild("forwarded", Namespace.FORWARD);

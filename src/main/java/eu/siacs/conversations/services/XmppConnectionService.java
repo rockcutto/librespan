@@ -8389,8 +8389,12 @@ public class XmppConnectionService extends Service {
                             synchronized (pendingMucCatchups) {
                                 if (destroyed || dispatchedMucCatchups.get(room) != request) return;
                             }
-                            if (room.getMucRecoveryAnchor() == null) finishDurableMucRecovery(room, request, outcome);
-                            else startOlderMucRecovery(room, request);
+                            final var older = room.getMucRecoveryState();
+                            if (older == null || !archive.canRecoverOlderRange(room, older)) {
+                                finishDurableMucRecovery(room, request, outcome);
+                            } else {
+                                startOlderMucRecovery(room, request);
+                            }
                         }));
             }
             return;
@@ -8537,8 +8541,7 @@ public class XmppConnectionService extends Service {
     }
 
     boolean hasCurrentUnresolvedMamArchive(Conversation room) {
-        return room.hasUnavailableDeferredMamArchiveSince(
-                MessageArchiveService.mucAutomaticCutoff(System.currentTimeMillis()));
+        return room.hasUnavailableDeferredMamArchiveSince(getMessageArchiveService().currentUnresolvedFloor(room));
     }
 
     /** Coverage of the requested automatic recovery window. Older history is loaded on demand. */
@@ -8676,6 +8679,10 @@ public class XmppConnectionService extends Service {
 
     ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
         return scheduleServiceTask(task, delayMillis, TimeUnit.MILLISECONDS);
+    }
+
+    void sendMamArchiveTimeIq(Account account, Iq packet, java.util.function.Consumer<Iq> callback, long seconds) {
+        sendIqPacket(account, packet, response -> dispatchMucJoinCatchup(() -> callback.accept(response)), seconds);
     }
 
     boolean sendMucRecoveryIq(XmppConnection connection, long generation, Iq packet,
@@ -12005,11 +12012,12 @@ public class XmppConnectionService extends Service {
         return PreferenceManager.getDefaultSharedPreferences(getApplicationContext());
     }
 
+    long getAutomaticMessageDeletionSeconds() {
+        return getLongPreference(AppSettings.AUTOMATIC_MESSAGE_DELETION, R.integer.automatic_message_deletion);
+    }
+
     public long getAutomaticMessageDeletionDate() {
-        final long timeout =
-                getLongPreference(
-                        AppSettings.AUTOMATIC_MESSAGE_DELETION,
-                        R.integer.automatic_message_deletion);
+        final long timeout = getAutomaticMessageDeletionSeconds();
         return timeout == 0 ? timeout : (System.currentTimeMillis() - (timeout * 1000));
     }
 

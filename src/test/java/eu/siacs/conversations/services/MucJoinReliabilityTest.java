@@ -458,7 +458,11 @@ public class MucJoinReliabilityTest {
             return rooms;
         }
         @Override public AvatarService getAvatarService() { return avatars; }
-        @Override public long getAutomaticMessageDeletionDate() { return 0L; }
+        long archiveRetentionSeconds;
+        long archiveRetentionDate;
+
+        @Override long getAutomaticMessageDeletionSeconds() { return archiveRetentionSeconds; }
+        @Override public long getAutomaticMessageDeletionDate() { return archiveRetentionDate; }
         @Override public void updateAccountUi() {}
         @Override public void scheduleWakeUpCall(long millis, int requestCode) {}
         @Override public boolean useTorToConnect() { return true; }
@@ -482,7 +486,27 @@ public class MucJoinReliabilityTest {
             conversation.getMucOptions().setPassword(value);
             return true;
         }
+        Long archiveTimeOffset = 0L;
+        java.util.function.LongSupplier archiveWallTime = System::currentTimeMillis;
+        Jid archiveTimeSender;
+
+        @Override void sendMamArchiveTimeIq(Account account, Iq iq, Consumer<Iq> callback, long seconds) {
+            sendIqPacket(account, iq, callback, seconds);
+        }
+
         @Override public void sendIqPacket(Account account, Iq iq, Consumer<Iq> callback, Long timeout) {
+            if (iq.hasChild("time", MessageArchiveService.ENTITY_TIME)) {
+                if (archiveTimeOffset == null) {
+                    callback.accept(Iq.TIMEOUT);
+                } else {
+                    final var response = new Iq(Iq.Type.RESULT);
+                    response.setFrom(archiveTimeSender == null ? iq.getTo() : archiveTimeSender);
+                    response.addChild("time", MessageArchiveService.ENTITY_TIME).addChild("utc")
+                            .setContent(java.time.Instant.ofEpochMilli(archiveWallTime.getAsLong() + archiveTimeOffset).toString());
+                    callback.accept(response);
+                }
+                return;
+            }
             iqs.add(callback); iqTimeouts.add(timeout);
         }
         @Override public void sendPresencePacket(Account account, Presence packet) {

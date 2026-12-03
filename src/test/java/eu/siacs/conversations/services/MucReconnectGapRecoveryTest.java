@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.entities.Message;
+import eu.siacs.conversations.xmpp.mam.MamReference;
 import java.util.List;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -14,6 +15,42 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE, sdk = 34)
 public class MucReconnectGapRecoveryTest {
+    @Test
+    public void reconnectGapWithoutUtcResumesAfterRestartAndMarksOnlyNewMessagesUnread() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.archiveTimeOffset = null;
+        assertTrue(h.f.room.persistMucReconnectGap(h.f.room.getMucRecoveryState(),
+                new MamReference(h.floorTime, "recent-tail"), h.service::writeMucRecoveryAnchorRow));
+        h.join();
+        assertEquals("recent-tail", h.cursor(0, "after"));
+        h.parser.accept(h.envelope(h.id(0), 11, h.floorTime - 1000));
+        h.finishMessages(0, false, 11, 11);
+        assertFalse(h.service.rows.get("archive-11").isRead());
+        final var progress = h.f.room.getMucReconnectGap().progress(0, MAM, true);
+        assertEquals("archive-11", progress.after());
+        assertTrue(progress.continuousFromAnchor());
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.archiveTimeOffset = null;
+        reopened.join();
+        assertEquals("archive-11", reopened.cursor(0, "after"));
+        reopened.parser.accept(reopened.live(13, h.floorTime + 1_000));
+        final var duplicate = reopened.service.rows.get("archive-13");
+        duplicate.markRead();
+        reopened.parser.accept(reopened.envelope(reopened.id(0), 12, h.floorTime - 500));
+        reopened.parser.accept(reopened.envelope(reopened.id(0), 13, h.floorTime + 1_000));
+        reopened.finishMessages(0, true, 12, 13);
+
+        assertNull(reopened.f.room.getMucReconnectGap());
+        assertFalse(reopened.service.rows.get("archive-12").isRead());
+        assertTrue(reopened.service.rows.get("archive-13").isRead());
+        assertEquals("floor:opaque:z", reopened.cursor(1, "after"));
+        reopened.finish(1, true, null, null);
+        assertNull(reopened.f.room.getMucRecoveryState());
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
+                reopened.service.getMucHistoryRecoveryState(reopened.f.room));
+    }
+
     @Test
     public void twoDisconnectsFillTheNewGapWhileAnOlderPageStillFails() throws Exception {
         final var h = new MamTestHarness();

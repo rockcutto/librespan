@@ -21,7 +21,7 @@ public final class MamDiagnostics {
     public enum Reason {
         NEXT, COMPLETE, WINDOW_COVERED, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
         TIMEOUT_NO_RESULT, TIMEOUT_AWAITING_FIN, TIMEOUT_LOCAL_PROCESSING, SERVER_WAIT, GAP_COVERED, OLDER_RANGE_COVERED,
-        GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND,
+        GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND, UNTRUSTED_WINDOW, RETENTION_CHANGED,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED,
         TRANSPORT_WRITE_PENDING, RESULT_REJECTED_BY_CLIENT, SCHEDULER_REJECTED, SERVICE_SHUTDOWN,
         RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
@@ -249,6 +249,10 @@ public final class MamDiagnostics {
                     + " nick_match=" + facts.sameNick() + " in_occupant=" + facts.incomingOccupant()
                     + " local_occupant=" + facts.localOccupant() + " occupant_match=" + facts.sameOccupant()
                     + " row=" + facts.row() + " edited=" + facts.edited() + " scs=" + facts.storage());
+        }
+
+        void archiveClock(String source, String fallback) {
+            log("event=ARCHIVE_CLOCK source=" + source + " fallback=" + fallback);
         }
 
         void deadline(Reason reason, int admitted, int processing, long localMillis) {

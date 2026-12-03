@@ -136,11 +136,259 @@ public class MucAutomaticHistoryWindowTest {
     }
 
     @Test
+    public void archiveServiceClockKeepsFreshResultsWithEitherEightDayOffset() throws Exception {
+        for (long offset : new long[]{-TimeUnit.DAYS.toMillis(8), TimeUnit.DAYS.toMillis(8)}) {
+            final var h = expiredAnchor();
+            h.service.archiveTimeOffset = offset;
+            final long serverNow = System.currentTimeMillis() + offset;
+            h.service.archiveWallTime = () -> serverNow - offset;
+            h.f.room.setMucRecoveryAnchor(new MamReference(serverNow - TimeUnit.DAYS.toMillis(12), "old"));
+            h.join();
+            assertEquals(serverNow - eu.siacs.conversations.Config.MAM_MAX_CATCHUP, h.query(0).getStart());
+
+            h.parser.accept(h.envelope(h.id(0), 30, serverNow - 1000));
+            h.finishMessages(0, false, 30, 30);
+            assertEquals(serverNow - eu.siacs.conversations.Config.MAM_MAX_CATCHUP, h.query(1).getStart());
+            h.finish(1, true, null, null);
+            assertEquals(serverNow - 1000, h.service.rows.get("archive-30").getTimeSent());
+            assertNull(h.f.room.getMucRecoveryState());
+            assertEquals(serverNow - eu.siacs.conversations.Config.MAM_MAX_CATCHUP, h.f.room.getMucDeferredHistory().get(0).end());
+        }
+    }
+
+    @Test
+    public void wallClockJumpThatMovesRetentionCannotConfirmTheInFlightWindow() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(30);
+        h.service.archiveRetentionDate = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(30);
+        h.join();
+        final long floor = h.query(0).getStart();
+        h.service.archiveRetentionDate += TimeUnit.DAYS.toMillis(16);
+        h.finish(0, true, null, null);
+        assertEquals(1, h.service.mamRequests.size());
+        assertTrue(floor > 0);
+        assertNotNull(h.f.room.getMucRecoveryState());
+        assertTrue(h.f.room.getMucDeferredHistory().isEmpty());
+    }
+
+    @Test
+    public void emptyStableFinClosesAnchoredRangeWithoutArchiveClock() throws Exception {
+        for (boolean timeout : new boolean[]{true, false}) {
+            final var h = expiredAnchor();
+            if (timeout) h.service.archiveTimeOffset = null;
+            else h.service.archiveTimeSender = eu.siacs.conversations.xmpp.Jid.of("other.example");
+            h.join();
+            assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());
+            assertEquals(0, h.query(0).getStart());
+            assertEquals("deep-anchor", h.cursor(0, "after"));
+            h.finish(0, true, null, null);
+            assertNull(h.f.room.getMucRecoveryState());
+            assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
+                    h.service.getMucHistoryRecoveryState(h.f.room));
+            assertEquals(1, h.service.mamRequests.size());
+        }
+    }
+
+    @Test
+    public void untrustedWindowCanSaveOneRecentPageWithoutClaimingCoverage() throws Exception {
+        final var h = expiredAnchor();
+        h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime));
+        h.service.archiveTimeOffset = null;
+        h.join();
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
+        h.parser.accept(h.envelope(h.id(0), 30, h.floorTime - TimeUnit.DAYS.toMillis(8)));
+        h.finishMessages(0, true, 30, 30);
+        assertTrue(h.service.rows.containsKey("archive-30"));
+        assertNotNull(h.f.room.getMucRecoveryState());
+        assertTrue(h.f.room.getMucDeferredHistory().isEmpty());
+        assertEquals(1, h.service.mamRequests.size());
+    }
+
+    @Test
+    public void archiveTimeFallbackDiagnosticUsesOnlyAnAnonymousReason() throws Exception {
+        org.junit.Assume.assumeTrue(eu.siacs.conversations.BuildConfig.DEBUG);
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        h.finish(0, true, null, null);
+        final String report = eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics.report();
+        assertTrue(report.contains("event=ARCHIVE_CLOCK source=TIMEOUT fallback=CURSOR_ONLY"));
+        assertFalse(report.contains(h.f.room.getJid().toString()));
+        assertFalse(report.contains("deep-anchor"));
+    }
+
+    @Test
+    public void cursorOnlyPassStopsAfterThreePagesAndResumesFromDurableCursor() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        for (int page = 0; page < 3; page++) {
+            assertEquals(page == 0 ? "deep-anchor" : "archive-" + page, h.cursor(page, "after"));
+            h.result(page, page + 1);
+            h.finishMessages(page, false, page + 1, page + 1);
+        }
+        assertEquals(3, h.service.mamRequests.size());
+        assertEquals(3, h.service.rows.size());
+        assertTrue(h.f.room.getMucDeferredHistory().isEmpty());
+        assertNull(h.f.room.getMucRecoveryState().progress(0, MAM));
+        final var progress = h.f.room.getMucRecoveryState().progress(0, MAM, true);
+        assertEquals("archive-3", progress.after());
+        assertTrue(progress.continuousFromAnchor());
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.archiveTimeOffset = null;
+        reopened.join();
+        assertEquals("archive-3", reopened.cursor(0, "after"));
+        reopened.result(0, 4);
+        reopened.finishMessages(0, true, 4, 4);
+        assertEquals(1, reopened.service.mamRequests.size());
+        assertTrue(reopened.service.rows.containsKey("archive-4"));
+        assertNull(reopened.f.room.getMucRecoveryState());
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
+                reopened.service.getMucHistoryRecoveryState(reopened.f.room));
+    }
+
+    @Test
+    public void trustedClockDoesNotPromoteCursorOnlyProgressToCoverage() throws Exception {
+        final var h = expiredAnchor();
+        saveLegacyCheckpoint(h);
+        h.service.archiveTimeOffset = null;
+        h.join();
+        assertEquals("deep-anchor", h.cursor(0, "after"));
+        h.result(0, 65);
+        h.finishMessages(0, false, 65, 65);
+        assertEquals("archive-65", h.f.room.getMucRecoveryState().progress(0, MAM, true).after());
+        assertEquals("archive-64", h.f.room.getMucRecoveryState().progress(0, MAM).after());
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.join();
+        assertWindowOnWire(reopened, 0);
+        assertEquals("archive-64", reopened.cursor(0, "after"));
+    }
+
+    @Test
+    public void rejectedCursorWithoutUtcIsRememberedAndNextPassUsesOnlyNewestPreview() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        h.service.mamCallbacks.get(0).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        assertEquals(1, h.service.mamRequests.size());
+        final var progress = h.f.room.getMucRecoveryState().progress(0, MAM, true);
+        assertEquals("deep-anchor", progress.after());
+        assertTrue(progress.rejectedAfter());
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.archiveTimeOffset = null;
+        reopened.join();
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, reopened.query(0).getPagingOrder());
+        assertNull(reopened.cursor(0, "after"));
+        reopened.finish(0, true, null, null);
+        assertNotNull(reopened.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void unstableFinWithoutUtcDoesNotSaveCursor() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        h.result(0, 1);
+        h.finishUnstable(0, "archive-1", "archive-1");
+        assertNotNull(h.f.room.getMucRecoveryState());
+        assertNull(h.f.room.getMucRecoveryState().progress(0, MAM, true));
+        assertEquals(1, h.service.mamRequests.size());
+    }
+
+    @Test
+    public void legacyCursorWithoutOriginalBoundaryCannotCompleteTheRange() throws Exception {
+        final var h = expiredAnchor();
+        h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime));
+        assertTrue(h.f.room.persistMucRecoveryProgress(h.f.room.getMucRecoveryState(), 0, MAM,
+                new MucRecoveryProgress("legacy-after", false, 1, 0, false, false, true, false),
+                h.service::writeMucRecoveryAnchorRow));
+        h.service.archiveTimeOffset = null;
+        h.join();
+        assertEquals("legacy-after", h.cursor(0, "after"));
+        h.result(0, 9);
+        h.finishMessages(0, true, 9, 9);
+        final var checkpoint = h.f.room.getMucRecoveryState().progress(0, MAM, true);
+        assertEquals("archive-9", checkpoint.after());
+        assertFalse(checkpoint.continuousFromAnchor());
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+    }
+
+    @Test
+    public void rejectedOriginalAnchorKeepsTheLegacyCursorWithoutPromotingIt() throws Exception {
+        final var h = expiredAnchor();
+        assertTrue(h.f.room.persistMucRecoveryProgress(h.f.room.getMucRecoveryState(), 0, MAM,
+                new MucRecoveryProgress("legacy-after", false, 1, 0, false, false, true, false),
+                h.service::writeMucRecoveryAnchorRow));
+        h.service.archiveTimeOffset = null;
+        h.join();
+        assertEquals("deep-anchor", h.cursor(0, "after"));
+        h.service.mamCallbacks.get(0).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        final var progress = h.f.room.getMucRecoveryState().progress(0, MAM, true);
+        assertEquals("legacy-after", progress.after());
+        assertTrue(progress.rejectedAnchor());
+        assertFalse(progress.continuousFromAnchor());
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.archiveTimeOffset = null;
+        reopened.join();
+        assertEquals("legacy-after", reopened.cursor(0, "after"));
+        reopened.finish(0, true, null, null);
+        assertNotNull(reopened.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void unresolvedClassificationUsesLastVerifiedUtcAfterTtlAndFailedRefresh() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = -TimeUnit.DAYS.toMillis(8);
+        h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime + h.service.archiveTimeOffset, "recent-archive-cursor"));
+        h.join();
+        h.finish(0, true, null, null);
+        final long floor = h.service.getMessageArchiveService().currentUnresolvedFloor(h.f.room);
+        final long withheld = floor + TimeUnit.DAYS.toMillis(1);
+        h.f.room.setUnavailableDeferredMamArchive(new eu.siacs.conversations.entities.Conversation.DeferredMamStats(1, withheld));
+        assertTrue(h.service.hasCurrentUnresolvedMamArchive(h.f.room));
+
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(61));
+        assertEquals(floor + TimeUnit.SECONDS.toMillis(61),
+                h.service.getMessageArchiveService().currentUnresolvedFloor(h.f.room));
+        assertTrue(h.service.hasCurrentUnresolvedMamArchive(h.f.room));
+        h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime, "new-anchor"));
+        h.service.archiveTimeOffset = null;
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        h.finish(1, true, null, null);
+        assertTrue(h.service.hasCurrentUnresolvedMamArchive(h.f.room));
+    }
+
+    @Test
+    public void unresolvedWithoutAnyVerifiedUtcIsConservativelyCurrent() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        h.finish(0, true, null, null);
+        h.f.room.setUnavailableDeferredMamArchive(new eu.siacs.conversations.entities.Conversation.DeferredMamStats(
+                1, h.floorTime - TimeUnit.DAYS.toMillis(20)));
+        assertEquals(0, h.service.getMessageArchiveService().currentUnresolvedFloor(h.f.room));
+        assertEquals(XmppConnectionService.MucArchiveCoverage.COVERED_WITH_UNRESOLVED,
+                h.service.getMucArchiveCoverage(h.f.room));
+    }
+
+    @Test
     public void aDeferredInternalGapCanBeLoadedAcrossReopenEvenWhenTheDeviceClockIsAhead() throws Exception {
         final var h = expiredAnchor();
-        final long serverNow = h.floorTime - TimeUnit.DAYS.toMillis(8);
+        h.service.archiveTimeOffset = -TimeUnit.DAYS.toMillis(8);
+        final long deviceNow = System.currentTimeMillis();
+        h.service.archiveWallTime = () -> deviceNow;
+        final long serverNow = deviceNow + h.service.archiveTimeOffset;
+        final long cutoff = MessageArchiveService.mucAutomaticCutoff(serverNow);
         final var old = new eu.siacs.conversations.entities.Message(h.f.room, "already stored", 0);
-        old.setTime(serverNow - TimeUnit.DAYS.toMillis(1));
+        old.setTime(cutoff - TimeUnit.DAYS.toMillis(1));
         old.setServerMsgId("archive-1");
         old.setRoomStanzaId("archive-1");
         assertTrue(h.service.persistIncomingMessage(old));
@@ -148,18 +396,11 @@ public class MucAutomaticHistoryWindowTest {
         h.f.room.setMucRecoveryAnchor(new MamReference(old.getTimeSent(), "archive-1"));
         h.join();
         assertNull(h.cursor(0, "after"));
-        assertWindowOnWire(h, 0);
-        // A later locally stored range brackets the skipped one. An empty FIN proves only the
-        // requested timestamp window, even if server time is far behind the device.
-        final var recent = new eu.siacs.conversations.entities.Message(h.f.room, "later local range", 0);
-        recent.setTime(h.floorTime - 3000);
-        recent.setServerMsgId("archive-10");
-        recent.setRoomStanzaId("archive-10");
-        assertTrue(h.service.persistIncomingMessage(recent));
-        h.f.room.add(recent);
-        h.finish(0, true, null, null);
+        assertEquals(cutoff, h.query(0).getStart());
+        h.parser.accept(h.envelope(h.id(0), 10, serverNow - 3000));
+        h.finishMessages(0, true, 10, 10);
+        assertTrue(h.service.rows.containsKey("archive-10"));
         assertNull(h.f.room.getMucRecoveryState());
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=WINDOW_COVERED complete=false"));
         assertEquals(XmppConnectionService.MucArchiveCoverage.WINDOW_COVERED_WITH_DEFERRED_HISTORY,
                 h.service.getMucArchiveCoverage(h.f.room));
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
@@ -170,28 +411,36 @@ public class MucAutomaticHistoryWindowTest {
 
         h.service.failureAt = h.service.calls + 1;
         loadGap(h, 1, gap);
-        h.parser.accept(h.envelope(h.id(1), 2, serverNow - 1000));
+        h.parser.accept(h.envelope(h.id(1), 2, cutoff - 2000));
         h.finishMessages(1, false, 2, 2);
         assertEquals(gap, h.f.room.getMucDeferredHistory().get(0));
         assertEquals("ordinary-backward-cursor", h.f.room.getFirstMamReference());
         assertFalse(h.service.rows.containsKey("archive-2"));
 
         loadGap(h, 2, gap);
-        h.parser.accept(h.envelope(h.id(2), 2, serverNow - 1000));
+        h.parser.accept(h.envelope(h.id(2), 2, cutoff - 2000));
         h.finishMessages(2, false, 2, 2);
         assertEquals(3, h.service.mamRequests.size());
         assertTrue(h.service.rows.get("archive-2").isRead());
         assertEquals("archive-2", h.f.room.getMucDeferredHistory().get(0).after());
         assertEquals("ordinary-backward-cursor", h.f.room.getFirstMamReference());
 
+        h.service.getMessageArchiveService().queryHistoryPage(h.f.room, serverNow, true, (count, room) -> {});
+        h.parser.accept(h.envelope(h.id(3), 9, serverNow - 10_000));
+        h.finishMessages(3, false, 9, 9);
+        assertEquals("archive-2", h.f.room.getMucDeferredHistory().get(0).after());
+
         final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        assertEquals("archive-9", reopened.f.room.readMucManualPage(reopened.f.room.getMucManualPageState(), MAM, 0).cursor());
+        reopened.service.archiveTimeOffset = h.service.archiveTimeOffset;
+        reopened.service.archiveWallTime = h.service.archiveWallTime;
         reopened.f.room.add(reopened.service.rows.get("archive-10"));
         reopened.join();
         reopened.finish(0, true, null, null);
         final var savedGap = reopened.f.room.getMucDeferredHistory().get(0);
         assertEquals("archive-2", savedGap.after());
         loadGap(reopened, 1, savedGap);
-        reopened.parser.accept(reopened.envelope(reopened.id(1), 3, serverNow));
+        reopened.parser.accept(reopened.envelope(reopened.id(1), 3, cutoff - 1000));
         reopened.finishMessages(1, true, 3, 3);
         assertTrue(reopened.f.room.getMucDeferredHistory().isEmpty());
         assertTrue(MamTestHarness.restore(reopened.service.saved, reopened.f.account).getMucDeferredHistory().isEmpty());

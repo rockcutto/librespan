@@ -245,12 +245,12 @@ public class MamDurableRecoveryTest {
         assertNull(h.f.room.getMucRecoveryAnchor());
     }
 
-    @Test public void cursorBasedRecoveryKeepsItsCursorWithAClockAheadInsideThePolicy() throws Exception {
+    @Test public void futureLocalAnchorKeepsItsServerCursorWithinTheTrustedWindow() throws Exception {
         var h = new MamTestHarness();
         h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() + 120_000, "opaque-future"));
         h.join();
         assertEquals("opaque-future", h.cursor(0, "after"));
-        assertEquals(0L, h.query(0).getStart());
+        assertTrue(h.query(0).getStart() >= MessageArchiveService.mucAutomaticCutoff(h.floorTime + 60_000));
         assertEquals(0L, h.query(0).getEnd());
         h.result(0, 1); h.finishMessages(0, true, 1, 1);
         assertNull(h.f.room.getMucRecoveryAnchor());
