@@ -94,7 +94,7 @@
     <string name="delete_file_dialog_msg">Вы уверены, что хотите удалить этот файл?\n\n<b>Предупреждение:</b> Данная операция не удалит копии этого файла, хранящиеся на других устройствах или серверах.</string>
     <string name="also_end_conversation">Закрыть эту беседу</string>
     <string name="choose_presence">Выберите устройство</string>
-    <string name="send_unencrypted_message">Нешифрованное сообщение</string>
+    <string name="send_unencrypted_message">Без шифрования</string>
     <string name="send_message">Сообщение</string>
     <string name="send_message_to_x">Сообщение для %s</string>
     <string name="send_omemo_message">Сообщение</string>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="message_subject">Registro del dispositivo Android</string>
+    <string name="acquiring_log_progress_dialog_message">Recopilando el registro del sistema…</string>
+    <string name="chooser_title">Elige una aplicación para enviar el registro</string>
+    <string name="failed_to_get_log_message">No se pudo obtener el registro del sistema.</string>
+    <string name="main_dialog_text">Esta aplicación intentará recopilar el registro del dispositivo.\nEl registro recopilado se enviará mediante una aplicación que elijas.\nTambién podrás revisar y modificar los datos que se enviarán.</string>
+    <string name="device_info_fmt">Versión del recopilador de registros: %1$s\nModelo del dispositivo: %2$s\nVersión de Android: %3$s\nNivel de API de Android: %4$d\nNúmero de compilación: %5$s\n</string>
+</resources>

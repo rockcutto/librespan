@@ -1,13 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- Spanish onboarding resources adapted from the existing Conversations translation. -->
+    <string name="welcome_sign_in">Iniciar sesión</string>
     <string name="pick_a_server">Elige tu proveedor XMPP</string>
-    <string name="create_new_account">Crear nueva cuenta</string>
-    <string name="magic_create_text_on_x">Has sido invitado a %1$s. Te guiaremos durante el proceso de creación de la cuenta.\nCuando selecciones %1$s como proveedor podrás comunicarte con usuarios de otros servidores proporcionándoles tu dirección XMPP completa. </string>
-    <string name="magic_create_text_fixed">Has sido invitado a %1$s. Un nombre de usuario ya ha sido escogido para ti. Te guiaremos durante el proceso de creación de la cuenta.\nPodrás comunicarte con otros usuarios de otros servidores proporcionándoles tu dirección XMPP completa. </string>
+    <string name="use_conversations.im">Registrarse en un servidor XMPP</string>
+    <string name="create_new_account">Crear una cuenta nueva</string>
+    <string name="do_you_have_an_account">Inicia sesión con una cuenta XMPP existente, crea una nueva o restaura una copia de seguridad.</string>
+    <string name="server_select_text">XMPP es una red de mensajería independiente del proveedor. Elige un proveedor XMPP que permita registrar cuentas e introduce la dirección XMPP completa (JID) que quieras crear.</string>
+    <string name="magic_create_text_on_x">Has recibido una invitación a %1$s. Te guiaremos durante el proceso de creación de la cuenta.\nSi eliges %1$s como proveedor, podrás comunicarte con usuarios de otros proveedores facilitándoles tu dirección XMPP completa.</string>
+    <string name="magic_create_text_fixed">Has recibido una invitación a %1$s. Ya se ha elegido un nombre de usuario para ti. Te guiaremos durante el proceso de creación de la cuenta.\nPodrás comunicarte con usuarios de otros proveedores facilitándoles tu dirección XMPP completa.</string>
     <string name="your_server_invitation">Tu invitación al servidor</string>
-    <string name="improperly_formatted_provisioning">Código de abastecimiento formateado incorrectamente</string>
+    <string name="improperly_formatted_provisioning">El código de configuración tiene un formato incorrecto</string>
     <string name="tap_share_button_send_invite">Pulsa el botón de compartir para enviar a tu contacto una invitación a %1$s.</string>
-    <string name="if_contact_is_nearby_use_qr">Si tu contacto está cerca, también puede escanear el código mostrado debajo para aceptar tu invitación.</string>
+    <string name="if_contact_is_nearby_use_qr">Si tu contacto está cerca, también puede escanear el código QR de abajo para aceptar tu invitación.</string>
     <string name="easy_invite_share_text">Únete a %1$s y chatea conmigo: %2$s</string>
-    <string name="share_invite_with">Comparte la invitación con…</string>
+    <string name="share_invite_with">Compartir invitación con…</string>
 </resources>

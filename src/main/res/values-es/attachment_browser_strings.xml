@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="attachments_title">Archivos adjuntos</string>
+    <string name="media_gallery_title">Galería multimedia</string>
+    <string name="attachments_media">Multimedia</string>
+    <string name="attachments_files">Archivos</string>
+    <string name="attachments_audio">Audio</string>
+    <string name="attachments_empty">No hay archivos adjuntos</string>
+    <string name="attachments_audio_playback_error">No se pudo reproducir el audio</string>
+    <string name="attachments_action_show_in_chat">Mostrar en el chat</string>
+    <string name="attachments_action_delete">Eliminar</string>
+</resources>

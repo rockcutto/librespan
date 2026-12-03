@@ -1080,6 +1080,9 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
         if ("de".equals(language)) {
             return R.string.neocont_language_german;
         }
+        if ("es".equals(language)) {
+            return R.string.neocont_language_spanish;
+        }
         return R.string.neocont_language_english;
     }
 
@@ -1087,7 +1090,7 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
         final LocaleListCompat applicationLocales = AppCompatDelegate.getApplicationLocales();
         if (!applicationLocales.isEmpty() && applicationLocales.get(0) != null) {
             final String language = applicationLocales.get(0).getLanguage();
-            if ("ru".equals(language) || "de".equals(language)) {
+            if ("ru".equals(language) || "de".equals(language) || "es".equals(language)) {
                 return language;
             }
             return "en";
@@ -1095,7 +1098,7 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
         final java.util.Locale locale = getResources().getConfiguration().getLocales().get(0);
         if (locale != null) {
             final String language = locale.getLanguage();
-            if ("ru".equals(language) || "de".equals(language)) {
+            if ("ru".equals(language) || "de".equals(language) || "es".equals(language)) {
                 return language;
             }
         }
@@ -1103,7 +1106,7 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
     }
 
     private void showAppLanguageDialog(final AppearanceChoicePreference preference) {
-        final String[] baseTags = {"ru", "en", "de"};
+        final String[] baseTags = {"ru", "en", "de", "es"};
         final String deviceLanguage = deviceAppLanguage();
         final String[] tags = new String[baseTags.length];
         int next = 0;
@@ -1155,7 +1158,7 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
                         .get(0);
         if (locale != null) {
             final String language = locale.getLanguage();
-            if ("ru".equals(language) || "de".equals(language)) {
+            if ("ru".equals(language) || "de".equals(language) || "es".equals(language)) {
                 return language;
             }
         }

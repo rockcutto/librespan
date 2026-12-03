@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="scs_own_edit_rejected">No se aceptó la edición. Vuelve a abrir el mensaje para editar su versión actual.</string>
+    <string name="scs_own_edit_pending">Edición guardada localmente. El envío aún no se ha confirmado.</string>
+</resources>

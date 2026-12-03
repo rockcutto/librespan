@@ -84,7 +84,7 @@
 \n
 \n<b>Achtung:</b> Dies löscht keine Kopien dieser Datei, die auf anderen Geräten oder Servern gespeichert sind. </string>
     <string name="choose_presence">Gerät auswählen</string>
-    <string name="send_unencrypted_message">Unverschlüsselt schreiben…</string>
+    <string name="send_unencrypted_message">Unverschlüsselt</string>
     <string name="send_message">Nachricht senden</string>
     <string name="send_message_to_x">Nachricht an %s senden</string>
     <string name="your_nick_has_been_changed">Dein Nickname wurde geändert</string>

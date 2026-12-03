@@ -295,6 +295,7 @@
     <string name="neocont_language_russian">Русский</string>
     <string name="neocont_language_english">English</string>
     <string name="neocont_language_german">Deutsch</string>
+    <string name="neocont_language_spanish">Español</string>
     <string name="neocont_licenses">Licenses</string>
     <string name="neocont_licenses_summary">Open-source licenses and third-party components</string>
     <string name="neocont_license_native_components">Native security and storage components</string>

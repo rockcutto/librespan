@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="ui_perf_title">Rendimiento de la interfaz</string>
+    <string name="ui_perf_summary">Recopila métricas numéricas locales durante el uso normal. La recopilación se pausa en esta pantalla y mientras se prepara o exporta un informe. Se reanuda al volver a los chats. Nunca se recopilan textos ni identificadores. Desactivada de forma predeterminada.</string>
+    <string name="ui_perf_enable">Recopilar datos de diagnóstico</string>
+    <string name="ui_perf_refresh">Actualizar resultados</string>
+    <string name="ui_perf_reset">Restablecer resultados</string>
+    <string name="ui_perf_copy">Copiar informe</string>
+    <string name="ui_perf_export">Exportar informe</string>
+    <string name="ui_perf_pref_summary">Tiempos, fotogramas y retrasos locales de la interfaz</string>
+    <string name="ui_perf_capture">Duración de la recopilación</string>
+    <string name="ui_perf_main">Retrasos del hilo principal</string>
+    <string name="ui_perf_frames">Rendimiento de los fotogramas</string>
+    <string name="ui_perf_refresh_stats">Estadísticas de actualización de la interfaz</string>
+    <string name="ui_perf_slow">Operaciones más lentas</string>
+    <string name="ui_perf_hitches">Retrasos recientes del hilo principal</string>
+    <string name="ui_perf_locks">Contención de bloqueos</string>
+    <string name="ui_perf_coverage">Cobertura y límites</string>
+    <string name="ui_perf_copied">Informe copiado</string>
+    <string name="ui_perf_exported">Informe exportado</string>
+    <string name="ui_perf_error">No se pudo exportar el informe</string>
+    <string name="ui_perf_busy">Se está preparando el informe; inténtalo de nuevo</string>
+</resources>
