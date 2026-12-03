@@ -1337,6 +1337,10 @@
 
     <string name="high_security_warning_title">Erhöhten Schutz aktivieren?</string>
     <string name="high_security_word_position">Wort Nr. %1$d</string>
+    <string name="swap_composer_buttons">Schaltflächen für Anhänge und Mikrofon tauschen</string>
+    <string name="composer_microphone_switch_hint">Mikrofon zum Aufnehmen gedrückt halten. Tippen, um zu Anhängen zu wechseln.</string>
+    <string name="composer_attachments_switch_hint">Anhänge. Gedrückt halten, um zum Mikrofon zu wechseln.</string>
+    <string name="slide_right_to_cancel_voice">Zum Abbrechen nach rechts wischen</string>
     <string name="hold_microphone_to_record">Mikrofon zum Aufnehmen gedrückt halten</string>
     <string name="huawei_protected_apps">Geschützte Apps</string>
     <string name="huawei_protected_apps_summary">Damit du auch bei ausgeschaltetem Bildschirm weiterhin Benachrichtigungen erhältst, musst du LibreSpan zur Liste der geschützten Apps hinzufügen.</string>

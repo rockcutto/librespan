@@ -78,6 +78,7 @@ public class SendButtonTool {
 
     public @DrawableRes static int getSendButtonImageResource(final SendButtonAction action) {
         return switch (action) {
+            case ATTACH -> R.drawable.ic_attach_file_24dp;
             case TEXT -> R.drawable.ic_send_24dp;
             case TAKE_PHOTO -> R.drawable.ic_camera_alt_24dp;
             case SEND_LOCATION -> R.drawable.ic_location_pin_24dp;
@@ -91,6 +92,7 @@ public class SendButtonTool {
     public static boolean shouldSendButtonBePrimary(SendButtonAction action, Presence.Status status) {
         switch (action) {
             case TEXT:
+            case ATTACH:
             case RECORD_VIDEO:
             case TAKE_PHOTO:
             case RECORD_VOICE:

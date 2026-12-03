@@ -1590,6 +1590,10 @@
     <string name="slide_left_to_cancel">‹ Desliza a la izquierda para cancelar</string>
     <string name="release_to_cancel_voice">Suelta para cancelar</string>
     <string name="release_to_send_voice">Suelta para enviar el mensaje de voz</string>
+    <string name="swap_composer_buttons">Intercambiar los botones de adjuntos y micrófono</string>
+    <string name="composer_microphone_switch_hint">Mantén pulsado el micrófono para grabar. Toca para cambiar a los adjuntos.</string>
+    <string name="composer_attachments_switch_hint">Adjuntos. Mantén pulsado para cambiar al micrófono.</string>
+    <string name="slide_right_to_cancel_voice">Desliza hacia la derecha para cancelar</string>
     <string name="hold_microphone_to_record">Mantén pulsado el micrófono para grabar</string>
     <string name="slide_up_to_lock_voice">↑ Desliza hacia arriba para bloquear</string>
     <string name="cancel_locked_voice_recording">Cancelar grabación de voz</string>

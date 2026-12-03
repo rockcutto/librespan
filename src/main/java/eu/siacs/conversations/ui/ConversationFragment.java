@@ -53,6 +53,7 @@ import android.text.SpannableString;
 import android.text.SpannableStringBuilder;
 import android.text.Spanned;
 import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.format.DateUtils;
 import android.text.style.ForegroundColorSpan;
 import android.util.Log;
@@ -82,6 +83,7 @@ import android.widget.DatePicker;
 import android.widget.ImageView;
 import android.widget.ListView;
 import android.widget.PopupMenu;
+import android.widget.RelativeLayout;
 import android.widget.TextView;
 import android.widget.TextView.OnEditorActionListener;
 import android.widget.TimePicker;
@@ -103,6 +105,7 @@ import com.google.android.material.color.MaterialColors;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableList;
+import eu.siacs.conversations.AppSettings;
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.storage.secure.ScsTextDiagnosticsRuntime;
 import eu.siacs.conversations.Conversations;
@@ -700,6 +703,15 @@ public class ConversationFragment extends XmppFragment
     private boolean voiceRecordingLockedFingerReleased;
     private boolean voiceRecordingActive;
     private ColorStateList voiceSendButtonDefaultBackgroundTint;
+    private ColorStateList voiceStartButtonDefaultBackgroundTint;
+    private boolean voiceRecordingAtStart;
+    private boolean composerStartTouchDown;
+    private boolean blockLockedRecordingSendTouch;
+    private boolean swapComposerButtons;
+    private boolean composerMicrophoneAvailable;
+    private boolean composerTextEmpty = true;
+    private final ComposerButtonState composerButtons = new ComposerButtonState();
+    private ComposerButtonState.Layout renderedComposerLayout;
     private final Runnable voiceRecordingTick =
             new Runnable() {
                 @Override
@@ -1337,103 +1349,169 @@ public class ConversationFragment extends XmppFragment
     @SuppressLint("ClickableViewAccessibility")
     private final View.OnTouchListener mSendButtonTouchListener =
             (view, event) -> {
-                // Once a recording is locked, a fresh tap on the same button is the send action.
-                // Returning false on ACTION_DOWN lets MaterialButton dispatch its normal click
-                // listener.
-                if (voiceRecordingActive
-                        && voiceRecordingLocked
-                        && voiceRecordingLockedFingerReleased) {
+                if (voiceRecordingActive && voiceRecordingAtStart) {
+                    if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                        blockLockedRecordingSendTouch = !canSendLockedRecording();
+                    }
+                    return blockLockedRecordingSendTouch;
+                }
+                if (voiceRecordingActive && canSendLockedRecording()) return false;
+                if (view.getTag() != SendButtonAction.RECORD_VOICE) {
                     return false;
                 }
-
-                final Object tag = view.getTag();
-                if (!(tag instanceof SendButtonAction) || tag != SendButtonAction.RECORD_VOICE) {
-                    return false;
-                }
-
-                switch (event.getActionMasked()) {
-                    case MotionEvent.ACTION_DOWN:
-                        if (conversation == null || activity == null || binding == null) {
-                            return true;
-                        }
-                        if (!hasPermissions(
-                                ATTACHMENT_CHOICE_RECORD_VOICE, Manifest.permission.RECORD_AUDIO)) {
-                            return true;
-                        }
-                        if (trustKeysIfNeeded(conversation, REQUEST_TRUST_KEYS_ATTACHMENTS)) {
-                            return true;
-                        }
-                        voiceRecordingStartX = event.getRawX();
-                        voiceRecordingStartY = event.getRawY();
-                        voiceRecordingCancelArmed = false;
-                        voiceRecordingLocked = false;
-                        voiceRecordingLockedFingerReleased = false;
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+                    rememberVoiceGestureOrigin(event);
+                    if (admitInlineVoiceRecording()) {
                         view.getParent().requestDisallowInterceptTouchEvent(true);
-                        startInlineVoiceRecording();
-                        return true;
-
-                    case MotionEvent.ACTION_MOVE:
-                        if (!voiceRecordingActive) {
-                            return true;
-                        }
-                        if (voiceRecordingLocked) {
-                            return true;
-                        }
-
-                        final float density = getResources().getDisplayMetrics().density;
-                        final float cancelDistancePx = VOICE_RECORDING_CANCEL_DISTANCE_DP * density;
-                        final float lockDistancePx = VOICE_RECORDING_LOCK_DISTANCE_DP * density;
-                        final float draggedLeft = voiceRecordingStartX - event.getRawX();
-                        final float draggedUp = voiceRecordingStartY - event.getRawY();
-
-                        // Vertical gesture wins when it clearly crosses the lock threshold and the
-                        // user is not already far into the horizontal cancel gesture.
-                        if (draggedUp >= lockDistancePx && draggedLeft < cancelDistancePx * 0.55f) {
-                            lockInlineVoiceRecording();
-                            return true;
-                        }
-
-                        final boolean shouldCancel = draggedLeft >= cancelDistancePx;
-                        if (shouldCancel != voiceRecordingCancelArmed) {
-                            voiceRecordingCancelArmed = shouldCancel;
-                            if (shouldCancel) {
-                                performVoiceHaptic();
-                            }
-                        }
-                        updateInlineVoiceGestureUi(
-                                draggedLeft, cancelDistancePx, draggedUp, lockDistancePx);
-                        return true;
-
-                    case MotionEvent.ACTION_UP:
-                        view.getParent().requestDisallowInterceptTouchEvent(false);
-                        if (voiceRecordingActive && !voiceRecordingLocked) {
-                            if (voiceRecordingCancelArmed) {
-                                cancelInlineVoiceRecording();
-                            } else {
-                                finishInlineVoiceRecording();
-                            }
-                        } else if (voiceRecordingActive && voiceRecordingLocked) {
-                            // The original hold gesture has ended. Future taps can now be handled
-                            // as regular MaterialButton clicks and send the locked recording.
-                            voiceRecordingLockedFingerReleased = true;
-                        }
-                        return true;
-
-                    case MotionEvent.ACTION_CANCEL:
-                        view.getParent().requestDisallowInterceptTouchEvent(false);
-                        if (voiceRecordingActive && !voiceRecordingLocked) {
-                            cancelInlineVoiceRecording();
-                        } else if (voiceRecordingActive && voiceRecordingLocked) {
-                            voiceRecordingLockedFingerReleased = true;
-                        }
-                        return true;
-
-                    default:
-                        return true;
+                        startInlineVoiceRecording(false);
+                    }
+                    return true;
                 }
+                return handleInlineVoiceGesture(view, event);
             };
 
-    private void startInlineVoiceRecording() {
+    @SuppressLint("ClickableViewAccessibility")
+    private boolean onComposerStartTouch(View view, MotionEvent event) {
+        if (voiceRecordingAtStart && voiceRecordingActive) {
+            if (voiceRecordingLockedFingerReleased) return false;
+            return handleInlineVoiceGesture(view, event);
+        }
+        if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
+            composerStartTouchDown = composerButtons.layout().microphoneAtStart();
+            if (composerStartTouchDown) rememberVoiceGestureOrigin(event);
+        } else if (event.getActionMasked() == MotionEvent.ACTION_UP
+                || event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
+            composerStartTouchDown = false;
+        }
+        // Let the button distinguish a click from a long click before asking for permissions.
+        return false;
+    }
+
+    private void rememberVoiceGestureOrigin(MotionEvent event) {
+        voiceRecordingStartX = event.getRawX();
+        voiceRecordingStartY = event.getRawY();
+    }
+
+    private boolean admitInlineVoiceRecording() {
+        return conversation != null && activity != null && binding != null
+                && hasPermissions(ATTACHMENT_CHOICE_RECORD_VOICE, Manifest.permission.RECORD_AUDIO)
+                && !trustKeysIfNeeded(conversation, REQUEST_TRUST_KEYS_ATTACHMENTS);
+    }
+
+    private void onComposerStartClick() {
+        switch (composerButtons.tapStart(voiceRecordingActive)) {
+            case OPEN_ATTACHMENTS -> showComposerAttachmentMenu();
+            case SWAP -> updateSendButton();
+            case SHOW_RECORD_HINT -> Toast.makeText(
+                    getActivity(), R.string.hold_microphone_to_record, Toast.LENGTH_SHORT).show();
+            default -> { }
+        }
+    }
+
+    private boolean onComposerStartLongClick(View view) {
+        final var action = composerButtons.holdStart(voiceRecordingActive);
+        if (action == ComposerButtonState.Action.SWAP) {
+            updateSendButton();
+            return true;
+        }
+        if (action != ComposerButtonState.Action.START_RECORDING) return false;
+        if (conversation == null || !canWriteToConversation(conversation) || !canInvertComposer(conversation)
+                || !admitInlineVoiceRecording()) return true;
+        startInlineVoiceRecording(true);
+        if (voiceRecordingActive) {
+            if (composerStartTouchDown) {
+                view.getParent().requestDisallowInterceptTouchEvent(true);
+            } else {
+                // TalkBack and keyboard long clicks have no hold gesture to release.
+                lockInlineVoiceRecording();
+                voiceRecordingLockedFingerReleased = true;
+            }
+        }
+        return true;
+    }
+
+    private boolean handleInlineVoiceGesture(View view, MotionEvent event) {
+        if (!voiceRecordingActive) return true;
+        switch (event.getActionMasked()) {
+            case MotionEvent.ACTION_MOVE:
+                if (voiceRecordingLocked) return true;
+                final float density = getResources().getDisplayMetrics().density;
+                final float cancelDistance = VOICE_RECORDING_CANCEL_DISTANCE_DP * density;
+                final float lockDistance = VOICE_RECORDING_LOCK_DISTANCE_DP * density;
+                final float draggedTowardCancel =
+                        (event.getRawX() - voiceRecordingStartX) * voiceCancelDirection();
+                final float draggedUp = voiceRecordingStartY - event.getRawY();
+                if (draggedUp >= lockDistance && draggedTowardCancel < cancelDistance * 0.55f) {
+                    lockInlineVoiceRecording();
+                    return true;
+                }
+                final boolean shouldCancel = draggedTowardCancel >= cancelDistance;
+                if (shouldCancel && !voiceRecordingCancelArmed) performVoiceHaptic();
+                voiceRecordingCancelArmed = shouldCancel;
+                updateInlineVoiceGestureUi(draggedTowardCancel, cancelDistance, draggedUp, lockDistance);
+                return true;
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                view.getParent().requestDisallowInterceptTouchEvent(false);
+                view.setPressed(false);
+                composerStartTouchDown = false;
+                if (voiceRecordingLocked) {
+                    // Consume the release that locked the recording. Only a fresh click may send.
+                    voiceRecordingLockedFingerReleased = true;
+                } else if (event.getActionMasked() == MotionEvent.ACTION_CANCEL || voiceRecordingCancelArmed) {
+                    cancelInlineVoiceRecording();
+                } else {
+                    finishInlineVoiceRecording();
+                }
+                return true;
+            default:
+                return true;
+        }
+    }
+
+    private boolean canSendLockedRecording() {
+        return ComposerButtonState.canSendLockedRecording(voiceRecordingLocked, voiceRecordingLockedFingerReleased);
+    }
+
+    private int voiceCancelDirection() {
+        return ComposerButtonState.voiceCancelDirection(
+                voiceRecordingAtStart, binding.textAttachButton.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL);
+    }
+
+    private int voiceCancelHint() {
+        return voiceCancelDirection() > 0 ? R.string.slide_right_to_cancel_voice : R.string.slide_left_to_cancel;
+    }
+
+    private void positionVoiceRecordingPanel(boolean atStart, boolean locked) {
+        final var panel = (RelativeLayout.LayoutParams) binding.voiceRecordingPanel.getLayoutParams();
+        if (atStart) {
+            panel.removeRule(RelativeLayout.ALIGN_PARENT_START);
+            panel.addRule(RelativeLayout.END_OF, R.id.textAttachButton);
+        } else {
+            panel.removeRule(RelativeLayout.END_OF);
+            panel.addRule(RelativeLayout.ALIGN_PARENT_START);
+        }
+        if (atStart && !locked) {
+            panel.removeRule(RelativeLayout.START_OF);
+            panel.addRule(RelativeLayout.ALIGN_PARENT_END);
+        } else {
+            panel.removeRule(RelativeLayout.ALIGN_PARENT_END);
+            panel.addRule(RelativeLayout.START_OF, R.id.textSendButton);
+        }
+        binding.voiceRecordingPanel.setLayoutParams(panel);
+    }
+
+    private void positionVoiceRecordingControls(boolean atStart) {
+        positionVoiceRecordingPanel(atStart, false);
+        final var lock = (RelativeLayout.LayoutParams) binding.voiceRecordingLockHint.getLayoutParams();
+        lock.removeRule(atStart ? RelativeLayout.ALIGN_PARENT_END : RelativeLayout.ALIGN_PARENT_START);
+        lock.addRule(atStart ? RelativeLayout.ALIGN_PARENT_START : RelativeLayout.ALIGN_PARENT_END);
+        lock.setMarginStart(atStart ? dpToPx(16) : 0);
+        lock.setMarginEnd(atStart ? 0 : dpToPx(16));
+        binding.voiceRecordingLockHint.setLayoutParams(lock);
+    }
+
+    private void startInlineVoiceRecording(boolean atStart) {
         final Context context = getContext();
         final Conversation targetConversation = conversation;
         if (context == null
@@ -1461,14 +1539,22 @@ public class ConversationFragment extends XmppFragment
         }
         voiceRecorder = recorder;
         voiceRecordingActive = true;
+        voiceRecordingAtStart = atStart;
         voiceRecordingCancelArmed = false;
         voiceRecordingLocked = false;
         voiceRecordingLockedFingerReleased = false;
-        binding.textAttachButton.setVisibility(View.GONE);
+        if (atStart) {
+            voiceStartButtonDefaultBackgroundTint = binding.textAttachButton.getBackgroundTintList();
+            binding.textAttachButton.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            positionVoiceRecordingControls(true);
+            binding.textSendButton.setVisibility(View.INVISIBLE);
+        } else {
+            binding.textAttachButton.setVisibility(View.GONE);
+        }
         binding.inputLayout.setVisibility(View.GONE);
         binding.voiceRecordingPanel.setVisibility(View.VISIBLE);
         binding.voiceRecordingTimer.setText("0:00");
-        binding.voiceRecordingCancelHint.setText(R.string.slide_left_to_cancel);
+        binding.voiceRecordingCancelHint.setText(voiceCancelHint());
         binding.voiceRecordingCancelHint.setTranslationX(0f);
         binding.voiceRecordingLockHint.setVisibility(View.VISIBLE);
         binding.voiceRecordingLockHint.setImageResource(R.drawable.ic_lock_open_outline_24dp);
@@ -1500,15 +1586,19 @@ public class ConversationFragment extends XmppFragment
         final float cancelEmphasis = cancelDominant ? cancelProgress : cancelProgress * 0.35f;
         final float lockEmphasis = lockDominant ? lockProgress : lockProgress * 0.35f;
 
-        binding.voiceRecordingCancelHint.setTranslationX(-cancelEmphasis * dpToPx(20));
-        binding.voiceRecordingCancelHint.setScaleX(1f + (cancelEmphasis * 0.08f));
-        binding.voiceRecordingCancelHint.setScaleY(1f + (cancelEmphasis * 0.08f));
+        // The inverted hint uses the space up to the edge of the composer.
+        final int hintTravelDp = voiceRecordingAtStart ? 8 : 20;
+        final float hintScale = voiceRecordingAtStart ? 1f : 1f + (cancelEmphasis * 0.08f);
+        binding.voiceRecordingCancelHint.setTranslationX(
+                voiceCancelDirection() * cancelEmphasis * dpToPx(hintTravelDp));
+        binding.voiceRecordingCancelHint.setScaleX(hintScale);
+        binding.voiceRecordingCancelHint.setScaleY(hintScale);
         binding.voiceRecordingCancelHint.setAlpha(
                 lockDominant ? 0.45f : 0.72f + (cancelEmphasis * 0.28f));
         binding.voiceRecordingCancelHint.setText(
                 voiceRecordingCancelArmed
                         ? R.string.release_to_cancel_voice
-                        : R.string.slide_left_to_cancel);
+                        : voiceCancelHint());
 
         final int onSurfaceVariant =
                 MaterialColors.getColor(
@@ -1579,30 +1669,46 @@ public class ConversationFragment extends XmppFragment
         binding.voiceRecordingLockHint.setImageResource(R.drawable.ic_lock_24dp);
         applyLockedVoiceRecordingPresentation(true);
         hideVoiceRecordingMicHalo(true);
+        if (voiceRecordingAtStart) {
+            positionVoiceRecordingPanel(true, true);
+            final MaterialButton microphone = binding.textAttachButton;
+            microphone.setBackgroundTintList(voiceStartButtonDefaultBackgroundTint);
+            microphone.setIconTint(
+                    ColorStateList.valueOf(
+                            MaterialColors.getColor(
+                                    microphone,
+                                    com.google.android.material.R.attr.colorOnSurfaceVariant)));
+            binding.textSendButton.setVisibility(View.VISIBLE);
+        }
         updateVoiceRecordingSendButton();
+    }
+
+    private MaterialButton voiceGestureButton() {
+        return voiceRecordingAtStart ? binding.textAttachButton : binding.textSendButton;
     }
 
     private void updateVoiceRecordingSendButton() {
         if (binding == null) {
             return;
         }
-        binding.textSendButton.setTag(SendButtonAction.RECORD_VOICE);
-        binding.textSendButton.setIconResource(
+        final MaterialButton button = voiceRecordingLocked ? binding.textSendButton : voiceGestureButton();
+        button.setTag(SendButtonAction.RECORD_VOICE);
+        button.setIconResource(
                 voiceRecordingLocked ? R.drawable.ic_send_24dp : R.drawable.ic_mic_24dp);
-        binding.textSendButton.setContentDescription(
+        button.setContentDescription(
                 getString(
                         voiceRecordingLocked
                                 ? R.string.send_locked_voice_recording
                                 : R.string.release_to_send_voice));
-        binding.textSendButton.setBackgroundTintList(
+        button.setBackgroundTintList(
                 ColorStateList.valueOf(
                         MaterialColors.getColor(
-                                binding.textSendButton,
+                                button,
                                 com.google.android.material.R.attr.colorPrimary)));
-        binding.textSendButton.setIconTint(
+        button.setIconTint(
                 ColorStateList.valueOf(
                         MaterialColors.getColor(
-                                binding.textSendButton,
+                                button,
                                 com.google.android.material.R.attr.colorOnPrimary)));
     }
 
@@ -1634,7 +1740,8 @@ public class ConversationFragment extends XmppFragment
             return;
         }
         final View halo = binding.voiceRecordingMicHalo;
-        final View button = binding.textSendButton;
+        if (!voiceRecordingActive) return;
+        final View button = voiceGestureButton();
         final ViewParent parent = halo.getParent();
         if (!(parent instanceof View) || button.getWidth() <= 0 || button.getHeight() <= 0) {
             return;
@@ -1793,23 +1900,24 @@ public class ConversationFragment extends XmppFragment
         if (binding == null || voiceRecordingLocked) {
             return;
         }
+        final MaterialButton button = voiceGestureButton();
         final float progress = Math.max(0f, Math.min(1f, cancelErrorProgress));
         final int primary =
                 MaterialColors.getColor(
-                        binding.textSendButton, com.google.android.material.R.attr.colorPrimary);
+                        button, com.google.android.material.R.attr.colorPrimary);
         final int onPrimary =
                 MaterialColors.getColor(
-                        binding.textSendButton, com.google.android.material.R.attr.colorOnPrimary);
+                        button, com.google.android.material.R.attr.colorOnPrimary);
         final int error =
                 MaterialColors.getColor(
-                        binding.textSendButton, com.google.android.material.R.attr.colorError);
+                        button, com.google.android.material.R.attr.colorError);
         final int onError =
                 MaterialColors.getColor(
-                        binding.textSendButton, com.google.android.material.R.attr.colorOnError);
+                        button, com.google.android.material.R.attr.colorOnError);
         final int background = blendVoiceRecordingColors(primary, error, progress);
         final int icon = blendVoiceRecordingColors(onPrimary, onError, progress);
-        binding.textSendButton.setBackgroundTintList(ColorStateList.valueOf(background));
-        binding.textSendButton.setIconTint(ColorStateList.valueOf(icon));
+        button.setBackgroundTintList(ColorStateList.valueOf(background));
+        button.setIconTint(ColorStateList.valueOf(icon));
         ViewCompat.setBackgroundTintList(
                 binding.voiceRecordingMicHalo, ColorStateList.valueOf(background));
         binding.voiceRecordingMicHalo.setAlpha(0.12f + (0.04f * progress));
@@ -1839,6 +1947,12 @@ public class ConversationFragment extends XmppFragment
 
     private void finishInlineVoiceRecording() {
         final Conversation targetConversation = conversation;
+        final boolean startedAtStart = voiceRecordingAtStart;
+        if (startedAtStart && (!canWriteToConversation(targetConversation)
+                || !canUploadComposerVoice(targetConversation))) {
+            cancelInlineVoiceRecording();
+            return;
+        }
         final VoiceRecordingSession.Session session =
                 targetConversation == null
                         ? null
@@ -1939,6 +2053,7 @@ public class ConversationFragment extends XmppFragment
             session.setLocked(true);
         }
         voiceRecorder = session.getRecorder();
+        voiceRecordingAtStart = false;
         voiceRecordingActive = true;
         voiceRecordingCancelArmed = false;
         voiceRecordingLocked = true;
@@ -1980,7 +2095,19 @@ public class ConversationFragment extends XmppFragment
         hideVoiceRecordingMicHalo(false);
         voiceRecordingLocked = false;
         voiceRecordingLockedFingerReleased = false;
+        if (voiceRecordingAtStart) {
+            positionVoiceRecordingControls(false);
+            binding.textAttachButton.cancelPendingInputEvents();
+            binding.textSendButton.cancelPendingInputEvents();
+            binding.textAttachButton.setPressed(false);
+            binding.textSendButton.setPressed(false);
+            binding.textAttachButton.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            binding.textAttachButton.setBackgroundTintList(voiceStartButtonDefaultBackgroundTint);
+            renderedComposerLayout = null;
+        }
+        voiceRecordingAtStart = false;
         binding.textAttachButton.setVisibility(View.VISIBLE);
+        binding.textSendButton.setVisibility(View.VISIBLE);
         binding.inputLayout.setVisibility(View.VISIBLE);
         binding.textSendButton.animate().scaleX(1f).scaleY(1f).setDuration(100L).start();
         if (voiceSendButtonDefaultBackgroundTint != null) {
@@ -2105,7 +2232,8 @@ public class ConversationFragment extends XmppFragment
                     if (tag instanceof SendButtonAction) {
                         SendButtonAction action = (SendButtonAction) tag;
                         return switch (action) {
-                            case TAKE_PHOTO,
+                            case ATTACH,
+                                            TAKE_PHOTO,
                                             RECORD_VIDEO,
                                             SEND_LOCATION,
                                             RECORD_VOICE,
@@ -2129,14 +2257,19 @@ public class ConversationFragment extends XmppFragment
 
                 @Override
                 public void onClick(View v) {
-                    if (voiceRecordingActive && voiceRecordingLocked) {
-                        finishInlineVoiceRecording();
+                    if (voiceRecordingActive) {
+                        if (canSendLockedRecording()) {
+                            finishInlineVoiceRecording();
+                        }
                         return;
                     }
                     Object tag = v.getTag();
                     if (tag instanceof SendButtonAction) {
                         SendButtonAction action = (SendButtonAction) tag;
                         switch (action) {
+                            case ATTACH:
+                                showComposerAttachmentMenu();
+                                break;
                             case TAKE_PHOTO:
                             case RECORD_VIDEO:
                             case SEND_LOCATION:
@@ -4221,6 +4354,21 @@ public class ConversationFragment extends XmppFragment
 
         binding.textinput.addTextChangedListener(
                 new StylingHelper.MessageEditorStyler(binding.textinput));
+        binding.textinput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence text, int start, int before, int count) {
+                if (swapComposerButtons && !voiceRecordingActive
+                        && composerTextEmpty != (text.length() == 0)) {
+                    updateSendButton();
+                }
+            }
+
+            @Override
+            public void afterTextChanged(Editable text) {}
+        });
         setupComposerFormattingToolbar();
 
         binding.textinput.setOnEditorActionListener(mEditorActionListener);
@@ -4230,7 +4378,14 @@ public class ConversationFragment extends XmppFragment
         binding.textSendButton.setOnLongClickListener(this.mSendButtonLongClickListener);
         binding.textSendButton.setOnTouchListener(this.mSendButtonTouchListener);
         binding.voiceRecordingCancelButton.setOnClickListener(v -> cancelInlineVoiceRecording());
-        binding.textAttachButton.setOnClickListener(v -> showComposerAttachmentMenu());
+        binding.textAttachButton.setOnClickListener(v -> onComposerStartClick());
+        binding.textAttachButton.setOnLongClickListener(this::onComposerStartLongClick);
+        binding.textAttachButton.setLongClickable(false);
+        binding.textAttachButton.setOnTouchListener(this::onComposerStartTouch);
+        renderedComposerLayout = ComposerButtonState.Layout.STANDARD;
+        composerMicrophoneAvailable = binding.getRoot().getContext().getPackageManager()
+                .hasSystemFeature(PackageManager.FEATURE_MICROPHONE);
+        readComposerButtonPreference();
         binding.contextPreviewCancel.setOnClickListener(
                 (v) -> {
                     setupReply(null);
@@ -7128,6 +7283,7 @@ public class ConversationFragment extends XmppFragment
     @Override
     public void onResume() {
         super.onResume();
+        if (readComposerButtonPreference()) updateSendButton();
         selectGalleryConversation();
         omemoUiForeground = true;
         omemoUiPrivacyBlocked = false;
@@ -7933,6 +8089,12 @@ public class ConversationFragment extends XmppFragment
         composerDraftLoaded = false;
         final Conversation originalConversation = this.conversation;
         final boolean conversationChanged = originalConversation != conversation;
+        if (conversationChanged) {
+            if (voiceRecordingActive && voiceRecordingAtStart) cancelInlineVoiceRecording();
+            if (binding != null) binding.textAttachButton.cancelPendingInputEvents();
+            composerStartTouchDown = false;
+            composerButtons.reset();
+        }
         this.conversation = conversation;
         selectGalleryConversation();
         if (conversationChanged) {
@@ -9511,7 +9673,7 @@ public class ConversationFragment extends XmppFragment
         this.binding.textAttachButton.setIconTint(ColorStateList.valueOf(attachIconColor));
         this.binding.textAttachButton.setAlpha(canWrite ? 1f : 0.38f);
         this.binding.textSendButton.setAlpha(canWrite ? 1f : 0.38f);
-        if (canWrite) {
+        if (canWrite || swapComposerButtons) {
             updateSendButton();
         } else {
             final int disabledSendColor =
@@ -9524,6 +9686,41 @@ public class ConversationFragment extends XmppFragment
         this.binding.textinput.setEnabled(canWrite);
         updateComposerFormattingToolbar();
             } finally { UiPerformanceDiagnostics.end(stageSpan); }
+    }
+
+    private boolean readComposerButtonPreference() {
+        final Activity host = getActivity();
+        final boolean swap = host != null && PreferenceManager.getDefaultSharedPreferences(host)
+                .getBoolean(AppSettings.SWAP_COMPOSER_BUTTONS, false);
+        if (swap == swapComposerButtons) return false;
+        swapComposerButtons = swap;
+        return true;
+    }
+
+    private boolean canInvertComposer(final Conversation target) {
+        return swapComposerButtons && composerMicrophoneAvailable && !isCorrectingMessage()
+                && (mediaPreviewAdapter == null || !mediaPreviewAdapter.hasAttachments())
+                && canUploadComposerVoice(target);
+    }
+
+    private static boolean canUploadComposerVoice(final Conversation target) {
+        return target.getMode() != Conversation.MODE_MULTI || target.getAccount().httpUploadAvailable();
+    }
+
+    private void renderComposerStartButton(ComposerButtonState.Layout layout) {
+        if (renderedComposerLayout == layout) return;
+        renderedComposerLayout = layout;
+        final MaterialButton button = binding.textAttachButton;
+        button.setIconResource(layout.microphoneAtStart() ? R.drawable.ic_mic_24dp : R.drawable.ic_attach_file_24dp);
+        button.setIconTint(ColorStateList.valueOf(
+                MaterialColors.getColor(button, com.google.android.material.R.attr.colorOnSurfaceVariant)));
+        button.setContentDescription(getString(switch (layout) {
+            case STANDARD -> R.string.attachment_menu;
+            case MICROPHONE_AND_ATTACHMENTS -> R.string.hold_microphone_to_record;
+            case MICROPHONE_AND_SEND -> R.string.composer_microphone_switch_hint;
+            case ATTACHMENTS_AND_SEND -> R.string.composer_attachments_switch_hint;
+        }));
+        button.setLongClickable(layout != ComposerButtonState.Layout.STANDARD);
     }
 
     public void updateSendButton() {
@@ -9545,12 +9742,15 @@ public class ConversationFragment extends XmppFragment
         final Presence.Status status;
         final String text =
                 this.binding.textinput == null ? "" : this.binding.textinput.getText().toString();
-        final SendButtonAction action;
-        if (hasAttachments) {
-            action = SendButtonAction.TEXT;
-        } else {
-            action = SendButtonTool.getAction(getActivity(), c, text);
-        }
+        final SendButtonAction standardAction =
+                hasAttachments ? SendButtonAction.TEXT : SendButtonTool.getAction(getActivity(), c, text);
+        composerTextEmpty = text.isEmpty();
+        final boolean canWrite = canWriteToConversation(c);
+        final var layout = composerButtons.update(
+                standardAction != SendButtonAction.CANCEL && canWrite && canInvertComposer(c),
+                composerTextEmpty, voiceRecordingActive);
+        renderComposerStartButton(layout);
+        final SendButtonAction action = composerButtons.endAction(standardAction);
         if (c.getAccount().getStatus() == Account.State.ONLINE) {
             if (activity != null
                     && activity.xmppConnectionService != null
@@ -9586,13 +9786,15 @@ public class ConversationFragment extends XmppFragment
             this.binding.textSendButton.setIconResource(
                     SendButtonTool.getSendButtonImageResource(action));
             final int sendIconColor =
-                    canWriteToConversation(c)
+                    canWrite
                             ? SendButtonTool.getSendButtonColor(this.binding.textSendButton, status)
                             : MaterialColors.getColor(
                                     this.binding.textSendButton,
                                     com.google.android.material.R.attr.colorOnSurfaceVariant);
             this.binding.textSendButton.setIconTint(ColorStateList.valueOf(sendIconColor));
-            if (action == SendButtonAction.RECORD_VOICE) {
+            if (action == SendButtonAction.ATTACH) {
+                this.binding.textSendButton.setContentDescription(getString(R.string.attachment_menu));
+            } else if (action == SendButtonAction.RECORD_VOICE) {
                 this.binding.textSendButton.setContentDescription(
                         getString(R.string.hold_microphone_to_record));
             } else {

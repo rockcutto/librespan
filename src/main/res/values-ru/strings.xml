@@ -1206,6 +1206,10 @@
     <string name="slide_left_to_cancel">‹ Влево — отмена</string>
     <string name="release_to_cancel_voice">Отпустите для отмены</string>
     <string name="release_to_send_voice">Отпустите, чтобы отправить голосовое</string>
+    <string name="swap_composer_buttons">Инверсия кнопок ввода</string>
+    <string name="composer_microphone_switch_hint">Удерживайте микрофон для записи. Нажмите, чтобы переключиться на вложения.</string>
+    <string name="composer_attachments_switch_hint">Вложения. Удерживайте, чтобы переключиться на микрофон.</string>
+    <string name="slide_right_to_cancel_voice">Смахните вправо для отмены</string>
     <string name="hold_microphone_to_record">Удерживайте микрофон для записи</string>
     <string name="slide_up_to_lock_voice">↑ Вверх — замок</string>
     <string name="voice_recording_locked">Закреплено</string>

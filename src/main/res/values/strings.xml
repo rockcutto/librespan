@@ -1313,6 +1313,10 @@ Your server administrator may then be able to read message contents in transit o
     <string name="slide_left_to_cancel">‹ Slide left to cancel</string>
     <string name="release_to_cancel_voice">Release to cancel</string>
     <string name="release_to_send_voice">Release to send voice message</string>
+    <string name="swap_composer_buttons">Swap attachment and microphone buttons</string>
+    <string name="composer_microphone_switch_hint">Hold the microphone to record. Tap to switch to attachments.</string>
+    <string name="composer_attachments_switch_hint">Attachments. Touch and hold to switch to the microphone.</string>
+    <string name="slide_right_to_cancel_voice">Slide right to cancel</string>
     <string name="hold_microphone_to_record">Hold the microphone to record</string>
     <string name="slide_up_to_lock_voice">↑ Slide up to lock</string>
     <string name="voice_recording_locked">Locked</string>

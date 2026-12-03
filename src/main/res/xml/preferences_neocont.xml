@@ -95,6 +95,12 @@
             android:layout="@layout/preference_category_header"
             android:title="@string/neocont_chat_sending">
             <SwitchPreference
+                android:defaultValue="false"
+                android:key="swap_composer_buttons"
+                android:layout="@layout/preference_setting_row"
+                android:title="@string/swap_composer_buttons"
+                android:widgetLayout="@layout/preference_app_switch" />
+            <SwitchPreference
                 android:defaultValue="@bool/scroll_to_bottom"
                 android:key="scroll_to_bottom"
                 android:layout="@layout/preference_setting_row"

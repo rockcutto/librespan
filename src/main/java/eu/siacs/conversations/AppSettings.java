@@ -29,6 +29,7 @@ public class AppSettings {
     public static final String BTBV = "btbv";
 
     public static final String CONFIRM_MESSAGES = "confirm_messages";
+    public static final String SWAP_COMPOSER_BUTTONS = "swap_composer_buttons";
     public static final String ALLOW_MESSAGE_CORRECTION = "allow_message_correction";
 
     public static final String TRUST_SYSTEM_CA_STORE = "trust_system_ca_store";
