@@ -547,6 +547,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default boolean hasUnresolvedMucIdentity(Conversation room, String uuid) { return false; }
 
     record DeferredMamArchive(Message message, String peerUuid, boolean unresolved) {}
+    record MamIdentityTarget(String uid, long timestamp) {}
+    default List<MamIdentityTarget> getMamIdentityTargets(Conversation room, long floor, String afterUid, int limit) {
+        return List.of();
+    }
     default DeferredMamArchive findDeferredMamArchive(Conversation room, String archiveUid) { return null; }
     default int countUnavailableDeferredMamArchive(Conversation room) { return 0; }
     default Conversation.DeferredMamStats unavailableDeferredMamArchive(Conversation room) {

@@ -86,6 +86,14 @@ final class MamTestHarness {
             @Override public DeferredMamArchive findDeferredMamArchive(Conversation room, String uid) {
                 return service.deferred.get(uid);
             }
+            @Override public List<MamIdentityTarget> getMamIdentityTargets(Conversation room, long floor, String afterUid, int limit) {
+                return service.deferred.entrySet().stream()
+                        .filter(entry -> entry.getKey().compareTo(afterUid) > 0 && entry.getValue().unresolved()
+                                && room.getUuid().equals(entry.getValue().message().getConversationUuid())
+                                && entry.getValue().message().getTimeSent() >= floor)
+                        .map(entry -> new MamIdentityTarget(entry.getKey(), entry.getValue().message().getTimeSent()))
+                        .limit(limit).toList();
+            }
             @Override public int countUnavailableDeferredMamArchive(Conversation room) {
                 return (int) service.deferred.values().stream().filter(DeferredMamArchive::unresolved).count();
             }
@@ -236,6 +244,9 @@ final class MamTestHarness {
         info.addChild("feature").setAttribute("var", MAM);
         info.addChild("feature").setAttribute("var", Namespace.STANZA_IDS);
         if (service.advertiseOccupantId) info.addChild("feature").setAttribute("var", Namespace.OCCUPANT_ID);
+        if (service.advertiseMamExtended) {
+            info.addChild("feature").setAttribute("var", Namespace.MESSAGE_ARCHIVE_MANAGEMENT_EXTENDED);
+        }
         service.iqs.get(service.iqs.size() - 1).accept(disco);
         f.selfPresence(); drain();
     }
@@ -276,6 +287,12 @@ final class MamTestHarness {
     }
     void finishMessages(int i, boolean complete, int first, int last) {
         finish(i, complete, "archive-" + first, "archive-" + last);
+    }
+    void finishUnstable(int i, String first, String last) {
+        final Iq response = fin(true, first, last);
+        response.findChild("fin", MAM).setAttribute("stable", "false");
+        service.mamCallbacks.get(i).accept(response);
+        drain();
     }
     void timeout(int i) { service.mamCallbacks.get(i).accept(Iq.TIMEOUT); drain(); }
     static Iq itemNotFound() {
@@ -321,7 +338,7 @@ final class MamTestHarness {
 
         int calls, writes, failureAt = -1, failures, updates;
         boolean zeroConversationWrite, failMessageUpdate, unknownHistoryProbe, throwHistoryProbe;
-        boolean advertiseOccupantId;
+        boolean advertiseOccupantId, advertiseMamExtended;
         String smSlot;
         final Map<String, Message> ownReflectionReceipts = new HashMap<>();
         final Map<String, Message> roomObservations = new HashMap<>();

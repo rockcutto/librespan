@@ -196,6 +196,54 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE, h.service.getMucHistoryRecoveryState(h.f.room));
         assertEquals(1, h.service.mamRequests.size());
     }
+    @Test public void unstableCompleteBootstrapKeepsMessagesAndRetriesTheOriginalBoundaryOnce() throws Exception {
+        final var h = fresh(); h.join();
+        h.result(0, 1);
+        h.finishUnstable(0, "archive-1", "archive-1");
+        assertEquals(1, h.f.room.countMessages());
+        assertNull(h.f.room.getFirstMamReference());
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+        assertTrue(h.f.room.hasMessagesLeftOnServer());
+        assertEquals(2, h.service.mamRequests.size());
+        assertNull(h.cursor(1, "before"));
+        h.result(1, 1);
+        h.finishUnstable(1, "archive-1", "archive-1");
+        assertEquals(1, h.service.writes);
+        assertIncomplete(h);
+        assertEquals(2, h.service.mamRequests.size());
+        assertTrue(h.f.room.hasMessagesLeftOnServer());
+    }
+
+    @Test public void unstableManualPageCannotMoveTheCursorAndStableRetryCan() throws Exception {
+        final var h = fresh(); h.join();
+        h.finish(0, true, null, null);
+        h.f.room.setHasMessagesLeftOnServer(true);
+        h.f.room.setFirstMamReference("previous-cursor");
+        final var archive = h.service.getMessageArchiveService();
+        archive.queryHistoryPage(h.f.room, h.floorTime + 8000, true, (count, room) -> {});
+        h.result(1, 1);
+        h.finishUnstable(1, "archive-1", "archive-1");
+        assertEquals("previous-cursor", h.f.room.getFirstMamReference());
+        assertEquals("previous-cursor", h.cursor(2, "before"));
+        assertTrue(h.f.room.hasMessagesLeftOnServer());
+        h.result(2, 1);
+        h.finishMessages(2, true, 1, 1);
+        assertEquals("archive-1", h.f.room.getFirstMamReference());
+        assertFalse(h.f.room.hasMessagesLeftOnServer());
+        assertEquals(1, h.service.writes);
+    }
+
+    @Test public void unstableFinFromObsoleteTransportCannotStartRetryOrPublishCursor() throws Exception {
+        final var h = fresh(); h.join();
+        final var old = h.f.account.getXmppConnection();
+        h.f.account.setXmppConnection(new XmppConnection(h.f.account, h.service));
+        assertNotSame(old, h.f.account.getXmppConnection());
+        h.finishUnstable(0, null, null);
+        assertEquals(1, h.service.mamRequests.size());
+        assertNull(h.f.room.getFirstMamReference());
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+    }
+
     @Test public void emptyCompleteArchiveIsAValidBootstrap() throws Exception {
         var h = fresh(); h.join(); h.finish(0, true, null, null);
         assertNull(h.f.room.getMucRecoveryAnchor()); assertFalse(h.f.room.hasMessagesLeftOnServer());

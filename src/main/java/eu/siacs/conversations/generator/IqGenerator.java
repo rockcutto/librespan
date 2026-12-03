@@ -355,6 +355,7 @@ public class IqGenerator extends AbstractGenerator {
         } else if (mam.getWith() != null) {
             data.put("with", mam.getWith().toString());
         }
+        if (!mam.getRequestedArchiveIds().isEmpty()) data.put("ids", mam.getRequestedArchiveIds());
         final long start = mam.getStart();
         final long end = mam.getEnd();
         if (start != 0) {

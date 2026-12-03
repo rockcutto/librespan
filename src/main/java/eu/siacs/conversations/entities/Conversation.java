@@ -2065,14 +2065,20 @@ public class Conversation extends AbstractEntity
                 final String after = progress.optString("after", null);
                 if (after != null && (after.isBlank() || after.length() > 1024)) return null;
                 return new MucRecoveryProgress(after, progress.optBoolean("recent"),
-                        Math.max(0, progress.getLong("pages")), Math.max(0, progress.optLong("deferredUntil", 0)));
+                        Math.max(0, progress.getLong("pages")), Math.max(0, progress.optLong("deferredUntil", 0)),
+                        progress.optBoolean("rejectedAfter"), progress.optBoolean("rejectedAnchor"));
             } catch (JSONException invalid) {
                 return null;
             }
         }
     }
 
-    public record MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil) {
+    public record MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil,
+                                      boolean rejectedAfter, boolean rejectedAnchor) {
+        public MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil) {
+            this(after, recent, pages, deferredUntil, false, false);
+        }
+
         public MucRecoveryProgress(String after, boolean recent, long pages) {
             this(after, recent, pages, 0);
         }
@@ -2100,10 +2106,13 @@ public class Conversation extends AbstractEntity
             data.put("after", progress.after());
             data.put("recent", progress.recent());
             data.put("pages", progress.pages());
-            data.put("floor", floor);
+            data.put("floor", progress.rejectedAfter()
+                    ? new JSONObject(expected.encoded()).getJSONObject("progress").getLong("floor") : floor);
             data.put("clear", expected.clear());
             data.put("namespace", namespace);
             if (progress.deferredUntil() > 0) data.put("deferredUntil", progress.deferredUntil());
+            if (progress.rejectedAfter()) data.put("rejectedAfter", true);
+            if (progress.rejectedAnchor()) data.put("rejectedAnchor", true);
             value.put("progress", data);
             replacement = value.toString();
         } catch (JSONException invalid) {

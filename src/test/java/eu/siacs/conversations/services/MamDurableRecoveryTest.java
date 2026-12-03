@@ -124,14 +124,61 @@ public class MamDurableRecoveryTest {
         assertNull(h.f.room.getMucRecoveryAnchor());
     }
 
-    @Test public void rejectedSavedCursorSurvivesReconnectAndServerRejection() throws Exception {
+    @Test public void rejectedSavedCursorSurvivesRestartWithoutReusingItOrLosingProof() throws Exception {
         var h = new MamTestHarness(); h.join();
         h.result(0, 1); h.finishMessages(0, false, 1, 1);
         h.timeout(1);
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
+        assertEquals("archive-1", h.cursor(2, "after"));
         h.service.mamCallbacks.get(2).accept(itemNotFound()); h.drain();
+        final var progress = h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM);
+        assertEquals("archive-1", progress.after());
+        assertEquals(1, progress.pages());
+        assertTrue(progress.rejectedAfter());
+        assertEquals("floor:opaque:z", h.cursor(3, "after"));
+
+        final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        restarted.join();
+        assertEquals("floor:opaque:z", restarted.cursor(0, "after"));
+        restarted.result(0, 1);
+        restarted.result(0, 2);
+        restarted.finishMessages(0, false, 1, 2);
+        assertEquals(1, restarted.service.writes);
+        assertEquals("archive-2", restarted.cursor(1, "after"));
+        assertFalse(restarted.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).rejectedAfter());
+        restarted.finish(1, true, null, null);
+        assertNull(restarted.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void replayCannotCommitTheKnownRejectedUidAsItsNextCursor() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        h.service.mamCallbacks.get(1).accept(itemNotFound());
+        h.drain();
+        assertEquals("floor:opaque:z", h.cursor(2, "after"));
+        h.result(2, 1);
+        h.finishMessages(2, false, 1, 1);
         assertEquals(3, h.service.mamRequests.size());
-        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+        final var previous = h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM);
+        assertEquals("archive-1", previous.after());
+        assertTrue(previous.rejectedAfter());
+        assertEquals(1, h.service.writes);
+    }
+
+    @Test public void losingOwnershipDuringRejectionWriteKeepsThePreviousCheckpoint() throws Exception {
+        final var h = new MamTestHarness(); h.join();
+        h.result(0, 1); h.finishMessages(0, false, 1, 1);
+        h.service.holdRecoveryWrites = true;
+        h.service.mamCallbacks.get(1).accept(itemNotFound()); h.drain();
+        assertEquals(1, h.service.heldRecoveryWrites.size());
+        h.service.getMessageArchiveService().cancelQueriesForReconnect(h.f.account);
+        h.service.heldRecoveryWrites.get(0).run(); h.drain();
+        final var saved = restore(h.service.saved, h.f.account);
+        assertEquals("archive-1", saved.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+        assertFalse(saved.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).rejectedAfter());
+        assertEquals(2, h.service.mamRequests.size());
     }
 
     @Test public void clearOrDisconnectAfterFinFencesPendingCheckpoint() throws Exception {

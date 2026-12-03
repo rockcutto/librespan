@@ -141,6 +141,16 @@ public final class MamDiagnostics {
         if (BuildConfig.DEBUG) Log.d(TAG, "event=" + event + " t_us=" + now() / 1000);
     }
 
+    static void incompleteHistory(boolean missingRange, boolean unresolved) {
+        if (BuildConfig.DEBUG) recordRecoveryLine("t_us=" + now() / 1000 + " history_incomplete range=" + missingRange
+                + " unresolved_identity=" + unresolved);
+    }
+
+    static void identityRepair(int requested, int seen, int resolved, boolean accepted) {
+        if (BuildConfig.DEBUG) recordRecoveryLine("t_us=" + now() / 1000 + " identity_repair requested=" + requested
+                + " seen=" + seen + " resolved=" + resolved + " accepted=" + accepted);
+    }
+
     static RecoveryTrace recoveryTrace(Conversation room, boolean reconnectGap) {
         if (!BuildConfig.DEBUG) return new RecoveryTrace(0, 0, reconnectGap);
         synchronized (RECOVERY_ROOMS) {
@@ -266,12 +276,16 @@ public final class MamDiagnostics {
             if (!BuildConfig.DEBUG) return;
             final String line = "t_us=" + now() / 1000 + " room=" + room + " pass=" + pass + " " + event
                     + (reconnectGap ? " range=gap" : "");
-            synchronized (RECOVERY_HISTORY) {
-                if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
-                RECOVERY_HISTORY.addLast(line);
-            }
-            Log.d(TAG, line);
+            recordRecoveryLine(line);
         }
+    }
+
+    private static void recordRecoveryLine(String line) {
+        synchronized (RECOVERY_HISTORY) {
+            if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
+            RECOVERY_HISTORY.addLast(line);
+        }
+        Log.d(TAG, line);
     }
 
     public static String recoveryReport() {

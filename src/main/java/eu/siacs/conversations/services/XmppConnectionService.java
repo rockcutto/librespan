@@ -8374,8 +8374,8 @@ public class XmppConnectionService extends Service {
                 startOlderMucRecovery(room, request);
             } else {
                 archive.catchupMUCRecovery(room, gap,
-                        (expected, floor, namespace, progress, skipped, trace) ->
-                                writeMucRecoveryPage(room, request, expected, floor, namespace, progress, skipped, trace),
+                        (expected, floor, namespace, progress, skipped, trace, admission) ->
+                                writeMucRecoveryPage(room, request, expected, floor, namespace, progress, skipped, trace, admission),
                         outcome -> dispatchMucJoinCatchup(() -> {
                             if (request.account.getXmppConnection() != connection
                                     || connection.getConnectionAttemptGeneration() != transport
@@ -8460,8 +8460,8 @@ public class XmppConnectionService extends Service {
             return;
         }
         getMessageArchiveService().catchupMUCRecovery(room, marker,
-                (expected, floor, namespace, progress, skipped, trace) ->
-                        writeMucRecoveryPage(room, request, expected, floor, namespace, progress, skipped, trace),
+                (expected, floor, namespace, progress, skipped, trace, admission) ->
+                        writeMucRecoveryPage(room, request, expected, floor, namespace, progress, skipped, trace, admission),
                 outcome -> dispatchMucJoinCatchup(() -> finishDurableMucRecovery(room, request, outcome)));
     }
 
@@ -8473,7 +8473,7 @@ public class XmppConnectionService extends Service {
     private boolean writeMucRecoveryPage(Conversation room, PendingMucCatchup request,
             Conversation.MucRecoveryState expected, long floor, String namespace,
             Conversation.MucRecoveryProgress progress, Conversation.MucDeferredHistory skipped,
-            MamDiagnostics.RecoveryTrace trace) {
+            MamDiagnostics.RecoveryTrace trace, java.util.function.BooleanSupplier admission) {
         synchronized (room) {
             synchronized (pendingMucCatchups) {
                 final FrozenMucAnchor anchor = unfinishedMucAnchors.get(room);
@@ -8491,8 +8491,10 @@ public class XmppConnectionService extends Service {
         }
         // The attributes transaction compares the old marker and history-clear value again.
         // No room/query lock is held across SQLite.
-        return progress == null ? room.clearMucRecovery(expected, skipped, this::writeMucRecoveryAnchorRow)
-                : room.persistMucRecoveryProgress(expected, floor, namespace, progress, skipped, this::writeMucRecoveryAnchorRow);
+        final java.util.function.Predicate<Conversation.AttributeWrite> writer =
+                write -> writeMucRecoveryAnchorRow(write.requireAdmission(admission));
+        return progress == null ? room.clearMucRecovery(expected, skipped, writer)
+                : room.persistMucRecoveryProgress(expected, floor, namespace, progress, skipped, writer);
     }
 
     private void finishDurableMucRecovery(Conversation room, PendingMucCatchup request, HistoryActionResult outcome) {
@@ -8534,7 +8536,7 @@ public class XmppConnectionService extends Service {
         COVERED_WITH_HISTORICAL_UNRESOLVED, COVERED_CONSISTENT
     }
 
-    private static boolean hasCurrentUnresolvedMamArchive(Conversation room) {
+    boolean hasCurrentUnresolvedMamArchive(Conversation room) {
         return room.hasUnavailableDeferredMamArchiveSince(
                 MessageArchiveService.mucAutomaticCutoff(System.currentTimeMillis()));
     }
@@ -8556,8 +8558,14 @@ public class XmppConnectionService extends Service {
         synchronized (pendingMucCatchups) {
             if (pendingMucCatchups.containsKey(room) || dispatchedMucCatchups.containsKey(room))
                 return MucHistoryRecoveryState.SYNCING;
-            return mucRecoveryStart(room) == null && !hasCurrentUnresolvedMamArchive(room)
-                    ? MucHistoryRecoveryState.NONE : MucHistoryRecoveryState.INCOMPLETE;
+            if (getMessageArchiveService().isRepairingIdentity(room)) return MucHistoryRecoveryState.SYNCING;
+            final boolean missingRange = mucRecoveryStart(room) != null;
+            final boolean unresolved = hasCurrentUnresolvedMamArchive(room);
+            if (missingRange || unresolved) {
+                MamDiagnostics.incompleteHistory(missingRange, unresolved);
+                return MucHistoryRecoveryState.INCOMPLETE;
+            }
+            return MucHistoryRecoveryState.NONE;
         }
     }
 
@@ -8591,7 +8599,10 @@ public class XmppConnectionService extends Service {
                 if (destroyed) return HistoryActionResult.OFFLINE;
                 if (pendingMucCatchups.containsKey(room) || dispatchedMucCatchups.containsKey(room)) return HistoryActionResult.QUERY_IN_PROGRESS;
                 final MamReference start = mucRecoveryStart(room);
-                if (start == null) return HistoryActionResult.NO_ANCHOR;
+                if (start == null) {
+                    if (!hasCurrentUnresolvedMamArchive(room)) return HistoryActionResult.NO_ANCHOR;
+                    return getMessageArchiveService().retryUnresolvedIdentity(room, completion);
+                }
                 FrozenMucAnchor anchor = unfinishedMucAnchors.get(room);
                 if (anchor == null || anchor.account != room.getAccount()
                         || !anchor.room.equals(room.getJid().asBareJid())

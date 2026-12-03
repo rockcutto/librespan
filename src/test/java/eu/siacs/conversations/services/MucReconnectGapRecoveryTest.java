@@ -108,7 +108,8 @@ public class MucReconnectGapRecoveryTest {
         h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
         h.drain();
         assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(3).getPagingOrder());
-        h.finish(3, true, null, null);
+        gapEvidence(h, 3, "archive-10");
+        h.finish(3, true, "archive-10", "archive-10");
         assertEquals("archive-1", h.cursor(4, "after"));
         assertEquals("archive-10", h.f.room.getMucReconnectGap().anchor().getReference());
         assertOldCursor(h);
@@ -153,6 +154,81 @@ public class MucReconnectGapRecoveryTest {
         assertFalse(h.service.rows.containsKey("archive-13"));
         assertEquals("archive-1", h.cursor(5, "after"));
         assertOldCursor(h);
+    }
+
+    @Test
+    public void rejectingRecoveredCursorLooksAgainAndOnlyNewProofCanCloseTheGap() throws Exception {
+        final var h = gapWithRecoveredCursor();
+        final int writes = h.service.writes;
+        h.service.mamCallbacks.get(4).accept(MamTestHarness.itemNotFound());
+        h.drain();
+
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(5).getPagingOrder());
+        final var rejected = MamTestHarness.restore(h.service.saved, h.f.account)
+                .getMucReconnectGap().progress(System.currentTimeMillis(), MAM);
+        assertEquals("translated-10", rejected.after());
+        assertEquals(0, rejected.pages());
+        assertTrue(rejected.rejectedAfter());
+        assertTrue(rejected.rejectedAnchor());
+
+        gapEvidence(h, 5, "archive-10"); // The original anchor had already been rejected.
+        gapEvidence(h, 5, "translated-10");
+        gapEvidence(h, 5, "fresh-10");
+        h.finish(5, true, "archive-10", "fresh-10");
+        assertEquals(writes, h.service.writes);
+        assertEquals("fresh-10", h.cursor(6, "after"));
+        assertNotNull(h.f.room.getMucReconnectGap());
+
+        h.result(6, 11);
+        h.finishMessages(6, true, 11, 11);
+        assertNull(h.f.room.getMucReconnectGap());
+        assertOldCursor(h);
+        assertEquals(writes + 1, h.service.writes);
+    }
+
+    @Test
+    public void restartNeverSendsEitherRejectedCursorAndKeepsGapWithoutNewProof() throws Exception {
+        final var h = gapWithRecoveredCursor();
+        h.service.mamCallbacks.get(4).accept(MamTestHarness.itemNotFound());
+        h.drain();
+
+        final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        restarted.join();
+        assertEquals(MessageArchiveService.PagingOrder.REVERSE, restarted.query(0).getPagingOrder());
+        assertNull(restarted.cursor(0, "after"));
+        gapEvidence(restarted, 0, "archive-10");
+        gapEvidence(restarted, 0, "translated-10");
+        restarted.finish(0, true, "archive-10", "translated-10");
+
+        assertEquals("archive-1", restarted.cursor(1, "after"));
+        final var rejected = restarted.f.room.getMucReconnectGap().progress(System.currentTimeMillis(), MAM);
+        assertEquals("translated-10", rejected.after());
+        assertTrue(rejected.rejectedAfter());
+        assertEquals(0, restarted.service.writes);
+        assertOldCursor(restarted);
+    }
+
+    private static MamTestHarness gapWithRecoveredCursor() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        h.timeout(1);
+        h.parser.accept(h.live(10, h.floorTime + 10_000));
+        disconnect(h);
+        resume(h);
+        h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        gapEvidence(h, 3, "translated-10");
+        h.finish(3, true, "translated-10", "translated-10");
+        assertEquals("translated-10", h.cursor(4, "after"));
+        return h;
+    }
+
+    private static void gapEvidence(MamTestHarness h, int page, String uid) {
+        final var lookup = h.envelope(h.id(page), 10, h.floorTime + 10_000);
+        lookup.findChild("result", MAM).setAttribute("id", uid);
+        h.parser.accept(lookup);
     }
 
     private static void disconnect(MamTestHarness h) {

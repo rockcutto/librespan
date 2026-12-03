@@ -7790,6 +7790,27 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
+    public List<MamIdentityTarget> getMamIdentityTargets(Conversation room, long floor, String afterUid, int limit) {
+        final List<MamIdentityTarget> targets = new ArrayList<>();
+        try (Cursor cursor = getReadableDatabase().rawQuery(
+                "SELECT mucDeferredArchiveUid,timeSent FROM messages WHERE conversationUuid=?"
+                        + " AND mucDeferredArchiveUid IS NOT NULL AND mucDeferredArchivePeer IS NOT NULL"
+                        + " AND mucIdentityUnresolved<>0 AND coalesce(deleted,0)=0"
+                        + " AND moderated=0 AND retracted=0 AND timeSent>=? AND mucDeferredArchiveUid>?"
+                        + " AND length(mucDeferredArchiveUid) BETWEEN 1 AND 1024"
+                        + " ORDER BY mucDeferredArchiveUid LIMIT ?",
+                new String[]{room.getUuid(), Long.toString(floor), afterUid, Integer.toString(limit)})) {
+            while (cursor.moveToNext()) {
+                final String uid = cursor.getString(0);
+                if (!uid.isBlank() && uid.length() <= 1024) {
+                    targets.add(new MamIdentityTarget(uid, cursor.getLong(1)));
+                }
+            }
+        }
+        return targets;
+    }
+
+    @Override
     public int countUnavailableDeferredMamArchive(Conversation room) {
         return unavailableDeferredMamArchive(room).count();
     }

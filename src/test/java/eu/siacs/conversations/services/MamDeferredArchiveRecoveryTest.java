@@ -38,6 +38,105 @@ public class MamDeferredArchiveRecoveryTest {
         return packet;
     }
 
+    @Test public void manualRepairWithoutMarkerUsesArchiveIdsAndRequiresRoomProof() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.deferredScsAvailable = true;
+        h.service.advertiseMamExtended = true;
+        h.join();
+        seedLive(h, 80);
+        final Message peer = h.service.rows.get("archive-80");
+        peer.markUnread();
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        assertNull(h.f.room.getMucRecoveryState());
+        final var withheld = h.service.deferred.get("archive-25").message();
+        final int writes = h.service.writes;
+
+        final var results = new java.util.ArrayList<XmppConnectionService.HistoryActionResult>();
+        assertTrue(h.service.retryMucHistoryRecoveryResult(h.f.room, results::add)
+                == XmppConnectionService.HistoryActionResult.STARTED);
+        h.drain();
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.SYNCING,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+        assertEquals(java.util.List.of("archive-25"), h.query(1).getRequestedArchiveIds());
+        final var queryElement = h.service.mamRequests.get(1).findChild("query", MamTestHarness.MAM);
+        final var form = eu.siacs.conversations.xmpp.forms.Data.parse(queryElement.findChild("x", "jabber:x:data"));
+        assertEquals("archive-25", form.getValue("ids"));
+        h.result(1, 26); // Unrelated result must never reach normal MAM insertion.
+        h.parser.accept(conflict(h, 1, 25, 80, null));
+        h.finishMessages(1, true, 25, 25);
+        assertEquals(java.util.List.of(XmppConnectionService.HistoryActionResult.RECOVERY_INCOMPLETE), results);
+        assertTrue(h.service.deferred.get("archive-25").unresolved());
+        assertNull(h.f.room.findMessageWithUuid(withheld.getUuid()));
+        assertEquals(2, h.service.mamRequests.size());
+
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        h.parser.accept(conflict(h, 2, 25, 80, "archive-80"));
+        h.finishMessages(2, true, 25, 25);
+        assertFalse(h.service.deferred.get("archive-25").unresolved());
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+        assertEquals(writes, h.service.writes);
+        assertFalse(peer.isRead());
+        assertNull(h.f.room.findMessageWithUuid(withheld.getUuid()));
+    }
+
+    @Test public void exportedReportContainsOnlyAnonymizedIncompleteAndRepairEvents() throws Exception {
+        org.junit.Assume.assumeTrue(eu.siacs.conversations.BuildConfig.DEBUG);
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        h.parser.accept(conflict(h, 1, 25, 80, "archive-80"));
+        h.finishMessages(1, true, 25, 25);
+
+        final var report = eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics.report();
+        assertTrue(report.contains("history_incomplete range=false unresolved_identity=true"));
+        assertTrue(report.contains("identity_repair requested=1 seen=1 resolved=1 accepted=true"));
+        assertFalse(report.contains(h.f.room.getJid().toString()));
+        assertFalse(report.contains(h.f.account.getJid().asBareJid().toString()));
+        assertFalse(report.contains("archive-25"));
+        assertFalse(report.contains("synthetic 25"));
+    }
+
+    @Test public void repairWithoutExtendedMamIsTimeBoundAndOldTransportCannotResolve() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        assertTrue(h.query(1).getRequestedArchiveIds().isEmpty());
+        assertEquals(h.floorTime + 25000L, h.query(1).getStart());
+        assertEquals(h.query(1).getStart(), h.query(1).getEnd());
+        h.f.account.setXmppConnection(new eu.siacs.conversations.xmpp.XmppConnection(h.f.account, h.service));
+        h.parser.accept(conflict(h, 1, 25, 80, "archive-80"));
+        h.finishMessages(1, true, 25, 25);
+        assertTrue(h.service.deferred.get("archive-25").unresolved());
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test public void repairCannotPublishProofAfterHistoryClearChanges() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        final var withheld = h.service.deferred.get("archive-25").message();
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        h.f.room.setLastClearHistory(h.floorTime + 25000L, "new-clear");
+        h.parser.accept(conflict(h, 1, 25, 80, "archive-80"));
+        h.finishMessages(1, true, 25, 25);
+        assertTrue(h.service.deferred.get("archive-25").unresolved());
+        assertNull(h.f.room.findMessageWithUuid(withheld.getUuid()));
+        assertEquals(2, h.service.mamRequests.size());
+    }
+
     @Test public void checkpointsAFullPageWithTwoWithheldResultsThenContinues() throws Exception {
         final var h = room();
         seedLive(h, 80);
