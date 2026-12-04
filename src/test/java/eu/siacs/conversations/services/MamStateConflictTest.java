@@ -213,7 +213,7 @@ public class MamStateConflictTest {
         assertNull(h.cursor(1, "before")); assertNotNull(h.f.room.getMucRecoveryAnchor());
     }
     @Test public void splitRangesReserveOneOwnerButSendOnlyOneRequestAtATime() throws Exception {
-        var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86400000L, "old"));
+        var h = new MamTestHarness(); h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86400000L, "old", MamTestHarness.MAM));
         h.join(); assertEquals(1, h.service.mamRequests.size());
         assertEquals(QUERY_IN_PROGRESS, h.service.retryMucHistoryRecoveryResult(h.f.room));
         h.finish(0, true, null, null); assertEquals(2, h.service.mamRequests.size());
@@ -234,7 +234,7 @@ public class MamStateConflictTest {
     }
     @Test public void replacedDurableFloorCannotBeClearedByAnOlderOwner() throws Exception {
         var h = new MamTestHarness(); h.join();
-        assertTrue(h.f.room.persistMucRecoveryAnchor(new MamReference(h.floorTime - 1000, "replacement"), h.service::writeMucRecoveryAnchorRow));
+        assertTrue(h.f.room.persistMucRecoveryAnchor(new MamReference(h.floorTime - 1000, "replacement", MamTestHarness.MAM), h.service::writeMucRecoveryAnchorRow));
         h.finish(0, true, null, null);
         assertEquals("replacement", h.f.room.getMucRecoveryAnchor().getReference()); assertIncomplete(h);
     }
@@ -281,7 +281,7 @@ public class MamStateConflictTest {
     }
     @Test public void previewTimeoutStillAllowsChronologicalProofWithinTheAutomaticWindow() throws Exception {
         var h = new MamTestHarness();
-        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86400000L, "old"));
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86400000L, "old", MamTestHarness.MAM));
         h.join(); h.timeout(0); assertEquals(2, h.service.mamRequests.size());
         assertEquals("old", h.cursor(1, "after"));
         assertEquals(0, h.query(1).getEnd());
@@ -290,7 +290,7 @@ public class MamStateConflictTest {
     }
     @Test public void previewWriteFailureDoesNotCertifyOrPoisonTheChronologicalRange() throws Exception {
         var h = new MamTestHarness(); long old = System.currentTimeMillis() - 2 * 86400000L;
-        h.f.room.setMucRecoveryAnchor(new MamReference(old, "old")); h.join(); h.service.failureAt = 1;
+        h.f.room.setMucRecoveryAnchor(new MamReference(old, "old", MamTestHarness.MAM)); h.join(); h.service.failureAt = 1;
         h.parser.accept(h.envelope(h.id(0), 1, old + 1000)); h.finishMessages(0, true, 1, 1);
         assertEquals(2, h.service.mamRequests.size());
         assertNotNull(h.f.room.getMucRecoveryAnchor());

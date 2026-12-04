@@ -98,7 +98,7 @@ public class MamLifecycleRegressionTest {
     @Test public void recentProbeCannotAuthorizeCompletion() throws Exception {
         for (boolean success : new boolean[]{false, true}) {
             var h = new MamTestHarness();
-            h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old")); h.join();
+            h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old", MamTestHarness.MAM)); h.join();
             assertEquals(1, h.service.mamRequests.size());
             h.service.mamCallbacks.get(0).accept(success ? fin(true, null, null) : Iq.TIMEOUT); h.drain();
             assertEquals(2, h.service.mamRequests.size());
@@ -174,7 +174,8 @@ public class MamLifecycleRegressionTest {
         var h = new MamTestHarness(); h.join(); h.timeout(0);
         h.f.room.clearMessages(); h.f.room.setLastClearHistory(h.floorTime + 10_000, "clear:id");
         assertTrue(h.service.retryMucHistoryRecovery(h.f.room)); h.drain();
-        assertEquals("clear:id", h.cursor(1, "after"));
+        assertNull(h.cursor(1, "after"));
+        assertEquals(h.floorTime + 10_000, h.query(1).getStart());
     }
     @Test public void dbFailureWhileClearingFloorRestoresInMemoryFloor() throws Exception {
         var h = new MamTestHarness(); h.join(); h.service.failConversationWrite = true;

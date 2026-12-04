@@ -48,7 +48,7 @@ public class MamIdentityProofDiagnosticsTest {
         assertEquals("UNEQUAL_ROOM_STANZA_IDS",
                 MamDiagnostics.ArchiveIdentityOutcome.DISTINCT_ROOM_IDS.proof(roomWire, distinct));
 
-        final var trace = new MamDiagnostics.RecoveryTrace(111, 112, false);
+        final var trace = new MamDiagnostics.RecoveryTrace(111, 112, false, 0);
         trace.archiveIdentity(113, MessageArchiveService.Version.MAM_2, null, room, exact);
         trace.archiveIdentity(114, MessageArchiveService.Version.MAM_2, roomWire, conflict,
                 MamDiagnostics.ArchiveIdentityOutcome.COLLISION_BLOCKED);

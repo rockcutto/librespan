@@ -5,14 +5,14 @@
     <FrameLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:background="?colorSecondaryContainer"
+        android:background="@android:color/transparent"
         android:descendantFocusability="blocksDescendants">
 
         <FrameLayout
             android:id="@+id/frame"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:background="?colorSurface">
+            android:background="@android:color/transparent">
 
             <RelativeLayout
                 android:layout_width="match_parent"

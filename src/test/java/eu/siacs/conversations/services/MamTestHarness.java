@@ -10,6 +10,7 @@ import eu.siacs.conversations.parser.MessageParser;
 import eu.siacs.conversations.persistance.DatabaseBackendStub;
 import eu.siacs.conversations.services.MucJoinReliabilityTest.Fixture;
 import eu.siacs.conversations.services.MucJoinReliabilityTest.TestService;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadCoordinator;
 import eu.siacs.conversations.storage.secure.SecureMessageTextRepository;
 import eu.siacs.conversations.xml.Namespace;
@@ -83,19 +84,39 @@ final class MamTestHarness {
                 service.updates++;
                 return !service.failMessageUpdate;
             }
+            @Override public boolean canDeferMamArchiveForPeer(Conversation room, Message peer) {
+                return room.getUuid().equals(peer.getConversationUuid()) && !peer.isDeleted()
+                        && !peer.isModerated() && !peer.isRetracted()
+                        && !service.ineligibleDeferredPeers.contains(peer.getUuid())
+                        && service.simulatedCommitted.contains(peer.getUuid());
+            }
             @Override public DeferredMamArchive findDeferredMamArchive(Conversation room, String uid) {
                 return service.deferred.get(uid);
             }
             @Override public List<MamIdentityTarget> getMamIdentityTargets(Conversation room, long floor, String afterUid, int limit) {
                 return service.deferred.entrySet().stream()
-                        .filter(entry -> entry.getKey().compareTo(afterUid) > 0 && entry.getValue().unresolved()
-                                && room.getUuid().equals(entry.getValue().message().getConversationUuid())
+                        .filter(entry -> entry.getKey().compareTo(afterUid) > 0 && activeDeferred(room, entry.getValue())
                                 && entry.getValue().message().getTimeSent() >= floor)
+                        .sorted(Map.Entry.comparingByKey())
                         .map(entry -> new MamIdentityTarget(entry.getKey(), entry.getValue().message().getTimeSent()))
                         .limit(limit).toList();
             }
+            @Override public Conversation.DeferredMamStats unavailableDeferredMamArchive(Conversation room) {
+                final var times = service.deferred.values().stream().filter(row -> activeDeferred(room, row))
+                        .mapToLong(row -> row.message().getTimeSent()).summaryStatistics();
+                return new Conversation.DeferredMamStats((int) times.getCount(), times.getCount() == 0 ? 0 : times.getMax());
+            }
+            private boolean activeDeferred(Conversation room, DeferredMamArchive row) {
+                final Message message = row.message();
+                return row.unresolved() && row.peerUuid() != null && room.getUuid().equals(message.getConversationUuid())
+                        && !message.isDeleted() && !message.isModerated() && !message.isRetracted();
+            }
             @Override public int countUnavailableDeferredMamArchive(Conversation room) {
-                return (int) service.deferred.values().stream().filter(DeferredMamArchive::unresolved).count();
+                return unavailableDeferredMamArchive(room).count();
+            }
+            @Override public void expireOldMessages(long timestamp, Map<String, Long> mucCutoffs) {
+                service.deferred.values().removeIf(row -> row.message().getTimeSent()
+                        < mucCutoffs.getOrDefault(row.message().getConversationUuid(), 0L));
             }
             @Override public boolean resolveDeferredMamArchive(Conversation room, String uid, DeferredMamArchive deferred,
                     Message peer, String verifiedRoomId, String stanzaId, String occupantId, boolean same,
@@ -103,6 +124,10 @@ final class MamTestHarness {
                 if (!admission.getAsBoolean() || !same || !peer.getUuid().equals(deferred.peerUuid())
                         || !verifiedRoomId.equals(peer.getRoomStanzaId()) || peer.isDeleted()
                         || peer.isModerated() || peer.isRetracted()) return false;
+                if (service.beforeDeferredArchiveResolveCommit != null) {
+                    service.beforeDeferredArchiveResolveCommit.run();
+                    if (!admission.getAsBoolean()) return false;
+                }
                 service.deferred.put(uid, new DeferredMamArchive(deferred.message(), deferred.peerUuid(), false));
                 return true;
             }
@@ -153,12 +178,15 @@ final class MamTestHarness {
             }
             @Override public List<Message> getHistoricalMamIdentityCandidates(
                     Conversation c, String archive, String roomId) {
-                return service.rows.values().stream().filter(m -> c.getUuid().equals(m.getConversationUuid())
-                        && (archive.equals(m.getServerMsgId()) || (roomId != null
-                            && (roomId.equals(m.getRoomStanzaId())
-                                || ((m.getRoomStanzaId() == null || m.getRoomStanzaId().isEmpty())
-                                    && roomId.equals(m.getServerMsgId()))))))
-                        .limit(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT).toList();
+                return service.rows.values().stream().filter(m -> {
+                    if (!c.getUuid().equals(m.getConversationUuid())) return false;
+                    final String verified = m.getMucMamArchiveUid();
+                    final boolean legacy = verified == null && !m.hasDeferredMamArchiveUid();
+                    return archive.equals(verified) || legacy && archive.equals(m.getServerMsgId())
+                            || roomId != null && (roomId.equals(m.getRoomStanzaId())
+                                || legacy && (m.getRoomStanzaId() == null || m.getRoomStanzaId().isEmpty())
+                                    && roomId.equals(m.getServerMsgId()));
+                }).limit(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT).toList();
             }
             @Override public List<Message> getScopedMucClientIdCandidates(
                     Conversation c, String id, String alternate, Jid sender, String occupant, String roomId) {
@@ -217,7 +245,7 @@ final class MamTestHarness {
         }
         if (saved != null) service.saved = new ContentValues(saved);
         floorTime = System.currentTimeMillis() - 60_000;
-        if (saved == null) f.room.setMucRecoveryAnchor(new MamReference(floorTime, "floor:opaque:z"));
+        if (saved == null) f.room.setMucRecoveryAnchor(new MamReference(floorTime, "floor:opaque:z", MAM));
         parser = parserForCurrentAttempt();
     }
     MessageParser parserForCurrentAttempt() {
@@ -304,8 +332,10 @@ final class MamTestHarness {
     static class RecordingService extends TestService {
         final Map<String, Message> rows = new LinkedHashMap<>();
         final Map<String, eu.siacs.conversations.persistance.DatabaseBackend.DeferredMamArchive> deferred = new HashMap<>();
+        final Set<String> ineligibleDeferredPeers = new HashSet<>();
         boolean deferredScsAvailable;
         boolean deferredPrivacyAllowed = true;
+        Runnable beforeDeferredArchiveResolveCommit;
         @Override public java.util.function.BooleanSupplier deferredMamAdmission(Message message,
                 java.util.function.BooleanSupplier ownsStream) {
             return () -> deferredPrivacyAllowed && ownsStream.getAsBoolean();

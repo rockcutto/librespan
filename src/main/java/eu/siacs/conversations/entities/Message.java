@@ -116,16 +116,23 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     public static final String MEDIA_GROUP_ID = "mediaGroupId";
     public static final String SERVER_MSG_ID = "serverMsgId";
     public static final String ROOM_STANZA_ID = "roomStanzaId";
+    public static final String MUC_MAM_ARCHIVE_UID = "mucMamArchiveUid";
     public static final String DEFERRED_ARCHIVE_UID = "mucDeferredArchiveUid";
     public static final String DEFERRED_ARCHIVE_PEER = "mucDeferredArchivePeer";
     private String deferredArchivePeer;
-    private boolean verifiedMamArchiveUid;
+    private boolean deferredMamArchiveUid;
+    private String mucMamArchiveUid;
     private transient String deferredArchiveReplayUid;
+    private transient String mamCursorNamespace;
 
     public boolean isDeferredArchiveHidden() { return deferredArchivePeer != null; }
-    public boolean hasVerifiedMamArchiveUid() { return verifiedMamArchiveUid; }
+    public boolean hasDeferredMamArchiveUid() { return deferredMamArchiveUid; }
+    public String getMucMamArchiveUid() { return mucMamArchiveUid; }
+    public void setMucMamArchiveUid(String uid) { this.mucMamArchiveUid = uid; }
     public String getDeferredArchiveReplayUid() { return deferredArchiveReplayUid; }
     public void setDeferredArchiveReplayUid(String uid) { deferredArchiveReplayUid = uid; }
+    public String getMamCursorNamespace() { return mamCursorNamespace; }
+    public void setMamCursorNamespace(String namespace) { mamCursorNamespace = namespace; }
 
     public static final String MODERATED = "moderated";
     public static final String MODERATION_REASON = "moderationReason";
@@ -381,7 +388,9 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         final int deferred = cursor.getColumnIndex(DEFERRED_ARCHIVE_PEER);
         if (deferred >= 0) message.deferredArchivePeer = cursor.getString(deferred);
         final int typedArchive = cursor.getColumnIndex(DEFERRED_ARCHIVE_UID);
-        message.verifiedMamArchiveUid = typedArchive >= 0 && !cursor.isNull(typedArchive);
+        message.deferredMamArchiveUid = typedArchive >= 0 && !cursor.isNull(typedArchive);
+        final int archiveUid = cursor.getColumnIndex(MUC_MAM_ARCHIVE_UID);
+        if (archiveUid >= 0) message.mucMamArchiveUid = cursor.getString(archiveUid);
         message.moderated = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATED)) != 0;
         message.moderationReason = cursor.getString(cursor.getColumnIndexOrThrow(MODERATION_REASON));
         message.moderatedBy = cursor.getString(cursor.getColumnIndexOrThrow(MODERATED_BY));
@@ -730,6 +739,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public void setServerMsgId(String id) {
+        if (!java.util.Objects.equals(this.serverMsgId, id)) mamCursorNamespace = null;
         this.serverMsgId = id;
     }
 

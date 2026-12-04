@@ -366,6 +366,7 @@ public class MucMamJoinGateTest {
         Message tail = new Message(f.room, "synthetic tail", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
         tail.setTime(System.currentTimeMillis() - 1000);
         tail.setServerMsgId("room-tail-anchor");
+        tail.setMamCursorNamespace(MamTestHarness.MAM);
         f.room.add(tail);
         join(f); f.selfPresence(); f.service.runCatchups();
         assertEquals(1, f.service.mamRequests.size());

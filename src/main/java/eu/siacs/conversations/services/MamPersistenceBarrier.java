@@ -18,6 +18,9 @@ public final class MamPersistenceBarrier {
 
     private final Chain chain;
     private int pending;
+    private int rejected;
+    private int deferredPreview;
+    private int filtered;
     private boolean sealed;
 
     public MamPersistenceBarrier() {
@@ -61,6 +64,16 @@ public final class MamPersistenceBarrier {
         }
     }
 
+    boolean onlyDeferredPreview() {
+        synchronized (chain) {
+            return sealed && pending == 0 && rejected > 0 && rejected == deferredPreview
+                    && chain.failure == Failure.REJECTED;
+        }
+    }
+
+    int rejectedCount() { synchronized (chain) { return rejected; } }
+    int filteredCount() { synchronized (chain) { return filtered; } }
+
     Failure failure() {
         synchronized (chain) {
             return chain.failure;
@@ -69,13 +82,32 @@ public final class MamPersistenceBarrier {
 
     public final class Result implements AutoCloseable {
         private boolean acknowledged;
+        private boolean refused;
+        private boolean preview;
+        private boolean policySkip;
+
+        public void markFiltered(boolean previewOnly) {
+            synchronized (chain) {
+                policySkip = true;
+                preview |= previewOnly;
+            }
+        }
         private boolean closed;
+
+        public boolean isOpen() {
+            synchronized (chain) {
+                return !sealed && !closed;
+            }
+        }
 
         /** true means a checked write, a verified duplicate, or an explicit policy/control skip. */
         public void complete(final boolean durableOrPolicySkip) {
             synchronized (chain) {
                 if (closed) return;
-                if (!durableOrPolicySkip) chain.fail(Failure.REJECTED);
+                if (!durableOrPolicySkip) {
+                    refused = true;
+                    chain.fail(Failure.REJECTED);
+                }
                 acknowledged |= durableOrPolicySkip;
             }
         }
@@ -86,6 +118,12 @@ public final class MamPersistenceBarrier {
                 if (closed) return;
                 closed = true;
                 if (!acknowledged) chain.fail(Failure.UNACKNOWLEDGED);
+                if (refused || !acknowledged) {
+                    rejected++;
+                    if (preview && refused) deferredPreview++;
+                } else if (policySkip) {
+                    filtered++;
+                }
                 --pending;
             }
         }

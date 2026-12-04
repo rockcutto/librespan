@@ -551,6 +551,7 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default List<MamIdentityTarget> getMamIdentityTargets(Conversation room, long floor, String afterUid, int limit) {
         return List.of();
     }
+    default boolean canDeferMamArchiveForPeer(Conversation room, Message peer) { return false; }
     default DeferredMamArchive findDeferredMamArchive(Conversation room, String archiveUid) { return null; }
     default int countUnavailableDeferredMamArchive(Conversation room) { return 0; }
     default Conversation.DeferredMamStats unavailableDeferredMamArchive(Conversation room) {
@@ -639,7 +640,7 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     }
 
     void deleteLocalAccountMessageData(LocalAccountDataSnapshot snapshot);
-    void expireOldMessages(long timestamp);
+    void expireOldMessages(long timestamp, Map<String, Long> mucCutoffs);
     MamReference getLastMessageReceived(Account account);
     long getLastTimeFingerprintUsed(Account account, String fingerprint);
     MamReference getLastClearDate(Account account);

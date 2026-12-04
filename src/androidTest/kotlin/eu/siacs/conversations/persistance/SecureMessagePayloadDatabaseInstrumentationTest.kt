@@ -953,6 +953,15 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertFalse(databaseBackend.resolveDeferredMamArchive(reopenedRoom, "verified-uid", held, original,
             "archive-sid", "shared-client", null, false) { false })
         assertTrue(databaseBackend.hasUnresolvedMucIdentity(reopenedRoom, original.uuid))
+        // The repair selector and UI cache count the same active hidden rows.
+        for (flag in listOf("deleted", "moderated", "retracted")) {
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(archived.uuid))
+            assertEquals(0, databaseBackend.countUnavailableDeferredMamArchive(reopenedRoom))
+            assertTrue(databaseBackend.getMamIdentityTargets(reopenedRoom, 0, "", 1).isEmpty())
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=0 WHERE uuid=?", arrayOf(archived.uuid))
+        }
+        assertEquals(1, databaseBackend.countUnavailableDeferredMamArchive(reopenedRoom))
+        assertEquals(listOf("verified-uid"), databaseBackend.getMamIdentityTargets(reopenedRoom, 0, "", 1).map { it.uid() })
         // Each policy independently blocks publication, even after an authoritative SID arrives.
         for (flag in listOf("deleted", "moderated", "retracted")) {
             databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(peer.uuid))
@@ -969,7 +978,7 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         val resolved = databaseBackend.getMessages(reopenedRoom, 50).single { it.uuid == archived.uuid }
         assertEquals("archive-sid", resolved.roomStanzaId)
         assertNull(resolved.serverMsgId)
-        assertTrue(resolved.hasVerifiedMamArchiveUid())
+        assertTrue(resolved.hasDeferredMamArchiveUid())
         assertTrue(resolved.isRead)
         assertTrue(databaseBackend.getHistoricalMamIdentityCandidates(reopenedRoom, "verified-uid", null).isEmpty())
         assertEquals(archived.uuid, databaseBackend.getHistoricalMamIdentityCandidates(

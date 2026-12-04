@@ -4,6 +4,7 @@ import static org.junit.Assert.*;
 
 import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.xml.Namespace;
+import eu.siacs.conversations.xmpp.mam.MamReference;
 import im.conversations.android.xmpp.model.correction.Replace;
 import im.conversations.android.xmpp.model.forward.Forwarded;
 import org.junit.Test;
@@ -135,6 +136,279 @@ public class MamDeferredArchiveRecoveryTest {
         assertTrue(h.service.deferred.get("archive-25").unresolved());
         assertNull(h.f.room.findMessageWithUuid(withheld.getUuid()));
         assertEquals(2, h.service.mamRequests.size());
+    }
+
+    @Test public void exactTimeRepairCanFindItsUidBeyondTheFirstPage() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        final var peer = h.service.rows.get("archive-80");
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        final var outcomes = new java.util.ArrayList<XmppConnectionService.HistoryActionResult>();
+        assertEquals(XmppConnectionService.HistoryActionResult.STARTED,
+                h.service.retryMucHistoryRecoveryResult(h.f.room, outcomes::add));
+        h.drain();
+
+        final long time = h.query(1).getStart();
+        h.parser.accept(h.envelope(h.id(1), 28, time));
+        h.parser.accept(h.envelope(h.id(1), 29, time));
+        h.finishMessages(1, false, 28, 29);
+
+        assertEquals("archive-28", h.cursor(2, "before"));
+        assertEquals(time, h.query(2).getStart());
+        assertEquals(time, h.query(2).getEnd());
+        assertTrue(outcomes.isEmpty());
+        assertFalse(h.service.rows.containsKey("archive-28"));
+        assertFalse(h.service.rows.containsKey("archive-29"));
+        h.parser.accept(conflict(h, 2, 25, 80, "archive-80"));
+        h.finishMessages(2, false, 25, 25);
+        assertEquals(java.util.List.of(XmppConnectionService.HistoryActionResult.RECOVERY_COMPLETED), outcomes);
+        assertFalse(h.service.deferred.get("archive-25").unresolved());
+        assertSame(peer, h.f.room.findMessageWithUuid(peer.getUuid()));
+        assertEquals(3, h.service.mamRequests.size());
+    }
+
+    @Test public void exactTimeRepairResumesFromLastStablePageAndRejectsBadProgress() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        final long time = h.query(1).getStart();
+
+        for (int page = 1; page <= 3; page++) {
+            final int row = 33 - page;
+            h.parser.accept(h.envelope(h.id(page), row, time));
+            h.finishMessages(page, false, row, row);
+        }
+        assertEquals(4, h.service.mamRequests.size());
+        assertTrue(h.service.deferred.get("archive-25").unresolved());
+
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        assertEquals("archive-30", h.cursor(4, "before"));
+        h.parser.accept(h.envelope(h.id(4), 29, time));
+        h.finish(4, false, "wrong-first", "archive-29");
+        assertEquals(5, h.service.mamRequests.size());
+
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        assertEquals("archive-30", h.cursor(5, "before"));
+        h.parser.accept(h.envelope(h.id(5), 29, time + 1));
+        h.finishMessages(5, false, 29, 29);
+        assertEquals(6, h.service.mamRequests.size());
+        assertTrue(h.service.deferred.get("archive-25").unresolved());
+    }
+
+    @Test public void identityRepairRefreshesAnEmptySelectionAfterDeletion() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE, h.service.getMucHistoryRecoveryState(h.f.room));
+
+        h.service.deferred.remove("archive-25"); // DB deletion wins before the UI observes its new snapshot.
+        final var outcomes = new java.util.ArrayList<XmppConnectionService.HistoryActionResult>();
+        assertEquals(XmppConnectionService.HistoryActionResult.STARTED,
+                h.service.retryMucHistoryRecoveryResult(h.f.room, outcomes::add));
+        h.drain();
+        assertEquals(java.util.List.of(XmppConnectionService.HistoryActionResult.NO_ANCHOR), outcomes);
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE, h.service.getMucHistoryRecoveryState(h.f.room));
+        assertEquals(1, h.service.mamRequests.size());
+    }
+
+    @Test public void expiryRefreshesStoredUnresolvedCountsInTheRunningService() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        assertEquals(1, h.f.room.getUnavailableDeferredMamArchiveCount());
+        assertTrue(h.f.room.hasMucArchiveProof(MamTestHarness.MAM, 0));
+        assertEquals(XmppConnectionService.MucArchiveCoverage.COVERED_WITH_UNRESOLVED,
+                h.service.getMucArchiveCoverage(h.f.room));
+
+        final var field = XmppConnectionService.class.getDeclaredField("mDatabaseWriterExecutor");
+        field.setAccessible(true);
+        field.set(h.service, new eu.siacs.conversations.utils.SerialSingleThreadExecutor("mam-expiry-test") {
+            @Override public void execute(Runnable work) { work.run(); }
+        });
+        h.service.archiveRetentionSeconds = 1;
+        h.service.archiveRetentionDate = System.currentTimeMillis() - 1000;
+        assertEquals(XmppConnectionService.MucArchiveCoverage.UNCOVERED, h.service.getMucArchiveCoverage(h.f.room));
+        assertEquals(1, h.f.room.getUnavailableDeferredMamArchiveCount());
+
+        h.service.expireOldMessages(false);
+        assertNull(h.service.deferred.get("archive-25"));
+        assertEquals(0, h.f.room.getUnavailableDeferredMamArchiveCount());
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+        // Expiring the last unresolved row updates identity stats. The FIN was recorded under
+        // retention=0 and does not create a proof for the new retention scope.
+        assertTrue(h.f.room.hasMucArchiveProof(MamTestHarness.MAM, 0));
+        assertFalse(h.f.room.hasMucArchiveProof(MamTestHarness.MAM, 1));
+        assertEquals(XmppConnectionService.MucArchiveCoverage.UNCOVERED, h.service.getMucArchiveCoverage(h.f.room));
+    }
+
+    @Test public void bootstrapManualAndGapUseTheSameHiddenIdentityPolicy() throws Exception {
+        for (final var purpose : MessageArchiveService.MucHistoryPurpose.values()) {
+            final var h = MamTestHarness.initialBootstrap();
+            h.service.deferredScsAvailable = true;
+            h.join();
+            if (purpose == MessageArchiveService.MucHistoryPurpose.MANUAL_PAGE) {
+                h.result(0, 40);
+                h.finishMessages(0, false, 40, 40);
+                final var saved = MamTestHarness.restore(h.service.saved, h.f.account);
+                final var history = saved.readMucManualPage(saved.getMucManualPageState(), MamTestHarness.MAM, 0);
+                assertNotNull(history);
+                assertFalse(history.exhausted());
+                assertEquals("archive-40", history.cursor());
+                assertTrue(h.service.hasOlderMamHistory(h.f.room));
+
+                final var query = h.service.getMessageArchiveService().queryHistoryPage(
+                        h.f.room, h.service.rows.get("archive-40").getTimeSent(), true, null);
+                assertNotNull(query);
+                assertEquals(history.cursor(), h.cursor(1, "before"));
+                assertEquals(history.start(), query.getStart());
+                assertEquals(history.end(), query.getEnd());
+            } else if (purpose == MessageArchiveService.MucHistoryPurpose.MISSING_RANGE_RECOVERY) {
+                h.finish(0, true, null, null);
+                assertTrue(h.f.room.persistMucRecoveryAnchor(
+                        new MamReference(h.floorTime - 1000, "older-tail", MamTestHarness.MAM),
+                        h.service::writeMucRecoveryAnchorRow));
+                assertTrue(h.f.room.persistMucReconnectGap(h.f.room.getMucRecoveryState(),
+                        new MamReference(h.floorTime, "recent-tail", MamTestHarness.MAM),
+                        h.service::writeMucRecoveryAnchorRow));
+                assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+                h.drain();
+                assertEquals("recent-tail", h.cursor(1, "after"));
+            }
+
+            final int page = h.service.mamRequests.size() - 1;
+            assertEquals(purpose, h.query(page).getMucHistoryPurpose());
+            seedLive(h, 80);
+            final var peer = h.service.rows.get("archive-80");
+            final var renders = new java.util.concurrent.atomic.AtomicInteger();
+            final var notifications = new NotificationService(h.service) {
+                @Override public void pushPersistedIncoming(Message message, boolean freshLive) { renders.incrementAndGet(); }
+                @Override public void push(Message message) { renders.incrementAndGet(); }
+            };
+            h.service.notificationOverride = notifications;
+            try {
+                peer.markUnread();
+                h.parser.accept(conflict(h, page, 25, 80, null));
+                h.finishMessages(page, true, 25, 25);
+                if (purpose == MessageArchiveService.MucHistoryPurpose.MISSING_RANGE_RECOVERY) {
+                    assertNull(h.f.room.getMucReconnectGap());
+                    assertEquals("older-tail", h.cursor(page + 1, "after"));
+                    h.finish(page + 1, true, null, null);
+                }
+            } finally {
+                notifications.dispose();
+                h.service.notificationOverride = null;
+            }
+
+            final var hidden = h.service.deferred.get("archive-25");
+            assertNotNull(hidden);
+            assertEquals(peer.getUuid(), hidden.peerUuid());
+            assertTrue(hidden.unresolved());
+            assertTrue(hidden.message().isRead());
+            assertNull(h.f.room.findMessageWithUuid(hidden.message().getUuid()));
+            assertFalse(peer.isRead());
+            assertEquals(0, renders.get());
+            assertNull(h.f.room.getMucReconnectGap());
+            assertNull(h.f.room.getMucRecoveryState());
+            assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
+                    h.service.getMucHistoryRecoveryState(h.f.room));
+        }
+    }
+
+    @Test public void archiveFirstStillPreservesASeparateLiveSlotWithoutServerIdentity() throws Exception {
+        final var h = room();
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        final var archived = h.service.rows.get("archive-25");
+        assertNotNull(archived);
+
+        h.service.smSlot = java.util.UUID.randomUUID().toString();
+        final var live = h.live(80, h.floorTime + 40_000);
+        live.removeChild(live.findChild("stanza-id", Namespace.STANZA_IDS));
+        live.removeChild(live.findChild("delay", "urn:xmpp:delay"));
+        h.parser.accept(live);
+        h.parser.accept(live);
+        final var received = h.f.room.findMessageWithUuid(h.service.smSlot);
+        assertNotNull(received);
+        assertNotEquals(archived.getUuid(), received.getUuid());
+        assertEquals(2, h.service.writes);
+        assertSame(archived, h.f.room.findMessageWithUuid(archived.getUuid()));
+    }
+
+    @Test public void manualReplayCannotResolveAfterClearChangesDuringTheWrite() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        final var withheld = h.service.deferred.get("archive-25");
+        final var manualState = h.f.room.getMucManualPageState();
+        assertTrue(withheld.unresolved());
+        assertNotNull(h.service.getMessageArchiveService().queryHistoryPage(
+                h.f.room, h.floorTime + 80_000, true, (count, conversation) -> {}));
+
+        h.service.beforeDeferredArchiveResolveCommit = () -> {
+            h.service.beforeDeferredArchiveResolveCommit = null;
+            h.f.room.setLastClearHistory(h.floorTime + 80_001, "cleared");
+            h.f.room.clearMessages();
+        };
+        h.parser.accept(conflict(h, 1, 25, 80, "archive-80"));
+        assertNull(h.service.beforeDeferredArchiveResolveCommit);
+        h.finishMessages(1, true, 25, 25);
+
+        assertSame(withheld, h.service.deferred.get("archive-25"));
+        assertNull(h.f.room.findMessageWithUuid(withheld.message().getUuid()));
+        assertEquals(manualState.encoded(), h.f.room.getMucManualPageState().encoded());
+    }
+
+    @Test public void historicalReplayCannotResolveAfterItsPageClosesDuringTheWrite() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        h.finishMessages(0, true, 25, 25);
+        final var withheld = h.service.deferred.get("archive-25");
+        h.f.room.setMucRecoveryAnchor(new MamReference(h.floorTime, "floor:opaque:z", MamTestHarness.MAM));
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        final var marker = h.f.room.getMucRecoveryState();
+        assertTrue(h.query(1).isHistoricalMucRecovery());
+
+        h.service.beforeDeferredArchiveResolveCommit = () -> {
+            h.service.beforeDeferredArchiveResolveCommit = null;
+            h.service.getMessageArchiveService().kill(h.f.room);
+        };
+        h.parser.accept(conflict(h, 1, 25, 80, "archive-80"));
+        assertNull(h.service.beforeDeferredArchiveResolveCommit);
+        h.finishMessages(1, true, 25, 25);
+
+        assertSame(withheld, h.service.deferred.get("archive-25"));
+        assertEquals(marker.encoded(), h.f.room.getMucRecoveryState().encoded());
+        assertNull(h.f.room.findMessageWithUuid(withheld.message().getUuid()));
+    }
+
+    @Test public void hiddenInsertCannotCommitAfterTheRecoveryMarkerChanges() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        final var replacement = new MamReference(h.floorTime, "replacement", MamTestHarness.MAM);
+        h.service.beforeGuardedInsertCommit = () -> {
+            h.service.beforeGuardedInsertCommit = null;
+            h.f.room.setMucRecoveryAnchor(replacement);
+        };
+
+        h.parser.accept(conflict(h, 0, 25, 80, null));
+        assertNull(h.service.beforeGuardedInsertCommit);
+        h.finishMessages(0, true, 25, 25);
+
+        assertTrue(h.service.deferred.isEmpty());
+        assertFalse(h.service.rows.containsKey("archive-25"));
+        assertEquals(replacement.getReference(), h.f.room.getMucRecoveryAnchor().getReference());
     }
 
     @Test public void checkpointsAFullPageWithTwoWithheldResultsThenContinues() throws Exception {

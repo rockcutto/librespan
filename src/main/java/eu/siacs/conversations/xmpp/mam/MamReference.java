@@ -4,15 +4,20 @@ public class MamReference {
 
     private final long timestamp;
     private final String reference;
+    private final String archiveNamespace;
 
     public MamReference(long timestamp) {
-        this.timestamp = timestamp;
-        this.reference = null;
+        this(timestamp, null);
     }
 
     public MamReference(long timestamp, String reference) {
+        this(timestamp, reference, null);
+    }
+
+    public MamReference(long timestamp, String reference, String archiveNamespace) {
         this.timestamp = timestamp;
         this.reference = reference;
+        this.archiveNamespace = reference == null ? null : archiveNamespace;
     }
 
     public long getTimestamp() {
@@ -21,6 +26,10 @@ public class MamReference {
 
     public String getReference() {
         return reference;
+    }
+
+    public String getArchiveNamespace() {
+        return archiveNamespace;
     }
 
     public boolean greaterThan(MamReference b) {

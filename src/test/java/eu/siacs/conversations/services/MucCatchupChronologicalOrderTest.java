@@ -1,6 +1,7 @@
 package eu.siacs.conversations.services;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -77,6 +78,23 @@ public class MucCatchupChronologicalOrderTest {
         room.addMucCatchupMessage(older);
         assertEquals(Arrays.asList(older, first, sameTime, live), room.snapshotMessages());
         assertSame(live, room.getLatestMessage());
+    }
+
+    @Test
+    public void resolvedHistoryCannotPublishAfterTheClearMarkerChanges() {
+        final Conversation room = room();
+        final Message resolved = at(room, DAY - 1);
+        room.setLastClearHistory(DAY, "first");
+        final var beforeClear = room.getLastClearHistory();
+        room.setLastClearHistory(DAY, "second");
+        room.clearMessages();
+
+        assertFalse(room.addMucCatchupMessage(resolved, beforeClear));
+        assertTrue(room.snapshotMessages().isEmpty());
+
+        final Message current = at(room, DAY + 1);
+        assertTrue(room.addMucCatchupMessage(current, room.getLastClearHistory()));
+        assertEquals(List.of(current), room.snapshotMessages());
     }
 
     @Test

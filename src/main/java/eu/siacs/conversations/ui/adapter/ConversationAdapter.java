@@ -653,10 +653,7 @@ public class ConversationAdapter
                     R.drawable.background_selected_item_conversation);
             // viewHolder.binding.frame.setBackgroundColor(MaterialColors.getColor(viewHolder.binding.frame, com.google.android.material.R.attr.colorSurfaceDim));
         } else {
-            viewHolder.binding.frame.setBackgroundColor(
-                    MaterialColors.getColor(
-                            viewHolder.binding.frame,
-                            com.google.android.material.R.attr.colorSurface));
+            viewHolder.binding.frame.setBackgroundColor(Color.TRANSPARENT);
         }
 
         final Message message = conversation.getLatestMessage();

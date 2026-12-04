@@ -60,4 +60,32 @@ public class MamPersistenceBarrierTest {
         var page = new MamPersistenceBarrier(); assertTrue(page.finishPage());
         assertNull(page.beginResult()); assertTrue(page.finishPage());
     }
+
+    @Test public void onlyExplicitPreviewDeferralsCanRequestReplayAndNeverCertifyAPage() {
+        var page = new MamPersistenceBarrier();
+        try (var deferred = page.beginResult()) {
+            deferred.markFiltered(true);
+            deferred.complete(false);
+        }
+        try (var control = page.beginResult()) {
+            control.markFiltered(false);
+            control.complete(true);
+        }
+        assertFalse(page.finishPage());
+        assertTrue(page.onlyDeferredPreview());
+        assertEquals(1, page.filteredCount());
+        assertEquals(1, page.rejectedCount());
+    }
+
+    @Test public void mixedWriteFailureAndDeferredPreviewCannotRequestReplay() {
+        var page = new MamPersistenceBarrier();
+        try (var deferred = page.beginResult()) {
+            deferred.markFiltered(true);
+            deferred.complete(false);
+        }
+        page.beginResult().close();
+        assertFalse(page.finishPage());
+        assertFalse(page.onlyDeferredPreview());
+        assertEquals(2, page.rejectedCount());
+    }
 }

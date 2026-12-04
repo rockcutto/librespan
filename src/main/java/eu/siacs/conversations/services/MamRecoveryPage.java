@@ -29,6 +29,13 @@ final class MamRecoveryPage {
                 && !ids.contains(requestedCursor);
     }
 
+    Set<String> remaining(Set<String> required) {
+        if (required.isEmpty()) return required;
+        final var pending = new LinkedHashSet<>(required);
+        pending.removeAll(ids);
+        return pending;
+    }
+
     boolean containsCursor(Set<String> previous) {
         return ids.stream().anyMatch(previous::contains);
     }

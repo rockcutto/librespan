@@ -98,12 +98,12 @@ public class MamDurableRecoveryTest {
     @Test public void activeLocalResultDefersTheIdleDeadlineAndFinStillOwnsCompletion() throws Exception {
         var h = new MamTestHarness(); h.join();
         final var page = h.query(0);
-        try (final var writing = page.persistence.beginResult()) {
-            page.recoveryResultStarted();
-            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(21));
+        try (final var writing = page.beginMamResult()) {
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(91));
             h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run();
             assertEquals(1, h.service.mamRequests.size());
             writing.complete(true);
+        } finally {
             page.recoveryResultFinished();
         }
         h.finish(0, true, null, null);
@@ -209,7 +209,7 @@ public class MamDurableRecoveryTest {
 
     @Test public void previewIsNewestFirstAndNeverAppliesCorrections() throws Exception {
         var h = new MamTestHarness();
-        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old"));
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old", MamTestHarness.MAM));
         h.join();
         assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(0).getPagingOrder());
         assertEquals(0L, h.query(0).getEnd());
@@ -229,7 +229,7 @@ public class MamDurableRecoveryTest {
 
     @Test public void previewAndChronologicalReplayRespectExistingSuppressionMarkers() throws Exception {
         final var h = new MamTestHarness();
-        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old"));
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() - 2 * 86_400_000L, "old", MamTestHarness.MAM));
         h.service.moderations.put("archive-20",
                 new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(null, null, 0));
         h.service.retractions.add("archive-21");
@@ -247,7 +247,7 @@ public class MamDurableRecoveryTest {
 
     @Test public void futureLocalAnchorKeepsItsServerCursorWithinTheTrustedWindow() throws Exception {
         var h = new MamTestHarness();
-        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() + 120_000, "opaque-future"));
+        h.f.room.setMucRecoveryAnchor(new MamReference(System.currentTimeMillis() + 120_000, "opaque-future", MamTestHarness.MAM));
         h.join();
         assertEquals("opaque-future", h.cursor(0, "after"));
         assertTrue(h.query(0).getStart() >= MessageArchiveService.mucAutomaticCutoff(h.floorTime + 60_000));

@@ -108,7 +108,8 @@ public class MucRecoverySystemTest {
         f.service.password = "fixture-secret";
         Message seed = new Message(f.room,"existing history",Message.ENCRYPTION_NONE,Message.STATUS_RECEIVED);
         seed.setTime(System.currentTimeMillis() - 3_600_000L);
-        seed.setRoomStanzaId("seed"); seed.setServerMsgId("seed"); f.room.add(seed);
+        seed.setRoomStanzaId("seed"); seed.setServerMsgId("seed");
+        seed.setMamCursorNamespace(MamTestHarness.MAM); f.room.add(seed);
         f.service.joinMuc(f.room); mamDisco(f,0); f.selfPresence(); f.service.runCatchups();
         f.service.mamCallbacks.get(0).accept(Iq.TIMEOUT);
         assertTrue(f.room.hasMessagesLeftOnServer());
@@ -198,7 +199,8 @@ public class MucRecoverySystemTest {
     }
     private void seedA(Fixture f) {
         Message seed=new Message(f.room,"A",Message.ENCRYPTION_NONE,Message.STATUS_RECEIVED);
-        seed.setTime(messageTime); seed.setServerMsgId("A"); seed.setRoomStanzaId("A"); f.room.add(seed);
+        seed.setTime(messageTime); seed.setServerMsgId("A"); seed.setRoomStanzaId("A");
+        seed.setMamCursorNamespace(MamTestHarness.MAM); f.room.add(seed);
     }
     private Conversation privateConversation(Fixture f) {
         Conversation pm=new Conversation("peer",f.account,f.room.getJid().asBareJid(),Conversation.MODE_MULTI,null);
@@ -435,7 +437,7 @@ public class MucRecoverySystemTest {
             Fixture f = fixture(); SystemService s = (SystemService) f.service;
             Message a = new Message(f.room, "old A", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
             a.setTime(System.currentTimeMillis() - 2 * 86_400_000L);
-            a.setServerMsgId("A"); f.room.add(a);
+            a.setServerMsgId("A"); a.setMamCursorNamespace(MamTestHarness.MAM); f.room.add(a);
             s.joinMuc(f.room); mamDisco(f, 0); f.selfPresence(); s.runCatchups();
             assertEquals(1, s.mamRequests.size());
             var query = s.mamRequests.get(0).findChild("query", MamTestHarness.MAM);
@@ -518,7 +520,13 @@ public class MucRecoverySystemTest {
         f.room.setLastClearHistory(messageTime + 5_000, "clear");
         assertTrue(f.service.retryMucHistoryRecovery(f.room)); f.service.runCatchups();
         var query = f.service.mamRequests.get(1).findChild("query", "urn:xmpp:mam:2");
-        assertEquals("clear", query.findChild("set", "http://jabber.org/protocol/rsm").findChildContent("after"));
+        assertNull(query.findChild("set", "http://jabber.org/protocol/rsm").findChildContent("after"));
+        final var start = query.findChild("x", Namespace.DATA).getChildren().stream()
+                .filter(field -> "start".equals(field.getAttribute("var")))
+                .findFirst().orElseThrow();
+        assertEquals(
+                eu.siacs.conversations.generator.PresenceGenerator.getTimestamp(messageTime + 5_000),
+                start.findChildContent("value"));
     }
 
     @Test public void duplicateConfirmationAfterCompleteCannotRecreateAnIncompleteFloor() throws Exception {

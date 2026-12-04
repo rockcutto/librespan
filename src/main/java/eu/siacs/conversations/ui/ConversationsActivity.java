@@ -1214,6 +1214,12 @@ public class ConversationsActivity extends XmppActivity
 
     private void updateOverviewToolbarLogo(@NonNull final MaterialToolbar toolbar) {
         toolbar.setLogo(R.drawable.ic_librespan_roster_logo);
+        if (isDarkTheme() && toolbar.getLogo() != null) {
+            toolbar.getLogo().mutate().setTint(
+                    com.google.android.material.color.MaterialColors.getColor(
+                            toolbar,
+                            com.google.android.material.R.attr.colorOnSurface));
+        }
         toolbar.setLogoDescription(null);
         final ImageView logoView = ToolbarUtils.getLogoImageView(toolbar);
         if (logoView != null) {
@@ -1349,6 +1355,18 @@ public class ConversationsActivity extends XmppActivity
         controller.setAppearanceLightNavigationBars(darkNavigationIcons);
     }
 
+    private Integer overviewWallpaperTopColor;
+    private Integer overviewWallpaperBottomColor;
+
+    void setOverviewWallpaperColors(final int top, final int bottom) {
+        overviewWallpaperTopColor = top;
+        overviewWallpaperBottomColor = bottom;
+        if (binding != null
+                && getToolbarConversation(getFragmentManager()) == null) {
+            applyOverviewChrome();
+        }
+    }
+
     private void applyOverviewChrome() {
         if (binding == null) {
             return;
@@ -1356,19 +1374,24 @@ public class ConversationsActivity extends XmppActivity
         final int surface =
                 com.google.android.material.color.MaterialColors.getColor(
                         binding.getRoot(), com.google.android.material.R.attr.colorSurface);
-        final boolean darkIcons = ChatChromeTint.shouldUseDarkSystemIcons(surface);
+        final int top = overviewWallpaperTopColor == null
+                ? surface : overviewWallpaperTopColor;
+        final int bottom = overviewWallpaperBottomColor == null
+                ? surface : overviewWallpaperBottomColor;
+        final boolean darkIcons = ChatChromeTint.shouldUseDarkSystemIcons(top);
         binding.conversationHeaderIsland.setCardBackgroundColor(defaultConversationHeaderColor);
         binding.statusBarProtection.setVisibility(View.VISIBLE);
         binding.statusBarProtection.setBackground(
-                ChatChromeTint.createSystemBarProtection(surface, darkIcons, true));
+                ChatChromeTint.createSystemBarProtection(top, darkIcons, true));
         binding.overviewHeaderProtection.setVisibility(View.VISIBLE);
         binding.overviewHeaderProtection.setBackground(
-                ChatChromeTint.createOverviewHeaderProtection(surface));
+                ChatChromeTint.createOverviewHeaderProtection(top));
 
         final WindowInsetsControllerCompat controller =
                 WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
         controller.setAppearanceLightStatusBars(darkIcons);
-        controller.setAppearanceLightNavigationBars(darkIcons);
+        controller.setAppearanceLightNavigationBars(
+                ChatChromeTint.shouldUseDarkSystemIcons(bottom));
     }
 
     private void setChatEdgeToEdgeEnabled(final boolean enabled) {
@@ -1462,7 +1485,7 @@ public class ConversationsActivity extends XmppActivity
         toolbar.setTitleTextColor(
                 com.google.android.material.color.MaterialColors.getColor(
                         toolbar,
-                        conversation == null
+                        conversation == null && !isDarkTheme()
                                 ? com.google.android.material.R.attr.colorPrimary
                                 : com.google.android.material.R.attr.colorOnSurface));
         if (conversation != null) {
@@ -1509,15 +1532,8 @@ public class ConversationsActivity extends XmppActivity
 
             if (conversation.getMode() == Conversation.MODE_MULTI && conversation.getNextCounterpart() == null) {
                 int usersCount = conversation.getMucOptions().getUserCount();
-                final var historyState = xmppConnectionService == null
-                        ? XmppConnectionService.MucHistoryRecoveryState.NONE
-                        : xmppConnectionService.getMucHistoryRecoveryState(conversation);
-                if (historyState == XmppConnectionService.MucHistoryRecoveryState.SYNCING) {
-                    actionBar.setSubtitle(R.string.muc_history_syncing);
-                } else if (historyState == XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE) {
-                    actionBar.setSubtitle(R.string.muc_history_incomplete);
-                } else if (usersCount > 0) {
-                    actionBar.setSubtitle(getResources().getQuantityString(R.plurals.x_participants, conversation.getMucOptions().getUserCount(), conversation.getMucOptions().getUserCount()));
+                if (usersCount > 0) {
+                    actionBar.setSubtitle(getResources().getQuantityString(R.plurals.x_participants, usersCount, usersCount));
                 } else {
                     actionBar.setSubtitle("");
                 }

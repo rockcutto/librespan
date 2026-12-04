@@ -194,10 +194,15 @@ public class MucHistoricalIdentityRecoveryTest {
         // The archive now has its own UID and SID, but there is no shared identifier.
         h.result(0, 10);
         h.finishMessages(0, true, 10, 10);
-        assertNotNull(h.f.room.getMucRecoveryState());
+        assertNull(h.f.room.getMucRecoveryState());
         assertNull(stored.getRoomStanzaId());
-        assertEquals(1, h.service.writes);
-        assertFalse(h.service.rows.containsKey("archive-10"));
+        assertNull(stored.getServerMsgId());
+        assertNull(stored.getMucMamArchiveUid());
+        assertEquals(2, h.service.writes);
+        final var archived = h.service.rows.get("archive-10");
+        assertNotNull(archived);
+        assertNotEquals(stored.getUuid(), archived.getUuid());
+        assertEquals("archive-10", archived.getMucMamArchiveUid());
     }
 
     @Test
@@ -409,7 +414,7 @@ public class MucHistoricalIdentityRecoveryTest {
     }
 
     @Test
-    public void exactOccupantAndClientIdAlonePreserveTheLastConfirmedPage() throws Exception {
+    public void exactOccupantAndClientIdAloneDoNotMergeTheIndependentArchiveRow() throws Exception {
         final var h = new MamTestHarness();
         h.service.advertiseOccupantId = true;
         h.join();
@@ -419,26 +424,29 @@ public class MucHistoricalIdentityRecoveryTest {
         stored.setServerMsgId(null);
         stored.setRoomStanzaId(null);
         stored.setOccupantId("private-occupant-value");
-        final var replay = h.envelope(h.id(1), 10, h.floorTime + 10_000);
+        final var replay = h.envelope(h.id(1), 11, h.floorTime + 11_000);
         final var original = inner(replay);
+        original.setId("message-10");
         original.setFrom(Jid.of("room@conference.example/renamed"));
         original.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", "private-origin-value");
         final var occupant = new OccupantId();
         occupant.setAttribute("id", "private-occupant-value");
         original.addExtension(occupant);
         h.parser.accept(replay);
-        h.finishMessages(1, true, 10, 10);
+        h.finishMessages(1, true, 11, 11);
 
-        final var persisted = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
-        assertNotNull(persisted);
-        assertEquals(1, persisted.progress(System.currentTimeMillis(), MAM).pages());
-        assertEquals("archive-1", persisted.progress(System.currentTimeMillis(), MAM).after());
-        assertEquals(2, h.service.writes);
+        assertNull(MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState());
+        assertEquals(3, h.service.writes);
         assertNull(stored.getServerMsgId());
         assertNull(stored.getRoomStanzaId());
+        assertSame(stored, h.service.rows.get("archive-10"));
+        final var archived = h.service.rows.get("archive-11");
+        assertNotNull(archived);
+        assertNotEquals(stored.getUuid(), archived.getUuid());
+        assertTrue(archived.isRead());
 
         final String report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("reason=MUC_ID_CLIENT_ONLY"));
+        assertTrue(report.contains("outcome=CLIENT_ONLY"));
         assertTrue(report.contains("issue=NO_LOCAL_SERVER_IDS in_archive=true in_room=true in_origin=true"));
         assertTrue(report.contains("nick_match=false in_occupant=true local_occupant=true occupant_match=true"));
         assertFalse(report.contains("private-occupant-value"));
@@ -456,14 +464,297 @@ public class MucHistoricalIdentityRecoveryTest {
         second.setServerMsgId(null);
         second.setRoomStanzaId(null);
         second.setRemoteMsgId(first.getRemoteMsgId());
-        h.result(0, 10);
-        h.finishMessages(0, true, 10, 10);
-        assertNotNull(h.f.room.getMucRecoveryState());
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=MUC_ID_MULTIPLE_CLIENT_MATCHES"));
-        assertEquals(2, h.service.writes);
+        final var envelope = reusedClientId(h, 0, 12);
+        h.parser.accept(envelope);
+        h.finishMessages(0, true, 12, 12);
+        assertNull(h.f.room.getMucRecoveryState());
+        assertTrue(MamDiagnostics.recoveryReport().contains("collision=MULTIPLE_CLIENT"));
+        assertEquals(3, h.service.writes);
+        assertSame(first, h.service.rows.get("archive-10"));
+        assertSame(second, h.service.rows.get("archive-11"));
+        final var archived = h.service.rows.get("archive-12");
+        assertNotNull(archived);
+        assertNotEquals(first.getUuid(), archived.getUuid());
+        assertNotEquals(second.getUuid(), archived.getUuid());
         assertNotEquals(first.getUuid(), second.getUuid());
         assertNull(first.getServerMsgId());
         assertNull(second.getServerMsgId());
+    }
+
+    @Test
+    public void checkedArchiveOriginalCanBePersistedBesideTwoWeakCandidates() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var first = live(h, 10);
+        final var second = live(h, 11);
+        first.setServerMsgId(null);
+        first.setRoomStanzaId(null);
+        second.setServerMsgId(null);
+        second.setRoomStanzaId(null);
+        second.setRemoteMsgId(first.getRemoteMsgId());
+        final var envelope = h.envelope(h.id(0), 99, h.floorTime + 99_000);
+        final var packet = inner(envelope);
+        packet.removeChild(packet.findChild("stanza-id", Namespace.STANZA_IDS));
+        packet.setId(first.getRemoteMsgId());
+
+        h.parser.accept(envelope);
+        h.finishMessages(0, true, 99, 99);
+
+        assertNull(h.f.room.getMucRecoveryState());
+        assertEquals(3, h.service.writes);
+        assertNull(first.getServerMsgId());
+        assertNull(second.getServerMsgId());
+        final var archived = h.service.rows.get("archive-99");
+        assertNotNull(archived);
+        assertNotEquals(first.getUuid(), archived.getUuid());
+        assertNotEquals(second.getUuid(), archived.getUuid());
+        assertNull(archived.getRoomStanzaId());
+    }
+
+    @Test
+    public void fiftyResultsAdvanceWithAWeakPeerAndPassiveStyling() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var peer = live(h, 10);
+        peer.setServerMsgId(null);
+        peer.setRoomStanzaId(null);
+        peer.markUnread();
+        final var result = reusedClientId(h, 0, 100);
+        inner(result).addChild("unstyled", Namespace.MESSAGE_STYLING);
+        h.parser.accept(result);
+        for (int n = 101; n <= 149; n++) h.result(0, n);
+        h.finishMessages(0, false, 100, 149);
+
+        assertEquals("archive-149", h.cursor(1, "after"));
+        assertEquals(51, h.service.writes);
+        final var archived = h.service.rows.get("archive-100");
+        assertNotNull(archived);
+        assertEquals("archive-100", archived.getMucMamArchiveUid());
+        assertEquals("archive-100", archived.getRoomStanzaId());
+        assertNotEquals(peer.getUuid(), archived.getUuid());
+        assertTrue(h.service.readAtInsert.get("archive-100"));
+        assertFalse(peer.isRead());
+        assertNull(peer.getRoomStanzaId());
+        assertNull(peer.getServerMsgId());
+    }
+
+    @Test
+    public void fiftyResultsAdvanceWithLegacyArchivedMetadataAndWeakClientId() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var peer = live(h, 10);
+        peer.setServerMsgId(null);
+        peer.setRoomStanzaId(null);
+        peer.markUnread();
+        for (int n = 100; n < 149; n++) h.result(0, n);
+
+        final var result = reusedClientId(h, 0, 149);
+        final var packet = inner(result);
+        packet.findChild("stanza-id", Namespace.STANZA_IDS).setAttribute("id", "room-sid-149");
+        packet.addChild("archived", "urn:xmpp:mam:tmp")
+                .setAttribute("by", h.f.room.getJid().asBareJid()).setAttribute("id", "archive-10");
+        h.parser.accept(result);
+        h.finishMessages(0, false, 100, 149);
+
+        assertEquals(51, h.service.writes);
+        assertEquals(0, h.service.updates);
+        final var archived = h.service.rows.get("archive-149");
+        assertNotNull(archived);
+        assertEquals("archive-149", archived.getMucMamArchiveUid());
+        assertEquals("room-sid-149", archived.getRoomStanzaId());
+        assertNotEquals(peer.getUuid(), archived.getUuid());
+        assertSame(peer, h.service.rows.get("archive-10"));
+        assertFalse(peer.isRead());
+        assertNull(peer.getRoomStanzaId());
+        assertNull(peer.getServerMsgId());
+        assertEquals("archive-149", h.cursor(1, "after"));
+        final var restored = MamTestHarness.restore(h.service.saved, h.f.account);
+        assertEquals("archive-149",
+                restored.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+    }
+
+    @Test
+    public void malformedLegacyArchivedMetadataStillBlocksWeakClientId() throws Exception {
+        final var invalidShapes = java.util.List.<java.util.function.Consumer<eu.siacs.conversations.xml.Element>>of(
+                element -> element.removeAttribute("by"),
+                element -> element.removeAttribute("id"),
+                element -> element.setAttribute("id", " "),
+                element -> element.setAttribute("by", "@"),
+                element -> element.setAttribute("extra", "private-attribute"),
+                element -> element.setContent("private-content"),
+                element -> element.addChild("unknown"),
+                element -> element.setAttribute("xmlns", "urn:example:mam-lookalike"));
+        for (final var invalidShape : invalidShapes) {
+            final var h = new MamTestHarness();
+            h.join();
+            final var peer = live(h, 10);
+            peer.setServerMsgId(null);
+            peer.setRoomStanzaId(null);
+            final var result = reusedClientId(h, 0, 11);
+            final var archived = inner(result).addChild("archived", "urn:xmpp:mam:tmp")
+                    .setAttribute("by", h.f.room.getJid().asBareJid()).setAttribute("id", "archive-10");
+            invalidShape.accept(archived);
+            h.parser.accept(result);
+            h.finishMessages(0, true, 11, 11);
+
+            assertEquals(1, h.service.writes);
+            assertNull(h.service.rows.get("archive-11"));
+            assertNull(peer.getRoomStanzaId());
+            assertNotNull(h.f.room.getMucRecoveryState());
+        }
+    }
+
+    @Test
+    public void rejectedArchiveExtensionExportsOnlyBoundedStructure() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var peer = live(h, 10);
+        peer.setServerMsgId(null);
+        peer.setRoomStanzaId(null);
+
+        for (int n = 11; n <= 16; n++) {
+            final var envelope = reusedClientId(h, 0, n);
+            final var packet = inner(envelope);
+            packet.findChild("body").setContent("private-message-body");
+            final var extension = packet.addChild("archive-structure-" + (n == 12 ? 11 : n),
+                    "urn:librespan:diagnostic-test");
+            extension.setAttribute("from", "private@example.test/private-nick");
+            extension.setAttribute("id", "private-message-id");
+            extension.addChild("part", "urn:librespan:diagnostic-parts")
+                    .setAttribute("href", "https://example.test/private-attachment")
+                    .setContent("private-attachment-content");
+            extension.addChild("encrypted", Namespace.AXOLOTL)
+                    .addChild("private-crypto-child").setContent("private-crypto-payload");
+            h.parser.accept(envelope);
+        }
+        h.finishMessages(0, true, 11, 16);
+
+        assertNull(h.service.rows.get("archive-11"));
+        assertNotNull(h.f.room.getMucRecoveryState());
+        final var report = eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics.report();
+        final var lines = report.lines()
+                .filter(line -> line.startsWith("event=ARCHIVE_PERSISTENCE reason=EXTENSION xml=")
+                        && line.contains("urn:librespan:diagnostic-test"))
+                .toList();
+        assertEquals(4, lines.size());
+        assertTrue(lines.get(3).contains("archive-structure-15[from,id]"));
+        assertTrue(lines.get(0).contains("0:{urn:librespan:diagnostic-test}archive-structure-11[from,id]"
+                + " 1:{urn:librespan:diagnostic-parts}part[href] 1:[redacted]"));
+        for (final String line : lines) {
+            assertFalse(line.contains("private"));
+            assertFalse(line.contains(Namespace.AXOLOTL));
+            assertTrue(line.length() <= MamArchiveExtensionDiagnostic.MAX_LINE_BYTES);
+        }
+    }
+
+    @Test
+    public void verifiedArchiveUidSurvivesRestartWithWeakPeerAndRewrittenClientId() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var peer = live(h, 10);
+        peer.setServerMsgId(null);
+        peer.setRoomStanzaId(null);
+        h.parser.accept(reusedClientId(h, 0, 11));
+        final var stored = h.service.rows.get("archive-11");
+        assertNotNull(stored);
+        assertEquals("archive-11", stored.getMucMamArchiveUid());
+        assertNotEquals(peer.getUuid(), stored.getUuid());
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.join();
+        final var envelope = reopened.envelope(reopened.id(0), 11, reopened.floorTime + 11_000);
+        final var packet = inner(envelope);
+        packet.setId("rewritten-client-id");
+        packet.removeChild(packet.findChild("stanza-id", Namespace.STANZA_IDS));
+        reopened.parser.accept(envelope);
+        reopened.finishMessages(0, true, 11, 11);
+
+        assertEquals(0, reopened.service.writes);
+        assertEquals(0, reopened.service.updates);
+        assertNull(reopened.f.room.getMucRecoveryState());
+        assertSame(stored, reopened.service.rows.get("archive-11"));
+        assertNull(peer.getRoomStanzaId());
+    }
+
+    @Test
+    public void verifiedRoomSidCannotReassignAnExistingVerifiedArchiveUid() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 10);
+        final var stored = h.service.rows.get("archive-10");
+        assertEquals("archive-10", stored.getMucMamArchiveUid());
+        final var envelope = h.envelope(h.id(0), 10, h.floorTime + 10_000);
+        envelope.findChild("result", MAM).setAttribute("id", "different-uid");
+        h.parser.accept(envelope);
+        h.finish(0, true, "archive-10", "different-uid");
+
+        assertEquals(1, h.service.writes);
+        assertEquals(0, h.service.updates);
+        assertEquals("archive-10", stored.getMucMamArchiveUid());
+        assertNotNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void uncommittedIndependentArchiveEventDoesNotAdvanceCheckpoint() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        final var peer = live(h, 10);
+        peer.setServerMsgId(null);
+        peer.setRoomStanzaId(null);
+        h.service.failureAt = h.service.calls + 1;
+        h.parser.accept(reusedClientId(h, 1, 11));
+        h.finishMessages(1, true, 11, 11);
+
+        assertNull(h.service.rows.get("archive-11"));
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+        assertTrue(MamDiagnostics.recoveryReport().contains("reason=INDEPENDENT_NOT_DURABLE"));
+    }
+
+    @Test
+    public void weakLegacyPeerWithoutRoomSidDoesNotRequireAnScsDeferredPeer() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var peer = live(h, 10);
+        h.service.ineligibleDeferredPeers.add(peer.getUuid());
+        final var envelope = reusedClientId(h, 0, 11);
+        final var packet = inner(envelope);
+        packet.removeChild(packet.findChild("stanza-id", Namespace.STANZA_IDS));
+        h.parser.accept(envelope);
+        h.finishMessages(0, true, 11, 11);
+
+        final var archived = h.service.rows.get("archive-11");
+        assertNotNull(archived);
+        assertNotEquals(peer.getUuid(), archived.getUuid());
+        assertEquals("archive-11", archived.getMucMamArchiveUid());
+        assertNull(archived.getRoomStanzaId());
+        assertNull(h.f.room.getMucRecoveryState());
+        assertTrue(h.service.deferred.isEmpty());
+        assertTrue(MamDiagnostics.recoveryReport().contains("reason=DEFERRED_PEER_INELIGIBLE"));
+    }
+
+    @Test
+    public void chronologicalReplayAcceptsStylingPreviouslyFilteredByPreview() throws Exception {
+        final var h = new MamTestHarness();
+        final long anchor = h.floorTime - java.util.concurrent.TimeUnit.DAYS.toMillis(2);
+        h.f.room.setMucRecoveryAnchor(new eu.siacs.conversations.xmpp.mam.MamReference(anchor, "anchor-uid", MAM));
+        h.join();
+        assertTrue(h.query(0).isRecoveryPreview());
+        var envelope = h.envelope(h.id(0), 11, h.floorTime + 11_000);
+        inner(envelope).addChild("unstyled", Namespace.MESSAGE_STYLING);
+        h.parser.accept(envelope);
+        h.finishMessages(0, true, 11, 11);
+
+        assertFalse(h.service.rows.containsKey("archive-11"));
+        assertEquals("anchor-uid", h.cursor(1, "after"));
+        assertTrue(h.f.room.getMucRecoveryState().pendingPreview(MAM).contains("archive-11"));
+        envelope = h.envelope(h.id(1), 11, h.floorTime + 11_000);
+        inner(envelope).addChild("unstyled", Namespace.MESSAGE_STYLING);
+        h.parser.accept(envelope);
+        h.finishMessages(1, true, 11, 11);
+        assertEquals("archive-11", h.service.rows.get("archive-11").getMucMamArchiveUid());
+        assertNull(h.f.room.getMucRecoveryState());
     }
 
     @Test
@@ -514,7 +805,7 @@ public class MucHistoricalIdentityRecoveryTest {
     }
 
     @Test
-    public void unresolvedLegacyRowBeyondCandidateLimitKeepsCheckpoint() throws Exception {
+    public void unresolvedLegacyRowInBoundedCandidatesCannotAbsorbAnArchiveEvent() throws Exception {
         final var h = new MamTestHarness();
         h.join();
         h.result(0, 1);
@@ -527,10 +818,12 @@ public class MucHistoricalIdentityRecoveryTest {
         h.parser.accept(reusedClientId(h, 1, 14));
         h.finishMessages(1, true, 14, 14);
 
-        assertNull(h.service.rows.get("archive-14"));
-        final var restored = MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState();
-        assertNotNull(restored);
-        assertEquals("archive-1", restored.progress(System.currentTimeMillis(), MAM).after());
+        final var archived = h.service.rows.get("archive-14");
+        assertNotNull(archived);
+        assertEquals("archive-14", archived.getMucMamArchiveUid());
+        assertNull(h.service.rows.get("archive-13").getRoomStanzaId());
+        assertNotEquals(h.service.rows.get("archive-13").getUuid(), archived.getUuid());
+        assertNull(MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState());
         assertTrue(MamDiagnostics.recoveryReport().contains("classification=UNRESOLVED proof=NONE"));
     }
 

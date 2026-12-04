@@ -11,8 +11,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
-/** Aggregate debug metrics only. Never accepts JIDs, archive IDs, payloads or exceptions. */
+/** Debug metrics and bounded XML structure for rejected archive extensions. */
 public final class MamDiagnostics {
+
+    public enum LocalWork { NONE, RESULT, DUPLICATE_LOOKUP, CONTENT_PERSISTENCE }
 
     public enum Disposition {
         CONTROL, DUPLICATE, CORRECTION, RETRACTED_OR_MODERATED, POLICY, PREVIEW_FILTERED
@@ -24,7 +26,7 @@ public final class MamDiagnostics {
         GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND, UNTRUSTED_WINDOW, RETENTION_CHANGED,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED,
         TRANSPORT_WRITE_PENDING, RESULT_REJECTED_BY_CLIENT, SCHEDULER_REJECTED, SERVICE_SHUTDOWN,
-        RECENT, RECENT_FILTERED, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
+        RECENT, RECENT_FILTERED, PREVIEW_REPLAY, PREVIEW_REPLAY_MISSING, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
         RESULT_REJECTED, RESULT_UNACKNOWLEDGED, RESULT_IN_FLIGHT, PARSER_FAILURE, RESULT_OUTSIDE_AUTOMATIC_WINDOW,
         SQL_INSERT_REJECTED, SQL_WRITE_FAILED, SQL_DUPLICATE_UPDATE, DUPLICATE_NOT_DURABLE,
         SCS_UNAVAILABLE, SCS_REPLAY_BODY, SCS_METADATA_REJECTED, SCS_METADATA_WRITE,
@@ -55,6 +57,12 @@ public final class MamDiagnostics {
 
     private enum IdentityClassification { SAME, DISTINCT, UNRESOLVED }
 
+    public enum ArchivePersistence {
+        QUERY_SCOPE, PREVIEW, ROOM_ID, DEPENDENT_EVENT, ENCRYPTION, MESSAGE_TYPE, EXTENSION,
+        AUTHORITATIVE_CONFLICT, INDEPENDENT_NOT_DURABLE, DEFERRED_PEER_INELIGIBLE,
+        DEFERRED_ADMISSION, DEFERRED_NOT_DURABLE
+    }
+
     public enum ArchiveIdentityOutcome {
         ROOM_ID_CONFLICT, CLIENT_ONLY, COLLISION_BLOCKED, PROOF_REJECTED, ARCHIVE_UID_MATCH, EXACT_MATCH,
         ROOM_ID_DISAMBIGUATED, LINKED, PERSISTED, SCS_RECOVERED, NOT_DURABLE, LINK_REJECTED,
@@ -82,6 +90,11 @@ public final class MamDiagnostics {
                 case SAME -> {
                     if (candidates == null || candidates.row() == null) yield "NONE";
                     final var match = candidates.matches();
+                    if (candidates.row().getMucMamArchiveUid() != null
+                            && (match.contains(MamArchiveIdentity.Match.ARCHIVE)
+                                || match.contains(MamArchiveIdentity.Match.ARCHIVE_AND_ROOM))) {
+                        yield "VERIFIED_MAM_UID";
+                    }
                     if (candidates.collision() != MamArchiveIdentity.Collision.NONE) {
                         yield wire != null && wire.id() != null && wire.id().equals(candidates.row().getRoomStanzaId())
                                 ? "ROOM_STANZA_ID" : "NONE";
@@ -141,9 +154,19 @@ public final class MamDiagnostics {
         if (BuildConfig.DEBUG) Log.d(TAG, "event=" + event + " t_us=" + now() / 1000);
     }
 
-    static void incompleteHistory(boolean missingRange, boolean unresolved) {
-        if (BuildConfig.DEBUG) recordRecoveryLine("t_us=" + now() / 1000 + " history_incomplete range=" + missingRange
+    static void archiveCoverage(int segments, boolean recovery, boolean gap, int deferred, int unresolved) {
+        if (!BuildConfig.DEBUG) return;
+        recordRecoveryLine("t_us=" + now() / 1000 + " event=MUC_MAM_COVERAGE segments=" + segments
+                + " recovery=" + recovery + " reconnect_gap=" + gap + " deferred=" + deferred
                 + " unresolved_identity=" + unresolved);
+    }
+
+    static void incompleteHistory(Conversation room, boolean missingRange, boolean unresolved) {
+        if (!BuildConfig.DEBUG) return;
+        final int state = (missingRange ? 1 : 0) | (unresolved ? 2 : 0);
+        if (!room.changedMamIndicator(state)) return;
+        recordRecoveryLine("t_us=" + now() / 1000 + " history_incomplete range=" + missingRange
+                + " unresolved_identity=" + unresolved + " room=" + recoveryTrace(room, false).room());
     }
 
     static void identityRepair(int requested, int seen, int resolved, boolean accepted) {
@@ -152,28 +175,50 @@ public final class MamDiagnostics {
     }
 
     static RecoveryTrace recoveryTrace(Conversation room, boolean reconnectGap) {
-        if (!BuildConfig.DEBUG) return new RecoveryTrace(0, 0, reconnectGap);
+        if (!BuildConfig.DEBUG) return new RecoveryTrace(0, 0, reconnectGap, 0);
         synchronized (RECOVERY_ROOMS) {
             return new RecoveryTrace(RECOVERY_ROOMS.computeIfAbsent(room, ignored -> IDS.incrementAndGet()),
-                    IDS.incrementAndGet(), reconnectGap);
+                    IDS.incrementAndGet(), reconnectGap, 0);
         }
     }
 
-    record RecoveryTrace(long room, long pass, boolean reconnectGap) {
+    // Opaque, process-local correlation across passes and checkpoint updates.
+    private record RangeKey(long time, String anchor, String namespace, String clear) {}
+    private record RangeTrace(RangeKey key, long id) {}
+    private static final WeakHashMap<Conversation, RangeTrace[]> RANGES = new WeakHashMap<>();
+
+    static RecoveryTrace recoveryTrace(Conversation room, Conversation.MucRecoveryState marker) {
+        final var trace = recoveryTrace(room, marker.isReconnectGap());
+        if (!BuildConfig.DEBUG) return trace;
+        final var anchor = marker.anchor();
+        final var key = new RangeKey(anchor.getTimestamp(), anchor.getReference(),
+                anchor.getArchiveNamespace(), marker.clear());
+        synchronized (RANGES) {
+            final var slots = RANGES.computeIfAbsent(room, ignored -> new RangeTrace[2]);
+            final int index = marker.isReconnectGap() ? 1 : 0;
+            if (slots[index] == null || !slots[index].key().equals(key))
+                slots[index] = new RangeTrace(key, IDS.incrementAndGet());
+            return new RecoveryTrace(trace.room(), trace.pass(), trace.reconnectGap(), slots[index].id());
+        }
+    }
+
+    record RecoveryTrace(long room, long pass, boolean reconnectGap, long rangeId) {
         void mucQuery(MessageArchiveService.Query query, long attempt) {
             if (!BuildConfig.DEBUG) return;
             log("event=MUC_MAM_QUERY io=" + attempt + " purpose=" + query.getMucHistoryPurpose()
                     + " direction=" + query.getPagingOrder() + " preview=" + query.isRecoveryPreview()
                     + " version=" + query.version + " start=" + (query.getStart() != 0)
                     + " end=" + (query.getEnd() != 0) + " cursor=" + (query.getReference() != null)
-                    + " max=" + query.getRequestedPageSize() + " " + mucCapabilities(query.getConversation()));
+                    + " max=" + query.getRequestedPageSize() + " " + mucCapabilities(query.getConversation())
+                    + " cursor_source=" + query.diagnosticCursorSource());
         }
 
         void mucQueryResult(long attempt, int received, int stored, boolean durable, Reason reason,
-                            int visible, String dispositions) {
+                            int visible, String dispositions, int filtered, int rejected) {
             log("event=MUC_MAM_RESULT io=" + attempt + " received=" + received + " stored_new=" + stored
                     + " durable=" + durable + " reason=" + reason + " visible_new=" + visible
-                    + (received > 0 && stored == 0 ? " dispositions=" + dispositions : ""));
+                    + (received > 0 && stored == 0 ? " dispositions=" + dispositions : "")
+                    + " filtered=" + filtered + " rejected=" + rejected);
         }
 
         void start(long savedPages, boolean recent) {
@@ -190,6 +235,11 @@ public final class MamDiagnostics {
             log("event=AUTO_WINDOW_PAGE results=" + results + " stored_new=" + stored
                     + " visible_new=" + visible + " youngest_days=" + youngestDays
                     + " oldest_days=" + oldestDays);
+        }
+
+        void commit(MessageArchiveService.PagingOrder direction, boolean advanced, String coverage, int pending) {
+            log("event=RANGE_COMMIT direction=" + direction + " cursor_advanced=" + advanced
+                    + " proof=" + coverage + " pending_replay=" + pending);
         }
 
         void page(Reason reason, int results, long savedPages) {
@@ -225,6 +275,8 @@ public final class MamDiagnostics {
                         + " archive_claimed_elsewhere=" + candidates.archiveClaimedElsewhere())
                     + " classification=" + outcome.classification(proof) + " proof=" + proof
                     + " incoming_uid_scope=ROOM_ARCHIVE local_server_scope=ARCHIVE_OR_STANZA"
+                    + (candidates != null && candidates.row() != null && candidates.row().getMucMamArchiveUid() != null
+                        ? " local_uid_provenance=VERIFIED_MAM" : "")
                     + " room_stanza_scope=ROOM_ISSUER outcome=" + outcome
                     + (rejection == null ? "" : " rejection=" + rejection)
                     + (rejection == IdentityRejection.LEGACY_SERVER_ID_WITHOUT_CLIENT_MATCH
@@ -255,9 +307,11 @@ public final class MamDiagnostics {
             log("event=ARCHIVE_CLOCK source=" + source + " fallback=" + fallback);
         }
 
-        void deadline(Reason reason, int admitted, int processing, long localMillis) {
+        void deadline(Reason reason, int admitted, int processing, long localMillis, long networkMillis,
+                LocalWork localWork) {
             log("event=DEADLINE reason=" + reason + " admitted=" + admitted
-                    + " processing=" + processing + " local_ms=" + localMillis);
+                    + " processing=" + processing + " local_ms=" + localMillis + " network_ms=" + networkMillis
+                    + " local_stage=" + localWork);
         }
 
         void retry(Reason reason, int attempt) {
@@ -276,20 +330,32 @@ public final class MamDiagnostics {
             log("event=RESULT_FAILURE reason=" + reason);
         }
 
+        void archivePersistence(long attempt, ArchivePersistence reason) {
+            log("event=ARCHIVE_PERSISTENCE io=" + attempt + " reason=" + reason);
+        }
+
         private void log(String event) {
             if (!BuildConfig.DEBUG) return;
             final String line = "t_us=" + now() / 1000 + " room=" + room + " pass=" + pass + " " + event
-                    + (reconnectGap ? " range=gap" : "");
+                    + (reconnectGap ? " range=gap" : "") + (rangeId == 0 ? "" : " range_id=" + rangeId);
             recordRecoveryLine(line);
         }
     }
 
+    static void archiveExtensionRejection(String line) {
+        if (BuildConfig.DEBUG) addRecoveryLine(line);
+    }
+
     private static void recordRecoveryLine(String line) {
+        addRecoveryLine(line);
+        Log.d(TAG, line);
+    }
+
+    private static void addRecoveryLine(String line) {
         synchronized (RECOVERY_HISTORY) {
             if (RECOVERY_HISTORY.size() == RECOVERY_HISTORY_LIMIT) RECOVERY_HISTORY.removeFirst();
             RECOVERY_HISTORY.addLast(line);
         }
-        Log.d(TAG, line);
     }
 
     public static String recoveryReport() {

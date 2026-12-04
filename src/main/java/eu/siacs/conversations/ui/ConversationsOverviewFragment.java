@@ -82,6 +82,7 @@ import eu.siacs.conversations.entities.Conversational;
 import eu.siacs.conversations.entities.ListItem;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.ui.adapter.ConversationAdapter;
+import eu.siacs.conversations.ui.appearance.ChatWallpaperPresets;
 import eu.siacs.conversations.ui.interfaces.OnConversationArchived;
 import eu.siacs.conversations.ui.interfaces.OnConversationSelected;
 import eu.siacs.conversations.ui.navigation.ProfileNavigation;
@@ -94,6 +95,47 @@ import eu.siacs.conversations.utils.EasyOnboardingInvite;
 import eu.siacs.conversations.xmpp.jingle.OngoingRtpSession;
 
 public class ConversationsOverviewFragment extends XmppFragment {
+
+    private String overviewWallpaperRenderKey;
+
+    private void updateOverviewWallpaper() {
+        final Activity context = getActivity();
+        if (binding == null || context == null) {
+            return;
+        }
+
+        final int surface = MaterialColors.getColor(
+                binding.getRoot(),
+                com.google.android.material.R.attr.colorSurface);
+
+        final ChatWallpaperPresets.Resolved preset =
+                ChatWallpaperPresets.isCustomSelected(context)
+                        ? null
+                        : ChatWallpaperPresets.resolve(context);
+
+        final String key = preset == null
+                ? "surface:" + surface
+                : preset.renderKey;
+
+        if (key.equals(overviewWallpaperRenderKey)) {
+            return;
+        }
+
+        if (preset == null) {
+            binding.getRoot().setBackgroundColor(surface);
+        } else {
+            binding.getRoot().setBackground(
+                    preset.createChatDrawable(context));
+        }
+
+        overviewWallpaperRenderKey = key;
+
+        if (context instanceof ConversationsActivity conversationsActivity) {
+            conversationsActivity.setOverviewWallpaperColors(
+                    preset == null ? surface : preset.topColor,
+                    preset == null ? surface : preset.bottomColor);
+        }
+    }
 
     private static final String STATE_SCROLL_POSITION =
             ConversationsOverviewFragment.class.getName() + ".scroll_state";
@@ -360,6 +402,8 @@ public class ConversationsOverviewFragment extends XmppFragment {
         this.binding =
                 DataBindingUtil.inflate(
                         inflater, R.layout.fragment_conversations_overview, container, false);
+        overviewWallpaperRenderKey = null;
+        updateOverviewWallpaper();
         final int listBasePaddingLeft = this.binding.list.getPaddingLeft();
         final int listBasePaddingTop = this.binding.list.getPaddingTop();
         final int listBasePaddingRight = this.binding.list.getPaddingRight();
@@ -618,6 +662,7 @@ public class ConversationsOverviewFragment extends XmppFragment {
     public void onResume() {
         super.onResume();
         Log.d(Config.LOGTAG, "ConversationsOverviewFragment.onResume()");
+        updateOverviewWallpaper();
     }
 
     private void selectAccountToStartEasyInvite() {

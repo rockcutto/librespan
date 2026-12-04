@@ -5442,7 +5442,9 @@ public class ConversationFragment extends XmppFragment
                                     if (!uuid.equals(pendingSelectionUuid)) {
                                         return;
                                     }
-                                    if (populateFromMam && conversation.hasMessagesLeftOnServer()) {
+                                    if (populateFromMam && activity != null
+                                            && activity.xmppConnectionService != null
+                                            && activity.xmppConnectionService.hasOlderMamHistory(conversation)) {
                                         showFetchHistoryDialog();
                                         loadMoreMessages(true, false, binding.messagesView);
                                         binding.messagesView.postDelayed(
@@ -10291,8 +10293,7 @@ public class ConversationFragment extends XmppFragment
         }
         final boolean mam = hasMamSupport(c) && !c.getContact().isBlocked();
         if (c.getMode() == Conversation.MODE_MULTI && c.getNextCounterpart() == null) {
-            return mam && c.getLastClearHistory().getTimestamp() == 0
-                    && c.countMessages() == 0 && c.hasMessagesLeftOnServer();
+            return mam && c.countMessages() == 0 && activity.xmppConnectionService.hasOlderMamHistory(c);
         }
         final MessageArchiveService service =
                 activity.xmppConnectionService.getMessageArchiveService();

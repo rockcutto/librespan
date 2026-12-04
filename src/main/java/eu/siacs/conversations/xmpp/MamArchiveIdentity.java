@@ -51,10 +51,14 @@ public final class MamArchiveIdentity {
 
     public enum Match { ARCHIVE, ROOM, ARCHIVE_AND_ROOM, LEGACY_ROOM, CLIENT, RESIDENT, DISTINCT_ROOM, NONE }
 
-    /** The client IDs scope candidate discovery. Only an explicit room ID can exclude a candidate. */
+    /** Weak client IDs scope candidate discovery and never authorize a mutation of an existing row. */
     public record DistinctInsert(String alternateClientId, String acceptedOccupantId, boolean live,
                                  java.util.function.BooleanSupplier admission, String deferredArchiveUid,
-                                 String deferredPeerUuid) {
+                                 String deferredPeerUuid, boolean independentArchiveOriginal) {
+        public DistinctInsert(String alternateClientId, String acceptedOccupantId, boolean live,
+                              java.util.function.BooleanSupplier admission, String deferredArchiveUid, String deferredPeerUuid) {
+            this(alternateClientId, acceptedOccupantId, live, admission, deferredArchiveUid, deferredPeerUuid, false);
+        }
         public DistinctInsert(String alternateClientId, String acceptedOccupantId, boolean live,
                               java.util.function.BooleanSupplier admission) {
             this(alternateClientId, acceptedOccupantId, live, admission, null, null);
@@ -73,6 +77,14 @@ public final class MamArchiveIdentity {
         final var b = room.getMucOptions().acceptedOccupantId(owner.getOccupantId());
         if (a != null && b != null) return a.equals(b) ? owner : null;
         return java.util.Objects.equals(owner.getCounterpart(), incoming.getCounterpart()) ? owner : null;
+    }
+
+    public static boolean isOriginalText(Message message) {
+        return message.getStatus() == Message.STATUS_RECEIVED && message.getType() == Message.TYPE_TEXT
+                && !message.isCarbon() && !message.isOOb() && !message.isDeleted()
+                && !message.isRetracted() && !message.isModerated() && !message.edited()
+                && (message.getEncryption() == Message.ENCRYPTION_NONE
+                    || message.getEncryption() == Message.ENCRYPTION_AXOLOTL);
     }
 
     public static boolean distinctRoomId(String incomingRoomId, Message stored) {
@@ -126,7 +138,8 @@ public final class MamArchiveIdentity {
                 final Message other = candidates.get(i);
                 if (other == roomOwner) continue;
                 final Match match = matches.get(i);
-                final boolean historicalAlias = match == Match.ARCHIVE && archive.equals(other.getRoomStanzaId());
+                final boolean historicalAlias = match == Match.ARCHIVE && other.getMucMamArchiveUid() == null
+                        && archive.equals(other.getRoomStanzaId());
                 // A retired shadow can require additional disposition evidence. Keep all rows intact.
                 if ((match != Match.LEGACY_ROOM && !historicalAlias)
                         || other.isDeleted() || other.isRetracted() || other.isModerated()) {
@@ -140,13 +153,14 @@ public final class MamArchiveIdentity {
     }
 
     private static Match match(Message row, String archive, String room) {
-        final boolean sameArchive = !row.hasVerifiedMamArchiveUid() && archive.equals(row.getServerMsgId());
+        final String verified = row.getMucMamArchiveUid();
+        final boolean legacy = verified == null && !row.hasDeferredMamArchiveUid();
+        final boolean sameArchive = archive.equals(verified) || legacy && archive.equals(row.getServerMsgId());
         if (room != null && room.equals(row.getRoomStanzaId())) {
             return sameArchive ? Match.ARCHIVE_AND_ROOM : Match.ROOM;
         }
         if (sameArchive) return Match.ARCHIVE;
-        if (room != null && !row.hasVerifiedMamArchiveUid()
-                && Strings.isNullOrEmpty(row.getRoomStanzaId()) && room.equals(row.getServerMsgId())) {
+        if (room != null && legacy && Strings.isNullOrEmpty(row.getRoomStanzaId()) && room.equals(row.getServerMsgId())) {
             return Match.LEGACY_ROOM;
         }
         return Match.NONE;

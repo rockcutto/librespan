@@ -27,6 +27,24 @@ import org.robolectric.annotation.Config;
 @Config(manifest = Config.NONE, sdk = 34)
 public class MamTransportIdentityRecoveryTest {
     @Test
+    public void legacyMessageFinCannotCompleteAModernArchiveQuery() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var modern = h.query(0);
+        final var stale = new im.conversations.android.xmpp.model.stanza.Message();
+        stale.setFrom(h.f.room.getJid().asBareJid());
+        stale.addChild("fin", MessageArchiveService.Version.MAM_0.namespace)
+                .setAttribute("queryid", modern.getQueryId()).setAttribute("complete", "true");
+        h.parser.accept(stale);
+        h.drain();
+
+        assertSame(modern, h.query(0));
+        assertNotNull(h.f.room.getMucRecoveryState());
+        h.finish(0, true, null, null);
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
     public void unboundAndClosedWriterCannotLeaveCallbacksOrAdvanceSm() throws Exception {
         final var h = new MamTestHarness();
         final var socket = new Socket();

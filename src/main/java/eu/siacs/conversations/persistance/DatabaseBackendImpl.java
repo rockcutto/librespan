@@ -95,6 +95,7 @@ import eu.siacs.conversations.utils.CursorUtils;
 import eu.siacs.conversations.utils.FtsUtils;
 import eu.siacs.conversations.utils.MimeUtils;
 import eu.siacs.conversations.utils.Resolver;
+import eu.siacs.conversations.xmpp.MamArchiveIdentity;
 import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.MessageRetractionPolicy;
 import eu.siacs.conversations.xmpp.mam.MamReference;
@@ -110,7 +111,17 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             new CopyOnWriteArrayList<>();
 
     private static final String DATABASE_NAME = "history";
-    private static final int DATABASE_VERSION = 68;
+    private static final int DATABASE_VERSION = 69;
+    private static final String CREATE_MUC_MAM_ARCHIVE_INDEX =
+            "CREATE UNIQUE INDEX muc_mam_archive_uid ON messages(conversationUuid,mucMamArchiveUid)"
+                    + " WHERE mucMamArchiveUid IS NOT NULL";
+    static String[] mucMamArchiveMigrationStatements() {
+        return new String[]{
+                "ALTER TABLE messages ADD COLUMN " + Message.MUC_MAM_ARCHIVE_UID + " TEXT",
+                CREATE_MUC_MAM_ARCHIVE_INDEX
+        };
+    }
+
     private static final String CREATE_DEFERRED_ARCHIVE_INDEX =
             "CREATE UNIQUE INDEX muc_deferred_archive_uid ON messages(conversationUuid,mucDeferredArchiveUid)"
                     + " WHERE mucDeferredArchiveUid IS NOT NULL";
@@ -783,6 +794,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         + " TEXT, "
                         + Message.ROOM_STANZA_ID + " TEXT, mucIdentityUnresolved INTEGER NOT NULL DEFAULT 0, mucObservedRoomId TEXT, "
                         + OWN_REFLECTION_SM_SLOT + " TEXT, mucDeferredArchiveUid TEXT, mucDeferredArchivePeer TEXT, "
+                        + Message.MUC_MAM_ARCHIVE_UID + " TEXT, "
                         + Message.MODERATED + " INTEGER NOT NULL DEFAULT 0, "
                         + Message.MODERATION_REASON + " TEXT, "
                         + Message.MODERATED_BY + " TEXT, "
@@ -829,6 +841,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         db.execSQL("CREATE INDEX IF NOT EXISTS muc_observed_room_id ON messages(conversationUuid,mucObservedRoomId) WHERE mucObservedRoomId IS NOT NULL");
         db.execSQL(CREATE_OWN_REFLECTION_SM_SLOT_INDEX);
         db.execSQL(CREATE_DEFERRED_ARCHIVE_INDEX);
+        db.execSQL(CREATE_MUC_MAM_ARCHIVE_INDEX);
         db.execSQL(CREATE_MESSAGE_TIME_INDEX);
         db.execSQL(CREATE_MESSAGE_CONVERSATION_INDEX);
         db.execSQL(CREATE_MESSAGE_DELETED_INDEX);
@@ -1513,6 +1526,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             db.execSQL("ALTER TABLE messages ADD COLUMN mucDeferredArchiveUid TEXT");
             db.execSQL("ALTER TABLE messages ADD COLUMN mucDeferredArchivePeer TEXT");
             db.execSQL(CREATE_DEFERRED_ARCHIVE_INDEX);
+        }
+        if (oldVersion < 69 && newVersion >= 69) {
+            for (final String statement : mucMamArchiveMigrationStatements()) db.execSQL(statement);
         }
         if (oldVersion < 65 && newVersion >= 65) {
             for (String statement : SecureEditSchema.migrationStatements()) {
@@ -2304,6 +2320,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return templates;
     }
 
+    private static final String ACTIVE_DEFERRED_MAM = "m.mucDeferredArchivePeer IS NOT NULL AND m.mucIdentityUnresolved<>0"
+            + " AND length(m.mucDeferredArchiveUid) BETWEEN 1 AND 1024 AND trim(m.mucDeferredArchiveUid)<>''"
+            + " AND " + MAM_ROW_CURRENT;
+
     @Override
     public CopyOnWriteArrayList<Conversation> getConversations(int status) {
         CopyOnWriteArrayList<Conversation> list = new CopyOnWriteArrayList<>();
@@ -2312,12 +2332,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         Cursor cursor =
                 db.rawQuery(
                         "SELECT conversations.*, (SELECT COUNT(*) FROM messages m"
-                                + " WHERE m.conversationUuid=conversations.uuid AND m.mucDeferredArchiveUid IS NOT NULL"
-                                + " AND m.mucDeferredArchivePeer IS NOT NULL AND m.mucIdentityUnresolved<>0)"
+                                + " WHERE m.conversationUuid=conversations.uuid AND " + ACTIVE_DEFERRED_MAM + ")"
                                 + " AS unavailable_deferred_archive,"
                                 + " (SELECT MAX(m.timeSent) FROM messages m"
-                                + " WHERE m.conversationUuid=conversations.uuid AND m.mucDeferredArchiveUid IS NOT NULL"
-                                + " AND m.mucDeferredArchivePeer IS NOT NULL AND m.mucIdentityUnresolved<>0)"
+                                + " WHERE m.conversationUuid=conversations.uuid AND " + ACTIVE_DEFERRED_MAM + ")"
                                 + " AS newest_unavailable_deferred_archive FROM "
                                 + Conversation.TABLENAME
                                 + " where "
@@ -3997,19 +4015,27 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return candidates;
     }
 
+    private static final String UNTYPED_ARCHIVE = Message.MUC_MAM_ARCHIVE_UID + " IS NULL AND "
+            + Message.DEFERRED_ARCHIVE_UID + " IS NULL";
+
     @Override
     public List<Message> getHistoricalMamIdentityCandidates(Conversation room, String archiveId, String roomId) {
         final List<Message> candidates = new ArrayList<>();
         try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
-                Message.CONVERSATION + "=?1 AND ((mucDeferredArchiveUid IS NULL AND "
-                        + Message.SERVER_MSG_ID + "=?2) OR (nullif(?3,'') IS NOT NULL AND ("
-                        + Message.ROOM_STANZA_ID + "=?3 OR (mucDeferredArchiveUid IS NULL AND nullif("
-                        + Message.ROOM_STANZA_ID + ",'') IS NULL AND " + Message.SERVER_MSG_ID + "=?3))))",
+                historicalMamCandidatesSelection(),
                 new String[]{room.getUuid(), archiveId, Strings.nullToEmpty(roomId)}, null, null, null,
                 Integer.toString(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT))) {
             while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
         }
         return candidates;
+    }
+
+    static String historicalMamCandidatesSelection() {
+        return Message.CONVERSATION + "=?1 AND (" + Message.MUC_MAM_ARCHIVE_UID + "=?2 OR ("
+                + UNTYPED_ARCHIVE + " AND " + Message.SERVER_MSG_ID + "=?2)"
+                + " OR (nullif(?3,'') IS NOT NULL AND (" + Message.ROOM_STANZA_ID + "=?3 OR ("
+                + UNTYPED_ARCHIVE + " AND nullif(" + Message.ROOM_STANZA_ID + ",'') IS NULL AND "
+                + Message.SERVER_MSG_ID + "=?3))))";
     }
 
     @Override
@@ -4052,9 +4078,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     static String distinctHistoricalConflictSql() {
         return "SELECT 1 FROM " + Message.TABLENAME + " WHERE " + Message.CONVERSATION + "=?1 AND ("
-                + Message.SERVER_MSG_ID + "=?7 OR " + Message.ROOM_STANZA_ID + "=nullif(?6,'') OR ("
-                + Message.SERVER_MSG_ID + "=nullif(?6,'') AND coalesce(" + Message.ROOM_STANZA_ID + ",'')='') OR ("
-                + HISTORICAL_CLIENT_CANDIDATE + " AND " + HISTORICAL_ROOM_NOT_DISTINCT + ")) LIMIT 1";
+                + Message.MUC_MAM_ARCHIVE_UID + "=?7 OR (" + UNTYPED_ARCHIVE + " AND ("
+                + Message.SERVER_MSG_ID + "=?7 OR (" + Message.SERVER_MSG_ID + "=nullif(?6,'')"
+                + " AND coalesce(" + Message.ROOM_STANZA_ID + ",'')=''))) OR "
+                + Message.ROOM_STANZA_ID + "=nullif(?6,'') OR (?8='1' AND " + Message.ROOM_STANZA_ID + "=?7)"
+                + " OR (?8='0' AND " + HISTORICAL_CLIENT_CANDIDATE + " AND " + HISTORICAL_ROOM_NOT_DISTINCT + ")) LIMIT 1";
     }
 
     private boolean canInsertDistinctHistoricalMessage(SQLiteDatabase db, Message message, ContentValues values) {
@@ -4078,7 +4106,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final var peers = getScopedMucClientIdCandidates(room, message.getRemoteMsgId(), proof.alternateClientId(),
                     message.getCounterpart(), proof.acceptedOccupantId(), null);
             if (peers.size() != 1 || !proof.deferredPeerUuid().equals(peers.get(0).getUuid())
-                    || peers.get(0).isDeferredArchiveHidden() || !activeDeferredPeer(room, peers.get(0))) return false;
+                    || peers.get(0).isDeferredArchiveHidden() || !canDeferMamArchiveForPeer(room, peers.get(0))) return false;
             values.put(Message.DEFERRED_ARCHIVE_UID, proof.deferredArchiveUid());
             values.put(Message.DEFERRED_ARCHIVE_PEER, proof.deferredPeerUuid());
             values.put("mucIdentityUnresolved", 1);
@@ -4111,11 +4139,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             return true;
         }
         if (Strings.isNullOrEmpty(message.getServerMsgId()) || hasConflictingMucRoomObservation(room, roomId, message.getServerMsgId())) return false;
+        if (proof.independentArchiveOriginal()) {
+            final String uid = message.getServerMsgId();
+            if (!uid.equals(message.getMucMamArchiveUid()) || !MamArchiveIdentity.isOriginalText(message)
+                    || !"urn:xmpp:mam:2".equals(message.getMamCursorNamespace())
+                    || getMessageModeration(room, roomId == null ? uid : roomId) != null
+                    || hasVerifiedMucRetractionForRoomStanzaId(
+                            room, roomId == null ? uid : roomId)) return false;
+            values.put(Message.MUC_MAM_ARCHIVE_UID, uid);
+        }
         // Recheck under the same SQL transaction that creates the row and (for SCS) its PENDING mode.
         try (final Cursor cursor = db.rawQuery(distinctHistoricalConflictSql(), new String[]{
                 message.getConversationUuid(), Strings.nullToEmpty(message.getRemoteMsgId()),
                 Strings.nullToEmpty(proof.alternateClientId()), message.getCounterpart().toString(),
-                Strings.nullToEmpty(proof.acceptedOccupantId()), Strings.nullToEmpty(roomId), message.getServerMsgId()})) {
+                Strings.nullToEmpty(proof.acceptedOccupantId()), Strings.nullToEmpty(roomId), message.getServerMsgId(),
+                proof.independentArchiveOriginal() ? "1" : "0"})) {
             return !cursor.moveToFirst();
         }
     }
@@ -4148,7 +4186,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 + " AND nullif(remoteMsgId,'') IS nullif(?7,'') AND nullif(occupantId,'') IS nullif(?8,'')"
                 // Require a missing field or an unresolved row, plus a server identity already present.
                 + " AND (nullif(serverMsgId,'') IS NULL OR nullif(roomStanzaId,'') IS NULL OR mucIdentityUnresolved<>0)"
-                + " AND mucObservedRoomId IS NULL"
+                + " AND mucObservedRoomId IS NULL AND " + Message.MUC_MAM_ARCHIVE_UID + " IS NULL"
                 + " AND (roomStanzaId=?10 OR NOT EXISTS (SELECT 1 FROM messages observed"
                 + " WHERE observed.conversationUuid=?2 AND observed.mucObservedRoomId=?10))"
                 + " AND NOT EXISTS (SELECT 1 FROM messages observed WHERE observed.conversationUuid=?2"
@@ -4161,7 +4199,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 + " AND EXISTS (SELECT 1 FROM conversations c WHERE c.uuid=?2 AND c.accountUuid=?3"
                 + " AND c.mode=" + Conversation.MODE_MULTI + ")"
                 + " AND NOT EXISTS (SELECT 1 FROM messages other WHERE other.conversationUuid=?2"
-                + " AND other.uuid<>?1 AND (other.serverMsgId=?9 OR other.roomStanzaId=?10"
+                + " AND other.uuid<>?1 AND (other.mucMamArchiveUid=?9 OR other.serverMsgId=?9 OR other.roomStanzaId=?10"
                 + " OR (other.serverMsgId=?10 AND (?5<>?10 OR coalesce(other.deleted,0)<>0"
                 + " OR other.retracted<>0 OR other.moderated<>0))))";
     }
@@ -4862,13 +4900,25 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
-    public void expireOldMessages(long timestamp) {
-        final String[] args = {String.valueOf(timestamp)};
-        SQLiteDatabase db = this.getReadableDatabase();
+    public void expireOldMessages(long timestamp, Map<String, Long> mucCutoffs) {
+        final String rootRooms = "SELECT " + Conversation.UUID + " FROM " + Conversation.TABLENAME
+                + " WHERE " + Conversation.MODE + "=" + Conversation.MODE_MULTI
+                + " AND " + Conversation.NEXT_COUNTERPART + " IS NULL";
+        final String before = Message.TIME_SENT + "<?";
+        final SQLiteDatabase db = this.getWritableDatabase();
+        int rows;
         db.beginTransaction();
-        final int rows = db.delete(Message.TABLENAME, "timeSent<?", args);
-        db.setTransactionSuccessful();
-        db.endTransaction();
+        try {
+            rows = db.delete(Message.TABLENAME, before + " AND " + Message.CONVERSATION
+                    + " NOT IN (" + rootRooms + ")", new String[]{String.valueOf(timestamp)});
+            for (var room : mucCutoffs.entrySet()) {
+                rows += db.delete(Message.TABLENAME, before + " AND " + Message.CONVERSATION + "=?",
+                        new String[]{String.valueOf(room.getValue()), room.getKey()});
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
         if (rows > 0) {
             notifyAttachmentsChanged(null, null);
         }
@@ -7793,11 +7843,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public List<MamIdentityTarget> getMamIdentityTargets(Conversation room, long floor, String afterUid, int limit) {
         final List<MamIdentityTarget> targets = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT mucDeferredArchiveUid,timeSent FROM messages WHERE conversationUuid=?"
-                        + " AND mucDeferredArchiveUid IS NOT NULL AND mucDeferredArchivePeer IS NOT NULL"
-                        + " AND mucIdentityUnresolved<>0 AND coalesce(deleted,0)=0"
-                        + " AND moderated=0 AND retracted=0 AND timeSent>=? AND mucDeferredArchiveUid>?"
-                        + " AND length(mucDeferredArchiveUid) BETWEEN 1 AND 1024"
+                "SELECT m.mucDeferredArchiveUid,m.timeSent FROM messages m WHERE m.conversationUuid=?"
+                        + " AND " + ACTIVE_DEFERRED_MAM + " AND m.timeSent>=? AND m.mucDeferredArchiveUid>?"
                         + " ORDER BY mucDeferredArchiveUid LIMIT ?",
                 new String[]{room.getUuid(), Long.toString(floor), afterUid, Integer.toString(limit)})) {
             while (cursor.moveToNext()) {
@@ -7818,15 +7865,18 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public Conversation.DeferredMamStats unavailableDeferredMamArchive(Conversation room) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT COUNT(*), MAX(timeSent) FROM messages WHERE conversationUuid=? AND mucDeferredArchiveUid IS NOT NULL"
-                        + " AND mucDeferredArchivePeer IS NOT NULL AND mucIdentityUnresolved<>0",
+                "SELECT COUNT(*), MAX(m.timeSent) FROM messages m WHERE m.conversationUuid=? AND " + ACTIVE_DEFERRED_MAM,
                 new String[]{room.getUuid()})) {
             return cursor.moveToFirst() ? new Conversation.DeferredMamStats(cursor.getInt(0), cursor.getLong(1))
                     : new Conversation.DeferredMamStats(0, 0);
         }
     }
 
-    private boolean activeDeferredPeer(Conversation room, Message peer) {
+    @Override
+    public boolean canDeferMamArchiveForPeer(Conversation room, Message peer) {
+        if (!room.getUuid().equals(peer.getConversationUuid())) {
+            return false;
+        }
         final String account = room.getAccount().getUuid();
         final String sid = peer.getRoomStanzaId();
         if (peer.isDeleted() || peer.isModerated() || peer.isRetracted()
@@ -7851,14 +7901,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             if (!admission.getAsBoolean() || current == null || !current.unresolved()
                     || !deferred.message().getUuid().equals(current.message().getUuid())
                     || !peer.getUuid().equals(current.peerUuid())
-                    || !activeDeferredPeer(room, current.message())
+                    || !canDeferMamArchiveForPeer(room, current.message())
                     || hasConflictingMucRoomObservation(room, verifiedRoomId, null)
                     || getMessageModeration(room, verifiedRoomId) != null
                     || hasVerifiedMucRetractionForRoomStanzaId(room, verifiedRoomId)) return false;
             final var local = getMessagesByLocalUuids(room, List.of(peer.getUuid()));
             if (local.size() != 1) return false;
             final Message original = local.get(0);
-            if (!activeDeferredPeer(room, original)
+            if (!canDeferMamArchiveForPeer(room, original)
                     || Strings.isNullOrEmpty(original.getRoomStanzaId())
                     || !java.util.Objects.equals(original.getRoomStanzaId(), peer.getRoomStanzaId())
                     || !java.util.Objects.equals(original.getCounterpart(), peer.getCounterpart())

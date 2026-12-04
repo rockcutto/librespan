@@ -396,7 +396,7 @@ public class DatabaseBackendStub implements DatabaseBackend {
     }
 
     @Override
-    public void expireOldMessages(long timestamp) {
+    public void expireOldMessages(long timestamp, Map<String, Long> mucCutoffs) {
 
     }
 
