@@ -382,10 +382,8 @@ public class XmppConnectionService extends Service {
     private final AtomicLong messageRestoreCompletedAt = new AtomicLong(0L);
     private final AtomicLong protectedTextRehydrateCryptoEpoch = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong conversationPresentationRevision = new AtomicLong(0L);
-    private final Set<String> protectedTextConversationRehydrateInFlight =
-            ConcurrentHashMap.newKeySet();
-    private final Set<String> protectedTextConversationRehydratePending =
-            ConcurrentHashMap.newKeySet();
+    private final ProtectedTextRehydrateWake protectedTextConversationRehydrateWake =
+            new ProtectedTextRehydrateWake();
     private static final long PROTECTED_TEXT_VISIBLE_RETRY_DELAY_MS = 750L;
     private final Set<String> protectedTextVisibleMessageRehydrateInFlight =
             ConcurrentHashMap.newKeySet();
@@ -1342,11 +1340,13 @@ public class XmppConnectionService extends Service {
                     }
                     if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
                     synchronized (resident) {
-                        resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                        if (resident.adoptManagedEditPresentation(candidate, candidate.getBody(), accepted, generation)) {
-                            resident.setStylingDisabled(candidate.isStylingDisabled());
-                            resident.setMessageMarkup(candidate.getMessageMarkup());
-                            resident.setEncryption(candidate.getEncryption());
+                        try (var hold = ContentPersistenceDiagnostics.begin(Stage.MESSAGE_MONITOR_HOLD, resident)) {
+                            resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                            if (resident.adoptManagedEditPresentation(candidate, candidate.getBody(), accepted, generation)) {
+                                resident.setStylingDisabled(candidate.isStylingDisabled());
+                                resident.setMessageMarkup(candidate.getMessageMarkup());
+                                resident.setEncryption(candidate.getEncryption());
+                            }
                         }
                     }
                     if (decision == IncomingMucEditResult.ACCEPTED || !sameResidentHistory) {
@@ -3713,6 +3713,7 @@ public class XmppConnectionService extends Service {
             if (destroyed) return;
             destroyed = true;
         }
+        protectedTextConversationRehydrateWake.stop();
         SecureContentCryptoSessionRuntimeV1.removePublicationAvailabilityListener(secureSearchRepairAvailabilityListener);
         secureSearchRepairWake.stop();
         secureSearchRepairExecutor.shutdownNow();
@@ -5680,65 +5681,79 @@ public class XmppConnectionService extends Service {
             return;
         }
 
-        final List<Message> resident = new ArrayList<>();
-        conversation.populateWithMessages(resident);
-        if (!hasMissingProtectedText(resident)) {
-            return;
-        }
-
+        // MAIN only reserves a wake. Even a mode/body getter may wait on a Message
+        // monitor held by an inbound correction or a media metadata operation.
         final String key = conversation.getAccount().getUuid() + ":" + conversation.getUuid();
-        if (!protectedTextConversationRehydrateInFlight.add(key)) {
-            // Do not drop a refresh request that races with an active MUC catch-up pass. The
-            // in-flight snapshot may predate a later LRU eviction, so remember one coalesced
-            // follow-up instead of waiting for another user/navigation event.
-            protectedTextConversationRehydratePending.add(key);
-            return;
+        if (protectedTextConversationRehydrateWake.request(key)) {
+            enqueueProtectedTextConversationRehydrate(conversation, key);
         }
+    }
 
-        mDatabaseReaderExecutor.execute(
-                () -> {
-                    int restored = 0;
-                    try {
-                        if (!SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
-                                getApplicationContext())) {
+    private boolean canRehydrateConversation(final Conversation conversation) {
+        return !destroyed
+                && isConversationStillOpen(conversation)
+                && SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
+                        getApplicationContext());
+    }
+
+    private void enqueueProtectedTextConversationRehydrate(
+            final Conversation conversation, final String key) {
+        try {
+            mDatabaseReaderExecutor.execute(
+                    () -> {
+                        if (!protectedTextConversationRehydrateWake.started(key)) {
                             return;
                         }
+                        int restored = 0;
+                        try {
+                            if (!canRehydrateConversation(conversation)) {
+                                return;
+                            }
 
-                        // Re-snapshot at execution time because MAM may still be appending while
-                        // this task is queued. Keep the pass within the normal resident-page
-                        // budget, below the protected-text LRU capacity.
-                        final List<Message> latest = new ArrayList<>();
-                        conversation.populateWithMessages(latest);
-                        final List<Message> candidates = missingProtectedTextCandidates(latest);
-                        if (candidates.isEmpty()) {
-                            return;
-                        }
+                            // One fresh bounded scan, on the reader only. No plaintext or
+                            // Message snapshots are captured by the queued admission.
+                            final List<Message> candidates;
+                            final long scan = UiPerformanceDiagnostics.begin(
+                                    UiPerformanceDiagnostics.SCS_REHYDRATE_SCAN);
+                            try {
+                                final List<Message> latest = new ArrayList<>();
+                                conversation.populateWithMessages(latest);
+                                candidates = missingProtectedTextCandidates(latest);
+                            } finally {
+                                UiPerformanceDiagnostics.end(scan);
+                            }
+                            if (candidates.isEmpty() || !canRehydrateConversation(conversation)) {
+                                return;
+                            }
 
-                        hydrateProtectedTextMessages(candidates);
-                        for (final Message message : candidates) {
-                            if (message.hasVerifiedProtectedBody()) {
-                                restored++;
+                            // Keep repository verification, retirement and privacy checks intact.
+                            hydrateProtectedTextMessages(candidates);
+                            for (final Message message : candidates) {
+                                if (message.hasVerifiedProtectedBody()) {
+                                    restored++;
+                                }
+                            }
+                        } catch (final RuntimeException | AssertionError e) {
+                            Log.w(Config.LOGTAG, "visible protected text rehydrate failed", e);
+                        } finally {
+                            if (protectedTextConversationRehydrateWake.finished(key)) {
+                                // Retain the reservation across handoff; do not rescan on MAIN
+                                // or allow two workers for the same conversation.
+                                enqueueProtectedTextConversationRehydrate(conversation, key);
                             }
                         }
-                    } catch (final RuntimeException | AssertionError e) {
-                        Log.w(Config.LOGTAG, "visible protected text rehydrate failed", e);
-                    } finally {
-                        protectedTextConversationRehydrateInFlight.remove(key);
-                        if (protectedTextConversationRehydratePending.remove(key)) {
-                            // Re-check the current resident window after the active pass. This is
-                            // bounded/coalesced: one pending bit per conversation, and the public
-                            // scheduler exits immediately when no protected bodies are missing.
-                            scheduleProtectedTextRehydrateForConversation(conversation);
-                        }
-                    }
 
-                    // Do not create a retry loop for genuinely unavailable/corrupt payloads.
-                    // A later real UI/MAM event may retry them, but only successful hydration
-                    // causes this pass to publish another UI refresh.
-                    if (restored > 0) {
-                        updateConversationPresentationUi();
-                    }
-                });
+                        // A failed/no-op scan does not request another refresh.
+                        if (restored > 0 && canRehydrateConversation(conversation)) {
+                            updateConversationPresentationUi();
+                        }
+                    });
+        } catch (final RejectedExecutionException e) {
+            protectedTextConversationRehydrateWake.rejected(key);
+            if (!destroyed) {
+                Log.w(Config.LOGTAG, "protected text rehydrate scheduling rejected", e);
+            }
+        }
     }
 
     /**
@@ -5873,27 +5888,24 @@ public class XmppConnectionService extends Service {
         }
     }
 
-    private static boolean hasMissingProtectedText(final List<Message> messages) {
-        final int start = Math.max(0, messages.size() - Config.PAGE_SIZE * Config.MAX_NUM_PAGES);
-        for (int i = start; i < messages.size(); i++) {
-            final Message message = messages.get(i);
-            if (message != null
-                    && message.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED
-                    && !message.hasVerifiedProtectedBody()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static List<Message> missingProtectedTextCandidates(final List<Message> messages) {
         final int start = Math.max(0, messages.size() - Config.PAGE_SIZE * Config.MAX_NUM_PAGES);
         final List<Message> candidates = new ArrayList<>();
         for (int i = start; i < messages.size(); i++) {
             final Message message = messages.get(i);
-            if (message != null
-                    && message.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED
-                    && !message.hasVerifiedProtectedBody()) {
+            if (message == null) continue;
+            // This scan is already on the database reader. Measure only monitor acquisition,
+            // not crypto or repository work, and only while explicit UI capture is enabled.
+            final var wait = UiPerformanceDiagnostics.isEnabled()
+                    ? ContentPersistenceDiagnostics.begin(Stage.MESSAGE_MONITOR_WAIT, message)
+                    : null;
+            final boolean missing;
+            synchronized (message) {
+                ContentPersistenceDiagnostics.end(wait);
+                missing = message.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED
+                        && !message.hasVerifiedProtectedBody();
+            }
+            if (missing) {
                 candidates.add(message);
             }
         }

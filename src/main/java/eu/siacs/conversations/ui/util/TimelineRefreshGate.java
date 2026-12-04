@@ -1,5 +1,7 @@
 package eu.siacs.conversations.ui.util;
 
+import java.util.function.BooleanSupplier;
+
 public final class TimelineRefreshGate {
     private TimelineRefreshGate() {}
 
@@ -28,5 +30,19 @@ public final class TimelineRefreshGate {
             return RefreshAction.REBIND;
         }
         return RefreshAction.NONE;
+    }
+
+    /** Only a rebuild that would otherwise be deferred needs the retirement hint. */
+    public static boolean shouldDeferRebuild(
+            RefreshAction action,
+            boolean forceRebuild,
+            boolean conversationChanged,
+            BooleanSupplier freezeForReading,
+            BooleanSupplier visibleRetractionPending) {
+        return action == RefreshAction.REBUILD
+                && !forceRebuild
+                && !conversationChanged
+                && freezeForReading.getAsBoolean()
+                && !visibleRetractionPending.getAsBoolean();
     }
 }

@@ -3627,6 +3627,8 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
             }
         }
 
+        viewHolder.boundTimelineUuid = message.getType() == Message.TYPE_STATUS
+                ? null : message.getUuid();
         View highlighter = view.findViewById(R.id.highlighter);
 
         if (highlighter != null && oldPosition != position) {
@@ -4496,7 +4498,14 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
         }
     }
 
+    /** Identity of the row actually bound to this view, not its current adapter index. */
+    public static String getBoundTimelineUuid(final View view) {
+        if (view == null || !(view.getTag() instanceof ViewHolder)) return null;
+        return ((ViewHolder) view.getTag()).boundTimelineUuid;
+    }
+
     private static class ViewHolder {
+        private String boundTimelineUuid;
         public View root;
 
         public MaterialButton load_more_messages;

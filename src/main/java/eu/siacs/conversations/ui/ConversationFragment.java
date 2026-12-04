@@ -185,6 +185,7 @@ import eu.siacs.conversations.ui.util.SendButtonAction;
 import eu.siacs.conversations.ui.util.SendButtonTool;
 import eu.siacs.conversations.ui.util.ShareUtil;
 import eu.siacs.conversations.ui.util.TimelineRefreshGate;
+import eu.siacs.conversations.ui.util.TimelineViewportState;
 import eu.siacs.conversations.ui.util.TouchTargetHelper;
 import eu.siacs.conversations.ui.util.VideoAttachmentStaging;
 import eu.siacs.conversations.ui.util.ViewUtil;
@@ -321,21 +322,16 @@ public class ConversationFragment extends XmppFragment
     private int chatSystemBarBottomInset;
     private int lastImeBottomInset = -1;
     private boolean imeResizeInProgress;
-    private boolean pinBottomDuringImeResize;
     @Nullable private VisualScrollAnchor imeResizeScrollAnchor;
     private boolean programmaticBottomPin;
-    private boolean passiveBottomPinPending;
-    private boolean followLatestMessages = true;
-    private boolean userScrollControlsFollowLatest;
+    private final TimelineViewportState viewport = new TimelineViewportState();
+    @Nullable private androidx.core.view.OneShotPreDrawListener viewportSettleListener;
     private boolean deferredTimelineRefreshWhileReading;
     @Nullable private HistoryPageUiPublish pendingHistoryPageUiPublish;
     @Nullable private Object historyPageUiSession;
     private boolean backwardHistoryPaginationArmed = true;
     private boolean suppressNextRefreshBottomFollow;
-    private boolean bottomFollowTailInitialized;
-    @Nullable private String lastBottomFollowTailUuid;
     private int bottomPinGeneration;
-    private int chromePaddingSettleGeneration;
     private long renderedTimelineRevision = Long.MIN_VALUE;
     private long renderedDynamicTimelineSignature = Long.MIN_VALUE;
     private long renderedConversationPresentationRevision = Long.MIN_VALUE;
@@ -343,7 +339,6 @@ public class ConversationFragment extends XmppFragment
     @Nullable private String renderedTimelineConversationUuid;
     @Nullable private VisualScrollAnchor attachmentViewportAnchor;
     @Nullable private String attachmentViewportConversationUuid;
-    private boolean attachmentViewportKeepBottomPinned;
     private boolean attachmentViewportLaunchPending;
     private boolean attachmentViewportFinishPending;
     private boolean forceTimelineRebuild = true;
@@ -557,20 +552,23 @@ public class ConversationFragment extends XmppFragment
     private boolean composerDraftLoaded;
 
     private static final class VisualScrollAnchor {
-        @Nullable final String messageUuid;
+        final String messageUuid;
         final int topOffsetPx;
         final int fallbackPosition;
         @Nullable final String unreadAnchorUuid;
+        final long ownerGeneration;
 
         private VisualScrollAnchor(
-                @Nullable final String messageUuid,
+                final String messageUuid,
                 final int topOffsetPx,
                 final int fallbackPosition,
-                @Nullable final String unreadAnchorUuid) {
+                @Nullable final String unreadAnchorUuid,
+                final long ownerGeneration) {
             this.messageUuid = messageUuid;
             this.topOffsetPx = topOffsetPx;
             this.fallbackPosition = fallbackPosition;
             this.unreadAnchorUuid = unreadAnchorUuid;
+            this.ownerGeneration = ownerGeneration;
         }
     }
 
@@ -593,11 +591,7 @@ public class ConversationFragment extends XmppFragment
             return;
         }
         attachmentViewportConversationUuid = conversation.getUuid();
-        attachmentViewportKeepBottomPinned =
-                !conversation.isInHistoryPart()
-                        && (isAutomaticBottomPinActive() || scrolledToBottom());
-        attachmentViewportAnchor =
-                attachmentViewportKeepBottomPinned ? null : captureVisualScrollAnchor();
+        attachmentViewportAnchor = captureVisualScrollAnchor();
         attachmentViewportLaunchPending = false;
         attachmentViewportFinishPending = false;
     }
@@ -608,11 +602,9 @@ public class ConversationFragment extends XmppFragment
         }
         final String transactionConversationUuid = attachmentViewportConversationUuid;
         final VisualScrollAnchor transactionAnchor = attachmentViewportAnchor;
-        final boolean keepBottomPinned = attachmentViewportKeepBottomPinned;
 
         attachmentViewportConversationUuid = null;
         attachmentViewportAnchor = null;
-        attachmentViewportKeepBottomPinned = false;
         attachmentViewportLaunchPending = false;
         attachmentViewportFinishPending = false;
 
@@ -622,11 +614,7 @@ public class ConversationFragment extends XmppFragment
                 || !TextUtils.equals(transactionConversationUuid, conversation.getUuid())) {
             return;
         }
-        if (keepBottomPinned) {
-            binding.messagesView.post(() -> keepLatestPinnedAfterRefresh(false));
-        } else if (transactionAnchor != null) {
-            binding.messagesView.post(() -> scheduleChromePaddingSettle(transactionAnchor, false));
-        }
+        requestViewportSettle(transactionAnchor);
     }
 
     private void finishAttachmentViewportTransactionAfterLayout() {
@@ -636,15 +624,16 @@ public class ConversationFragment extends XmppFragment
             finishAttachmentViewportTransaction(false);
             return;
         }
-        binding.textsend.post(
+        final View composer = binding.textsend;
+        final long owner = viewport.ownerGeneration();
+        composer.post(
                 () -> {
-                    if (!hasAttachmentViewportTransaction()) {
+                    if (binding == null || binding.textsend != composer
+                            || !hasAttachmentViewportTransaction()) {
                         return;
                     }
-                    if (attachmentViewportKeepBottomPinned) {
-                        keepLatestPinnedAfterRefresh(false);
-                    } else if (attachmentViewportAnchor != null) {
-                        scheduleChromePaddingSettle(attachmentViewportAnchor, false);
+                    if (viewport.isOwner(owner)) {
+                        requestViewportSettle(attachmentViewportAnchor);
                     }
                     scheduleAttachmentViewportTransactionFinish();
                 });
@@ -669,21 +658,9 @@ public class ConversationFragment extends XmppFragment
                     return;
                 }
 
-                if (programmaticBottomPin) {
-                    // Explicit jump-to-latest owns positioning until its easing settles.
-                    clearImeResizeScrollState();
-                    return;
-                }
-
-                if (pinBottomDuringImeResize
-                        && !conversation.isInHistoryPart()
-                        && binding.messagesView.getCount() > 0) {
-                    nudgeLatestToProtectedBottom(binding.messagesView);
-                } else if (imeResizeScrollAnchor != null) {
-                    restoreVisualScrollAnchor(imeResizeScrollAnchor);
-                }
-
+                final VisualScrollAnchor anchor = imeResizeScrollAnchor;
                 clearImeResizeScrollState();
+                requestViewportSettle(anchor);
                 toggleScrollDownButton();
             };
     private ConversationsActivity activity;
@@ -794,16 +771,16 @@ public class ConversationFragment extends XmppFragment
                 @Override
                 public void onScrollStateChanged(AbsListView view, int scrollState) {
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_TOUCH_SCROLL) {
-                        userScrollControlsFollowLatest = true;
                         pendingSelectionUuid = null;
+                        viewport.beginUserScroll();
                         cancelAutomaticBottomPin();
                     } else if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_IDLE
-                            && userScrollControlsFollowLatest) {
-                        followLatestMessages =
+                            && viewport.isUserScrolling()) {
+                        viewport.endUserScroll(
                                 conversation != null
                                         && !conversation.isInHistoryPart()
-                                        && scrolledToBottom(view);
-                        userScrollControlsFollowLatest = false;
+                                        && scrolledToBottom(view));
+                        toggleScrollDownButton(view);
                     }
                     if (scrollState == AbsListView.OnScrollListener.SCROLL_STATE_IDLE
                             && deferredTimelineRefreshWhileReading
@@ -849,11 +826,6 @@ public class ConversationFragment extends XmppFragment
                         int firstVisibleItem,
                         int visibleItemCount,
                         int totalItemCount) {
-                    if (userScrollControlsFollowLatest
-                            && conversation != null
-                            && !conversation.isInHistoryPart()) {
-                        followLatestMessages = scrolledToBottom(view);
-                    }
                     toggleScrollDownButton(view);
                     if (stickyDateScrolling) {
                         updateStickyDateOverlay(firstVisibleItem);
@@ -1204,41 +1176,34 @@ public class ConversationFragment extends XmppFragment
                     && selectionTargetUuid.equals(pendingSelectionUuid)
                     && getIndexOfExtended(selectionTargetUuid, messageList) != -1) {
                 // Explicit jump/search navigation owns the viewport.
-                binding.messagesView.post(() -> centerMessageInViewport(selectionTargetUuid, null));
-            } else if (paginateBackward && preservedScrollAnchor != null) {
-                // Set the restored selection before ListView performs the layout caused by
-                // notifyDataSetChanged(). Posting this used to expose one intermediate frame with
-                // prepended rows, which looked like the chat blinking while reading.
-                restoreVisualScrollAnchorBeforeLayout(preservedScrollAnchor);
-            } else if (preservedScrollAnchor != null) {
-                binding.messagesView.post(() -> restoreVisualScrollAnchor(preservedScrollAnchor));
+                final ListView listView = binding.messagesView;
+                final long owner = viewport.ownerGeneration();
+                listView.post(() -> {
+                    if (binding != null && binding.messagesView == listView && viewport.isOwner(owner)) {
+                        centerMessageInViewport(selectionTargetUuid, null);
+                    }
+                });
             } else {
-                binding.messagesView.post(this::toggleScrollDownButton);
+                requestViewportSettle(preservedScrollAnchor);
             }
         }
 
         } finally { UiPerformanceDiagnostics.end(__uiPerf); }
     }
 
+    private boolean canRestoreVisualScrollAnchor(@Nullable final VisualScrollAnchor anchor) {
+        return anchor != null && binding != null && conversation != null
+                && viewport.canRestore(anchor.ownerGeneration, pendingSelectionUuid != null)
+                && !shouldFollowLatestViewport();
+    }
+
     private void restoreVisualScrollAnchorBeforeLayout(@Nullable final VisualScrollAnchor anchor) {
-        if (anchor == null || binding == null) {
-            return;
-        }
-        int position =
-                anchor.messageUuid == null
-                        ? -1
-                        : getIndexOfExtended(anchor.messageUuid, messageList);
-        if (position < 0) {
-            position = Math.min(anchor.fallbackPosition, Math.max(0, messageList.size() - 1));
-        }
-        if (position < 0) {
-            return;
-        }
-        followLatestMessages = false;
-        userScrollControlsFollowLatest = false;
+        if (!canRestoreVisualScrollAnchor(anchor)) return;
+        final int position = getIndexOfExtended(anchor.messageUuid, messageList);
+        if (position < 0) return; // A removed UUID must not select an unrelated numeric row.
+        final ListView listView = binding.messagesView;
         lastMessageUuid = anchor.unreadAnchorUuid;
-        binding.messagesView.setSelectionFromTop(position, anchor.topOffsetPx);
-        binding.messagesView.post(this::toggleScrollDownButton);
+        listView.setSelectionFromTop(position, anchor.topOffsetPx - listView.getPaddingTop());
     }
 
     private final EditMessage.OnCommitContentListener mEditorContentListener =
@@ -2372,7 +2337,7 @@ public class ConversationFragment extends XmppFragment
                     selectionActionMode = null;
                     registerForContextMenu(binding.messagesView);
                     selectedMessages.clear();
-                    messageListAdapter.notifyDataSetChanged();
+                    rebindTimelinePreservingViewport();
                 }
             };
 
@@ -2586,28 +2551,14 @@ public class ConversationFragment extends XmppFragment
                         || listView.getPaddingBottom() != bottomInset;
         final boolean canPreserve =
                 paddingChanged && listView.getHeight() > 0 && listView.getChildCount() > 0;
-        final boolean attachmentViewportActive = hasAttachmentViewportTransaction();
-        final boolean shouldPinToBottom =
-                canPreserve
-                        && conversation != null
-                        && !conversation.isInHistoryPart()
-                        && ((attachmentViewportActive && attachmentViewportKeepBottomPinned)
-                                || programmaticBottomPin
-                                || pinBottomDuringImeResize
-                                || passiveBottomPinPending
-                                || scrolledToBottom(listView));
         final VisualScrollAnchor preservedScrollAnchor =
-                canPreserve && !shouldPinToBottom
-                        ? (attachmentViewportActive && attachmentViewportAnchor != null
+                canPreserve && !shouldFollowLatestViewport()
+                        ? (hasAttachmentViewportTransaction() && attachmentViewportAnchor != null
                                 ? attachmentViewportAnchor
                                 : (imeResizeInProgress && imeResizeScrollAnchor != null
                                         ? imeResizeScrollAnchor
                                         : captureVisualScrollAnchor()))
                         : null;
-
-        if (shouldPinToBottom && !programmaticBottomPin) {
-            passiveBottomPinPending = true;
-        }
 
         if (paddingChanged) {
             listView.setPadding(
@@ -2616,17 +2567,13 @@ public class ConversationFragment extends XmppFragment
 
         final ViewGroup.MarginLayoutParams dateParams =
                 (ViewGroup.MarginLayoutParams) binding.messageDateOverlay.getLayoutParams();
-        dateParams.topMargin = topInset + dpToPx(8);
-        binding.messageDateOverlay.setLayoutParams(dateParams);
-
-        if (!canPreserve || programmaticBottomPin) {
-            return;
+        final int dateTopMargin = topInset + dpToPx(8);
+        if (dateParams.topMargin != dateTopMargin) {
+            dateParams.topMargin = dateTopMargin;
+            binding.messageDateOverlay.setLayoutParams(dateParams);
         }
-
-        if (shouldPinToBottom) {
-            scheduleChromePaddingSettle(null, true);
-        } else if (preservedScrollAnchor != null) {
-            scheduleChromePaddingSettle(preservedScrollAnchor, false);
+        if (canPreserve) {
+            requestViewportSettle(preservedScrollAnchor);
         }
             } finally { UiPerformanceDiagnostics.end(stageSpan); }
     }
@@ -2661,48 +2608,77 @@ public class ConversationFragment extends XmppFragment
         }
     }
 
-    private void scheduleChromePaddingSettle(
-            @Nullable final VisualScrollAnchor preservedScrollAnchor, final boolean pinToBottom) {
-        if (binding == null) {
+    /** All passive timeline, chrome, IME and attachment corrections share this one owner. */
+    private boolean shouldFollowLatestViewport() {
+        return binding != null && conversation != null
+                && viewport.shouldFollow(conversation.isInHistoryPart(), pendingSelectionUuid != null);
+    }
+
+    private void cancelViewportSettle() {
+        viewport.cancelSettle();
+        if (viewportSettleListener != null) {
+            viewportSettleListener.removeListener();
+            viewportSettleListener = null;
+        }
+    }
+
+    private void requestViewportSettle(@Nullable final VisualScrollAnchor anchor) {
+        if (binding == null || conversation == null || programmaticBottomPin
+                || viewport.isUserScrolling() || pendingSelectionUuid != null) return;
+        final boolean follow = shouldFollowLatestViewport();
+        if (!follow && !canRestoreVisualScrollAnchor(anchor)) {
             return;
         }
+        cancelViewportSettle();
         final ListView listView = binding.messagesView;
-        final int generation = ++chromePaddingSettleGeneration;
-        ViewCompat.postOnAnimation(
-                listView,
-                () -> {
-                    if (binding == null
-                            || generation != chromePaddingSettleGeneration
-                            || programmaticBottomPin) {
+        final long ticket = viewport.requestSettle();
+        if (follow) {
+            final int tail = TimelineViewportState.tailToAcquire(
+                    listView.getCount(), listView.getLastVisiblePosition());
+            if (tail >= 0) {
+                UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.VIEWPORT_TAIL_REACQUIRE);
+                listView.setSelection(tail);
+            }
+        } else {
+            final int position = getIndexOfExtended(anchor.messageUuid, messageList);
+            if (position >= 0 && position != anchor.fallbackPosition) {
+                restoreVisualScrollAnchorBeforeLayout(anchor);
+            }
+        }
+        scheduleViewportSettle(listView, ticket, anchor, 0);
+    }
+
+    private void scheduleViewportSettle(final ListView listView, final long ticket,
+            @Nullable final VisualScrollAnchor anchor, final int attempt) {
+        if (!viewport.isSettleCurrent(ticket)) return;
+        // Pre-draw runs after layout; do not measure stale children immediately after notify.
+        viewportSettleListener = androidx.core.view.OneShotPreDrawListener.add(listView, () -> {
+            if (!viewport.isSettleCurrent(ticket)) return;
+            viewportSettleListener = null;
+            if (binding == null || binding.messagesView != listView || programmaticBottomPin
+                    || viewport.isUserScrolling() || pendingSelectionUuid != null) return;
+            if (shouldFollowLatestViewport()) {
+                if (listView.getCount() > 0 && !nudgeLatestToProtectedBottom(listView)) {
+                    if (attempt < 2) {
+                        UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.VIEWPORT_TAIL_REACQUIRE);
+                        listView.setSelection(listView.getCount() - 1);
+                        scheduleViewportSettle(listView, ticket, anchor, attempt + 1);
                         return;
                     }
+                    UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.VIEWPORT_SETTLE_EXHAUSTED);
+                }
+            } else if (canRestoreVisualScrollAnchor(anchor)) {
+                restoreVisualScrollAnchor(anchor);
+            }
+            toggleScrollDownButton();
+        });
+        listView.invalidate();
+    }
 
-                    if (pinToBottom && passiveBottomPinPending) {
-                        final boolean settled = nudgeLatestToProtectedBottom(listView);
-                        if (!settled) {
-                            ViewCompat.postOnAnimation(
-                                    listView,
-                                    () -> {
-                                        if (binding != null
-                                                && generation == chromePaddingSettleGeneration
-                                                && !programmaticBottomPin
-                                                && passiveBottomPinPending) {
-                                            nudgeLatestToProtectedBottom(listView);
-                                            if (!imeResizeInProgress) {
-                                                passiveBottomPinPending = false;
-                                            }
-                                        }
-                                    });
-                        } else if (!imeResizeInProgress) {
-                            passiveBottomPinPending = false;
-                        }
-                    } else if (preservedScrollAnchor != null) {
-                        // Keep the same UUID row at the same pixel while composer/IME padding is
-                        // changing. Waiting until the IME animation ends makes history visibly
-                        // travel underneath a reader who is not following the tail.
-                        restoreVisualScrollAnchor(preservedScrollAnchor);
-                    }
-                });
+    private void rebindTimelinePreservingViewport() {
+        final VisualScrollAnchor anchor = captureVisualScrollAnchor();
+        messageListAdapter.notifyDataSetChanged();
+        requestViewportSettle(anchor);
     }
 
     private boolean nudgeLatestToProtectedBottom(final ListView listView) {
@@ -2742,7 +2718,6 @@ public class ConversationFragment extends XmppFragment
                 }
             }
         }
-        followLatestMessages = true;
         return true;
     }
 
@@ -2795,9 +2770,9 @@ public class ConversationFragment extends XmppFragment
         if (conversation == null || binding == null) {
             return;
         }
-        if (!conversation.isInHistoryPart()
-                && (isAutomaticBottomPinActive() || scrolledToBottom(listView))) {
-            followLatestMessages = true;
+        if (shouldFollowLatestViewport()
+                && (scrolledToBottom(listView) || programmaticBottomPin
+                        || viewportSettleListener != null)) {
             lastMessageUuid = null;
             hideUnreadMessagesCount();
             return;
@@ -2902,7 +2877,7 @@ public class ConversationFragment extends XmppFragment
 
     private ScrollState getScrollPosition() {
         final ListView listView = this.binding == null ? null : this.binding.messagesView;
-        if (listView == null || listView.getCount() == 0 || scrolledToBottom(listView)) {
+        if (listView == null || listView.getCount() == 0 || shouldFollowLatestViewport()) {
             return null;
         }
         final int pos = listView.getFirstVisiblePosition();
@@ -2912,92 +2887,46 @@ public class ConversationFragment extends XmppFragment
 
     @Nullable
     private VisualScrollAnchor captureVisualScrollAnchor() {
-        if (binding == null) {
-            return null;
-        }
+        if (binding == null || conversation == null || shouldFollowLatestViewport()
+                || pendingSelectionUuid != null || viewport.isUserScrolling()) return null;
         final ListView listView = binding.messagesView;
-        if (listView.getCount() == 0
-                || (conversation != null
-                        && !conversation.isInHistoryPart()
-                        && scrolledToBottom(listView))) {
-            return null;
-        }
         final int firstPosition = listView.getFirstVisiblePosition();
-        final int adapterCount =
-                listView.getAdapter() == null ? 0 : listView.getAdapter().getCount();
-        // During reInit()/adapter replacement ListView may still expose child positions from the
-        // previous layout while the new adapter is already much smaller. Never index the adapter
-        // with those stale positions; a later layout pass will provide a coherent anchor.
-        if (firstPosition < 0 || firstPosition >= adapterCount) {
-            return null;
-        }
+        // Adapter indices may refer to a new snapshot while the old children remain.
         for (int childIndex = 0; childIndex < listView.getChildCount(); childIndex++) {
-            final int position = firstPosition + childIndex;
-            if (position < 0 || position >= adapterCount) {
-                break;
-            }
-            final Object item = listView.getItemAtPosition(position);
-            if (!(item instanceof Message)) {
-                continue;
-            }
-            final Message message = (Message) item;
-            if (message.getType() == Message.TYPE_STATUS || message.getUuid() == null) {
-                continue;
-            }
             final View child = listView.getChildAt(childIndex);
-            if (child != null) {
-                return new VisualScrollAnchor(
-                        message.getUuid(), child.getTop(), position, lastMessageUuid);
+            final String uuid = MessageAdapter.getBoundTimelineUuid(child);
+            if (uuid != null && child.getHeight() > 0) {
+                return new VisualScrollAnchor(uuid, child.getTop(), firstPosition + childIndex,
+                        lastMessageUuid, viewport.ownerGeneration());
             }
         }
-        final View firstChild = listView.getChildAt(0);
-        return firstChild == null
-                ? null
-                : new VisualScrollAnchor(null, firstChild.getTop(), firstPosition, lastMessageUuid);
+        return null;
     }
 
     private void restoreVisualScrollAnchor(@Nullable final VisualScrollAnchor anchor) {
-        if (anchor == null || binding == null) {
-            return;
-        }
-        int position =
-                anchor.messageUuid == null
-                        ? -1
-                        : getIndexOfExtended(anchor.messageUuid, messageList);
-        if (position < 0) {
-            position = Math.min(anchor.fallbackPosition, Math.max(0, messageList.size() - 1));
-        }
-        if (position < 0) {
-            return;
-        }
-        followLatestMessages = false;
-        userScrollControlsFollowLatest = false;
-        lastMessageUuid = anchor.unreadAnchorUuid;
-
+        if (!canRestoreVisualScrollAnchor(anchor)) return;
+        final int position = getIndexOfExtended(anchor.messageUuid, messageList);
+        if (position < 0) return;
         final ListView listView = binding.messagesView;
         final int childIndex = position - listView.getFirstVisiblePosition();
-        final View child =
-                childIndex >= 0 && childIndex < listView.getChildCount()
-                        ? listView.getChildAt(childIndex)
-                        : null;
-        if (child != null) {
-            // Prefer a pixel correction for a row that is already bound. Re-running selection on
-            // every IME inset frame causes ListView to visibly snap even when the logical anchor
-            // never changed.
+        final View child = childIndex >= 0 && childIndex < listView.getChildCount()
+                ? listView.getChildAt(childIndex) : null;
+        lastMessageUuid = anchor.unreadAnchorUuid;
+        if (child != null && anchor.messageUuid.equals(MessageAdapter.getBoundTimelineUuid(child))) {
             final int delta = child.getTop() - anchor.topOffsetPx;
             if (delta != 0) {
+                UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.VIEWPORT_ANCHOR_RESTORE);
                 listView.scrollListBy(delta);
             }
         } else {
-            listView.setSelectionFromTop(position, anchor.topOffsetPx);
+            UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.VIEWPORT_ANCHOR_RESTORE);
+            listView.setSelectionFromTop(position, anchor.topOffsetPx - listView.getPaddingTop());
         }
-        listView.post(this::toggleScrollDownButton);
     }
 
     private void setScrollPosition(ScrollState scrollPosition, String lastMessageUuid) {
         if (scrollPosition != null) {
-            followLatestMessages = false;
-            userScrollControlsFollowLatest = false;
+            navigateViewport(false);
             this.lastMessageUuid = lastMessageUuid;
             binding.messagesView.setSelectionFromTop(
                     scrollPosition.position, scrollPosition.offset);
@@ -3986,20 +3915,9 @@ public class ConversationFragment extends XmppFragment
     }
 
     public void toggleInputMethod() {
-        final String anchorConversationUuid = conversation == null ? null : conversation.getUuid();
-        final boolean attachmentViewportActive = hasAttachmentViewportTransaction();
-        final boolean keepBottomPinned =
-                attachmentViewportActive
-                        ? attachmentViewportKeepBottomPinned
-                        : conversation != null
-                                && !conversation.isInHistoryPart()
-                                && (isAutomaticBottomPinActive() || scrolledToBottom());
         final VisualScrollAnchor composerMutationAnchor =
-                keepBottomPinned
-                        ? null
-                        : attachmentViewportActive
-                                ? attachmentViewportAnchor
-                                : captureVisualScrollAnchor();
+                hasAttachmentViewportTransaction() && attachmentViewportAnchor != null
+                        ? attachmentViewportAnchor : captureVisualScrollAnchor();
 
         final boolean hasAttachments = mediaPreviewAdapter.hasAttachments();
         if (!hasAttachments) {
@@ -4013,17 +3931,7 @@ public class ConversationFragment extends XmppFragment
         // Preview add/remove changes textsend height. The layout listener sees that only after the
         // mutation, which is too late to recover the pre-mutation reading position. Preserve it
         // explicitly here; bottom-follow continues to use the normal pin path.
-        if (composerMutationAnchor != null) {
-            binding.textsend.post(
-                    () -> {
-                        if (binding != null
-                                && conversation != null
-                                && TextUtils.equals(anchorConversationUuid, conversation.getUuid())
-                                && !programmaticBottomPin) {
-                            scheduleChromePaddingSettle(composerMutationAnchor, false);
-                        }
-                    });
-        }
+        requestViewportSettle(composerMutationAnchor);
     }
 
     public void onMediaPreviewRemoved(final Attachment attachment) {
@@ -4832,17 +4740,10 @@ public class ConversationFragment extends XmppFragment
             binding.textinput.setOnSelectionChangedListener(null);
             binding.formattingToolbar.animate().cancel();
         }
-        if (bottomScrollAnimator != null) {
-            bottomScrollAnimator.cancel();
-            bottomScrollAnimator = null;
-        }
+        cancelAutomaticBottomPin();
+        viewport.navigate(true);
+        pendingSelectionUuid = null;
         imeResizeInProgress = false;
-        pinBottomDuringImeResize = false;
-        imeResizeScrollAnchor = null;
-        passiveBottomPinPending = false;
-        programmaticBottomPin = false;
-        followLatestMessages = true;
-        userScrollControlsFollowLatest = false;
         deferredTimelineRefreshWhileReading = false;
         backwardHistoryPaginationArmed = true;
         suppressNextRefreshBottomFollow = false;
@@ -4858,11 +4759,8 @@ public class ConversationFragment extends XmppFragment
         binding.getRoot().removeCallbacks(finishAttachmentViewportTransactionRunnable);
         attachmentViewportAnchor = null;
         attachmentViewportConversationUuid = null;
-        attachmentViewportKeepBottomPinned = false;
         attachmentViewportLaunchPending = false;
         attachmentViewportFinishPending = false;
-        bottomPinGeneration++;
-        chromePaddingSettleGeneration++;
         if (shouldPreserveInlineVoiceRecordingForRecreation()) {
             detachInlineVoiceRecordingUiForRecreation();
         } else {
@@ -5342,15 +5240,17 @@ public class ConversationFragment extends XmppFragment
         // detached row gives the wrong result for media/reply bubbles and was the source of the
         // visible jump offset.
         final ListView listView = binding.messagesView;
-        listView.setSelectionFromTop(position, listView.getPaddingTop());
-        listView.post(() -> finishCenterMessageInViewport(uuid, selectionUpdatedRunnable, 0));
+        final long owner = viewport.ownerGeneration();
+        listView.setSelectionFromTop(position, 0);
+        listView.post(() -> finishCenterMessageInViewport(uuid, selectionUpdatedRunnable, 0, owner));
     }
 
     private void finishCenterMessageInViewport(
             final String uuid,
             @Nullable final Runnable selectionUpdatedRunnable,
-            final int attempt) {
-        if (binding == null || !uuid.equals(pendingSelectionUuid)) {
+            final int attempt,
+            final long owner) {
+        if (binding == null || !viewport.isOwner(owner) || !uuid.equals(pendingSelectionUuid)) {
             return;
         }
         final int position = getIndexOfExtended(uuid, messageList);
@@ -5366,7 +5266,7 @@ public class ConversationFragment extends XmppFragment
                 listView.post(
                         () ->
                                 finishCenterMessageInViewport(
-                                        uuid, selectionUpdatedRunnable, attempt + 1));
+                                        uuid, selectionUpdatedRunnable, attempt + 1, owner));
             }
             return;
         }
@@ -5386,7 +5286,7 @@ public class ConversationFragment extends XmppFragment
             listView.post(
                     () ->
                             finishCenterMessageInViewport(
-                                    uuid, selectionUpdatedRunnable, attempt + 1));
+                                    uuid, selectionUpdatedRunnable, attempt + 1, owner));
             return;
         }
 
@@ -5403,11 +5303,13 @@ public class ConversationFragment extends XmppFragment
             @Nullable final Runnable selectionUpdatedRunnable,
             final boolean populateFromMam,
             final boolean recursiveFetch) {
-        if (recursiveFetch && (fetchHistoryDialog == null || !fetchHistoryDialog.isShowing())) {
-            return;
+        if (recursiveFetch && (fetchHistoryDialog == null || !fetchHistoryDialog.isShowing()
+                || !uuid.equals(pendingSelectionUuid))) return;
+        if (!uuid.equals(pendingSelectionUuid)) {
+            navigateViewport(false);
+            pendingSelectionUuid = uuid;
         }
-
-        pendingSelectionUuid = uuid;
+        final long owner = viewport.ownerGeneration();
         final int position = getIndexOfExtended(uuid, messageList);
         if (position != -1) {
             hideFetchHistoryDialog();
@@ -5423,7 +5325,7 @@ public class ConversationFragment extends XmppFragment
                     public void onSuccess() {
                         activity.runOnUiThread(
                                 () -> {
-                                    if (!uuid.equals(pendingSelectionUuid)) {
+                                    if (!viewport.isOwner(owner) || !uuid.equals(pendingSelectionUuid)) {
                                         return;
                                     }
                                     refresh(false);
@@ -5439,7 +5341,7 @@ public class ConversationFragment extends XmppFragment
                     public void onNotFound() {
                         activity.runOnUiThread(
                                 () -> {
-                                    if (!uuid.equals(pendingSelectionUuid)) {
+                                    if (!viewport.isOwner(owner) || !uuid.equals(pendingSelectionUuid)) {
                                         return;
                                     }
                                     if (populateFromMam && activity != null
@@ -5448,12 +5350,12 @@ public class ConversationFragment extends XmppFragment
                                         showFetchHistoryDialog();
                                         loadMoreMessages(true, false, binding.messagesView);
                                         binding.messagesView.postDelayed(
-                                                () ->
-                                                        updateSelection(
-                                                                uuid,
-                                                                selectionUpdatedRunnable,
-                                                                populateFromMam,
-                                                                true),
+                                                () -> {
+                                                    if (viewport.isOwner(owner)) {
+                                                        updateSelection(uuid, selectionUpdatedRunnable,
+                                                                populateFromMam, true);
+                                                    }
+                                                },
                                                 500L);
                                     } else {
                                         hideFetchHistoryDialog();
@@ -6374,7 +6276,7 @@ public class ConversationFragment extends XmppFragment
                     dialogActivity, room.getUuid(), enabled);
             dialog.dismiss();
             if (activity == dialogActivity && conversation == room && messageListAdapter != null) {
-                messageListAdapter.notifyDataSetChanged();
+                rebindTimelinePreservingViewport();
             }
         });
         settingRow.setOnClickListener(v -> toggle.toggle());
@@ -6838,15 +6740,8 @@ public class ConversationFragment extends XmppFragment
             return;
         }
         if (!imeResizeInProgress) {
-            if (hasAttachmentViewportTransaction()) {
-                pinBottomDuringImeResize = attachmentViewportKeepBottomPinned;
-                imeResizeScrollAnchor = pinBottomDuringImeResize ? null : attachmentViewportAnchor;
-            } else {
-                pinBottomDuringImeResize =
-                        programmaticBottomPin || passiveBottomPinPending || scrolledToBottom();
-                imeResizeScrollAnchor =
-                        pinBottomDuringImeResize ? null : captureVisualScrollAnchor();
-            }
+            imeResizeScrollAnchor = hasAttachmentViewportTransaction() && attachmentViewportAnchor != null
+                    ? attachmentViewportAnchor : captureVisualScrollAnchor();
         }
         imeResizeInProgress = true;
         lastImeBottomInset = imeBottomInset;
@@ -6861,18 +6756,17 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void clearImeResizeScrollState() {
-        pinBottomDuringImeResize = false;
         imeResizeScrollAnchor = null;
-        passiveBottomPinPending = false;
     }
 
-    private boolean isAutomaticBottomPinActive() {
-        return programmaticBottomPin || pinBottomDuringImeResize || passiveBottomPinPending;
+    private void navigateViewport(final boolean follow) {
+        cancelAutomaticBottomPin();
+        viewport.navigate(follow);
+        pendingSelectionUuid = null;
     }
 
     private int beginProgrammaticBottomPin() {
-        followLatestMessages = true;
-        userScrollControlsFollowLatest = false;
+        navigateViewport(true);
         programmaticBottomPin = true;
         final int generation = ++bottomPinGeneration;
         lastMessageUuid = null;
@@ -6890,21 +6784,23 @@ public class ConversationFragment extends XmppFragment
         }
         programmaticBottomPin = false;
         if (binding != null) {
+            if (shouldFollowLatestViewport() && !scrolledToBottom(binding.messagesView)) {
+                requestViewportSettle(null);
+            }
             toggleScrollDownButton();
         }
     }
 
     private void cancelAutomaticBottomPin() {
+        bottomPinGeneration++;
+        programmaticBottomPin = false;
+        cancelViewportSettle();
         if (bottomScrollAnimator != null) {
             bottomScrollAnimator.cancel();
             bottomScrollAnimator = null;
         }
-        programmaticBottomPin = false;
-        pinBottomDuringImeResize = false;
-        passiveBottomPinPending = false;
         imeResizeScrollAnchor = null;
-        bottomPinGeneration++;
-        chromePaddingSettleGeneration++;
+        attachmentViewportAnchor = null;
     }
 
     private void applyAdaptiveChatChrome() {
@@ -7353,7 +7249,7 @@ public class ConversationFragment extends XmppFragment
                         scrubSensitivePresentationView(binding.messagesView.getChildAt(i));
                     }
                     if (messageListAdapter != null) {
-                        messageListAdapter.notifyDataSetChanged();
+                        rebindTimelinePreservingViewport();
                     }
                     binding.messagesView.invalidateViews();
                     updateSendButton();
@@ -7392,21 +7288,7 @@ public class ConversationFragment extends XmppFragment
             return;
         }
 
-        final ListView listView = binding.messagesView;
-        final boolean keepBottomPinned =
-                conversation != null
-                        && !conversation.isInHistoryPart()
-                        && scrolledToBottom(listView);
-        final VisualScrollAnchor preservedAnchor =
-                keepBottomPinned ? null : captureVisualScrollAnchor();
-
-        messageListAdapter.notifyDataSetChanged();
-
-        if (keepBottomPinned) {
-            listView.post(() -> keepLatestPinnedAfterRefresh(false));
-        } else if (preservedAnchor != null) {
-            restoreVisualScrollAnchorBeforeLayout(preservedAnchor);
-        }
+        rebindTimelinePreservingViewport();
     }
 
     private void fireReadEvent() {
@@ -7498,7 +7380,7 @@ public class ConversationFragment extends XmppFragment
             selectionActionMode.invalidate();
         }
 
-        this.messageListAdapter.notifyDataSetChanged();
+        rebindTimelinePreservingViewport();
     }
 
     private void reportMessage(final Message message) {
@@ -7995,6 +7877,7 @@ public class ConversationFragment extends XmppFragment
     public void onStop() {
         final long stageSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_STOP);
         try {
+        cancelViewportSettle();
         detachGalleryConversation();
         omemoUiForeground = false;
         releaseOmemoUiTrustTarget();
@@ -8109,17 +7992,10 @@ public class ConversationFragment extends XmppFragment
             renderedDynamicTimelineSignature = Long.MIN_VALUE;
             renderedConversationPresentationRevision = Long.MIN_VALUE;
             renderedTimelineConversationUuid = null;
-            followLatestMessages = pendingScrollState.peek() == null;
-            userScrollControlsFollowLatest = false;
+            navigateViewport(pendingScrollState.peek() == null);
             deferredTimelineRefreshWhileReading = false;
             backwardHistoryPaginationArmed = true;
             suppressNextRefreshBottomFollow = true;
-            bottomFollowTailInitialized = false;
-            lastBottomFollowTailUuid = null;
-            passiveBottomPinPending = false;
-            pinBottomDuringImeResize = false;
-            imeResizeScrollAnchor = null;
-            chromePaddingSettleGeneration++;
         }
         if (hasMessageUUID) {
             forceTimelineRebuild = true;
@@ -8149,10 +8025,7 @@ public class ConversationFragment extends XmppFragment
         setupIme();
 
         final boolean scrolledToBottomAndNoPending =
-                pendingScrollState.peek() == null
-                        && (conversationChanged
-                                ? followLatestMessages
-                                : (followLatestMessages || this.scrolledToBottom()));
+                pendingScrollState.peek() == null && viewport.followsLatest();
 
         this.binding.textSendButton.setContentDescription(
                 conversation.withSelf()
@@ -8318,54 +8191,28 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void setSelection(int pos, boolean jumpToBottom) {
-        if (binding == null || pos < 0) {
-            return;
-        }
+        if (binding == null || pos < 0) return;
+        navigateViewport(jumpToBottom);
+        final ListView listView = binding.messagesView;
+        // Explicit unread/latest navigation is applied once, not repeated using an old index.
+        listView.setSelection(pos);
         if (jumpToBottom) {
-            followLatestMessages = true;
-            userScrollControlsFollowLatest = false;
-            final ListView listView = binding.messagesView;
-            listView.setSelection(pos);
-            passiveBottomPinPending = true;
-            final int generation = ++chromePaddingSettleGeneration;
-            ViewCompat.postOnAnimation(
-                    listView,
-                    () -> {
-                        if (binding == null
-                                || generation != chromePaddingSettleGeneration
-                                || programmaticBottomPin) {
-                            return;
-                        }
-                        final boolean settled = nudgeLatestToProtectedBottom(listView);
-                        if (!settled) {
-                            ViewCompat.postOnAnimation(
-                                    listView,
-                                    () -> {
-                                        if (binding != null
-                                                && generation == chromePaddingSettleGeneration
-                                                && !programmaticBottomPin) {
-                                            nudgeLatestToProtectedBottom(listView);
-                                            if (!imeResizeInProgress) {
-                                                passiveBottomPinPending = false;
-                                            }
-                                        }
-                                    });
-                        } else if (!imeResizeInProgress) {
-                            passiveBottomPinPending = false;
-                        }
-                    });
+            requestViewportSettle(null);
         } else {
-            followLatestMessages = false;
-            userScrollControlsFollowLatest = false;
-            binding.messagesView.setSelection(pos);
-            binding.messagesView.post(
-                    () -> {
-                        if (binding != null) {
-                            binding.messagesView.setSelection(pos);
-                        }
-                    });
+            // Resolve the explicit unread-opening action after its own layout, not on every refresh.
+            final long owner = viewport.ownerGeneration();
+            androidx.core.view.OneShotPreDrawListener.add(listView, () -> {
+                if (binding != null && binding.messagesView == listView && viewport.isOwner(owner)
+                        && !viewport.isUserScrolling() && pendingSelectionUuid == null
+                        && conversation != null && !conversation.isInHistoryPart()
+                        && scrolledToBottom(listView)) {
+                    viewport.navigate(true);
+                    if (deferredTimelineRefreshWhileReading) refresh(false);
+                    toggleScrollDownButton();
+                }
+            });
         }
-        binding.messagesView.post(this::fireReadEvent);
+        listView.post(this::fireReadEvent);
     }
 
     private void animateBottomDeltaWithEasing(
@@ -8449,7 +8296,7 @@ public class ConversationFragment extends XmppFragment
                 finishProgrammaticBottomPin(generation);
                 return;
             }
-            listView.smoothScrollToPosition(lastPosition);
+            listView.setSelection(lastPosition);
             listView.postDelayed(
                     () -> settleLatestToProtectedBottom(generation, attempt + 1), 120L);
             return;
@@ -8480,62 +8327,6 @@ public class ConversationFragment extends XmppFragment
                 });
     }
 
-    private void smoothlyPinToLatest() {
-        if (binding == null || conversation == null || conversation.isInHistoryPart()) {
-            return;
-        }
-        final int generation = beginProgrammaticBottomPin();
-        settleLatestToProtectedBottom(generation, 0);
-    }
-
-    private void keepLatestPinnedAfterRefresh(final boolean animateForNewTail) {
-        if (binding == null || conversation == null || conversation.isInHistoryPart()) {
-            return;
-        }
-
-        // If an explicit send/latest animation or IME compensation already owns the bottom edge,
-        // let that single owner finish and re-measure the current adapter. Restarting another
-        // easing animation for MUC self-echo/status refreshes is what caused the visible "hunting".
-        if (programmaticBottomPin || pinBottomDuringImeResize) {
-            return;
-        }
-
-        if (animateForNewTail) {
-            smoothlyPinToLatest();
-            return;
-        }
-
-        final ListView listView = binding.messagesView;
-        passiveBottomPinPending = true;
-        final int generation = ++chromePaddingSettleGeneration;
-        ViewCompat.postOnAnimation(
-                listView,
-                () -> {
-                    if (binding == null
-                            || generation != chromePaddingSettleGeneration
-                            || programmaticBottomPin) {
-                        return;
-                    }
-                    final boolean settled = nudgeLatestToProtectedBottom(listView);
-                    if (!settled) {
-                        ViewCompat.postOnAnimation(
-                                listView,
-                                () -> {
-                                    if (binding != null
-                                            && generation == chromePaddingSettleGeneration
-                                            && !programmaticBottomPin
-                                            && passiveBottomPinPending) {
-                                        nudgeLatestToProtectedBottom(listView);
-                                        if (!imeResizeInProgress) {
-                                            passiveBottomPinPending = false;
-                                        }
-                                    }
-                                });
-                    } else if (!imeResizeInProgress) {
-                        passiveBottomPinPending = false;
-                    }
-                });
-    }
 
     private void scrollToLatest() {
         if (binding == null || conversation == null) {
@@ -8593,7 +8384,7 @@ public class ConversationFragment extends XmppFragment
     }
 
     private boolean shouldFollowOwnSend() {
-        return scrollAfterSendEnabled() || followLatestMessages || scrolledToBottom();
+        return scrollAfterSendEnabled() || shouldFollowLatestViewport();
     }
 
     private boolean scrolledToBottom() {
@@ -9309,8 +9100,17 @@ public class ConversationFragment extends XmppFragment
                 && !conversation.isInHistoryPart()
                 && pendingSelectionUuid == null
                 && binding.messagesView.getCount() > 0
-                && !isAutomaticBottomPinActive()
-                && !scrolledToBottom(binding.messagesView);
+                && !shouldFollowLatestViewport();
+    }
+
+    // Called with messageList held; read retirement hints without taking Message monitors.
+    private boolean hasRetractedTimelineMessage() {
+        for (final Message visible : this.messageList) {
+            if (visible.isRetractedForTimelinePolicy()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void refresh(boolean notifyConversationRead) {
@@ -9363,19 +9163,13 @@ public class ConversationFragment extends XmppFragment
                             + " previous=" + renderedConversationPresentationRevision
                             + " current=" + presentationRevisionAfter);
                 }
-                boolean visibleRetractionPending = false;
-                for (final Message visible : this.messageList) {
-                    if (visible.isRetracted()) {
-                        visibleRetractionPending = true;
-                        break;
-                    }
-                }
                 final boolean deferTimelineRefresh =
-                        refreshAction == TimelineRefreshGate.RefreshAction.REBUILD
-                                && !visibleRetractionPending
-                                && !forceTimelineRebuild
-                                && !conversationChanged
-                                && shouldFreezeTimelineForReading();
+                        TimelineRefreshGate.shouldDeferRebuild(
+                                refreshAction,
+                                forceTimelineRebuild,
+                                conversationChanged,
+                                this::shouldFreezeTimelineForReading,
+                                this::hasRetractedTimelineMessage);
                 if (deferTimelineRefresh) {
                     UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.GATE_DEFER);
                     deferredTimelineRefreshWhileReading = true;
@@ -9387,16 +9181,11 @@ public class ConversationFragment extends XmppFragment
                         !deferTimelineRefresh
                                 && refreshAction == TimelineRefreshGate.RefreshAction.REBIND;
                 final boolean adapterRefresh = requestedAdapterRefresh && !deferTimelineRefresh;
-                final boolean keepBottomPinned =
-                        adapterRefresh
-                                && !suppressBottomFollow
-                                && binding != null
-                                && binding.messagesView.getCount() > 0
-                                && !conversation.isInHistoryPart()
-                                && (isAutomaticBottomPinActive()
-                                        || scrolledToBottom(binding.messagesView));
+                final boolean preserveViewport =
+                        adapterRefresh && !suppressBottomFollow && !conversationChanged;
+                final boolean keepBottomPinned = preserveViewport && shouldFollowLatestViewport();
                 final VisualScrollAnchor preservedScrollAnchor =
-                        adapterRefresh && !keepBottomPinned ? captureVisualScrollAnchor() : null;
+                        preserveViewport && !keepBottomPinned ? captureVisualScrollAnchor() : null;
                 final String reason;
                 if (forceTimelineRebuild) {
                     reason = "structural";
@@ -9458,16 +9247,6 @@ public class ConversationFragment extends XmppFragment
                 final long rebuildSpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.TIMELINE_REBUILD);
                 try {
                 if (fullRebuild) {
-                    final Message latestMessageBeforePresentation = conversation.getLatestMessage();
-                    final String latestTailUuid =
-                            latestMessageBeforePresentation == null
-                                    ? null
-                                    : latestMessageBeforePresentation.getUuid();
-                    final boolean latestTailChanged =
-                            bottomFollowTailInitialized
-                                    && !TextUtils.equals(lastBottomFollowTailUuid, latestTailUuid);
-                    bottomFollowTailInitialized = true;
-                    lastBottomFollowTailUuid = latestTailUuid;
                     conversation.populateWithMessages(this.messageList);
             if (UiPerformanceDiagnostics.isEnabled()) UiPerformanceDiagnostics.timelineSizes(messageList.size(), -1, -1);
                     appendOutgoingMediaPreparingMessages();
@@ -9490,30 +9269,12 @@ public class ConversationFragment extends XmppFragment
                     renderedTimelineConversationUuid = conversation.getUuid();
                     forceTimelineRebuild = false;
                     deferredTimelineRefreshWhileReading = false;
-                    binding.messagesView.post(
-                            () -> {
-                                if (keepBottomPinned) {
-                                    keepLatestPinnedAfterRefresh(latestTailChanged);
-                                } else if (preservedScrollAnchor != null) {
-                                    restoreVisualScrollAnchor(preservedScrollAnchor);
-                                } else {
-                                    toggleScrollDownButton();
-                                }
-                            });
+                    if (preserveViewport) requestViewportSettle(preservedScrollAnchor);
                 } else if (rowRebind) {
                     this.messageListAdapter.notifyDataSetChanged();
                     renderedConversationPresentationRevision = presentationRevisionAfter;
                     deferredTimelineRefreshWhileReading = false;
-                    binding.messagesView.post(
-                            () -> {
-                                if (keepBottomPinned) {
-                                    keepLatestPinnedAfterRefresh(false);
-                                } else if (preservedScrollAnchor != null) {
-                                    restoreVisualScrollAnchor(preservedScrollAnchor);
-                                } else {
-                                    toggleScrollDownButton();
-                                }
-                            });
+                    if (preserveViewport) requestViewportSettle(preservedScrollAnchor);
                 }
                 } finally { UiPerformanceDiagnostics.end(rebuildSpan); }
                 if (UiPerformanceDiagnostics.isEnabled())
@@ -9586,19 +9347,12 @@ public class ConversationFragment extends XmppFragment
         updateChatMsgHint();
 
         if (followOwnSend) {
-            followLatestMessages = true;
-            if (!deferBottomFollowUntilPublished && !isAutomaticBottomPinActive()) {
-                scrollToLatest();
+            if (!programmaticBottomPin) {
+                if (deferBottomFollowUntilPublished) navigateViewport(true);
+                else scrollToLatest();
             }
         } else if (preservedScrollAnchor != null) {
-            // Clearing a multiline composer changes the overlay padding. Restore the exact reading
-            // position after that layout pass so sending does not move the history underneath.
-            binding.textsend.post(
-                    () -> {
-                        if (binding != null && conversation != null) {
-                            restoreVisualScrollAnchor(preservedScrollAnchor);
-                        }
-                    });
+            requestViewportSettle(preservedScrollAnchor);
         }
     }
 
@@ -10173,6 +9927,7 @@ public class ConversationFragment extends XmppFragment
                 return null;
             }
         }
+        final VisualScrollAnchor anchor = captureVisualScrollAnchor();
         final Message placeholder =
                 new Message(
                         draft.getConversation(), "", draft.getConversation().getNextEncryption());
@@ -10191,6 +9946,7 @@ public class ConversationFragment extends XmppFragment
         markTimelinePresentationChanged();
         updateMediaGalleryPresentation();
         messageListAdapter.notifyDataSetChanged();
+        requestViewportSettle(anchor);
         return session;
     }
 
@@ -10214,6 +9970,7 @@ public class ConversationFragment extends XmppFragment
     }
 
     private void removeOutgoingMediaPreparingSession(final OutgoingMediaPreparingSession session) {
+        final VisualScrollAnchor anchor = captureVisualScrollAnchor();
         outgoingMediaPreparingSessions.remove(session);
         outgoingMediaPreparingPresentation.remove(session.placeholder);
         messageList.remove(session.placeholder);
@@ -10221,6 +9978,7 @@ public class ConversationFragment extends XmppFragment
         if (messageListAdapter != null) {
             updateMediaGalleryPresentation();
             messageListAdapter.notifyDataSetChanged();
+            requestViewportSettle(anchor);
         }
     }
 

@@ -4,6 +4,7 @@ import java.util.ArrayList
 import java.util.Collections
 import java.util.IdentityHashMap
 import eu.siacs.conversations.entities.Conversation
+import eu.siacs.conversations.entities.Conversational
 import eu.siacs.conversations.entities.Message
 import eu.siacs.conversations.xml.Element
 
@@ -23,12 +24,20 @@ class MediaCaptionPresentation private constructor(
     fun matchesSnapshot(conversation: Conversation, snapshot: List<Message>): Boolean =
         this.conversation === conversation &&
             this.snapshot == snapshot &&
-            relationStates == relationStates(snapshot)
+            (if (conversation.getMode() == Conversational.MODE_SINGLE) {
+                relationStates == relationStates(snapshot)
+            } else {
+                relationStates.isEmpty()
+            })
 
     companion object {
         @JvmStatic
         fun forSnapshot(conversation: Conversation, snapshot: List<Message>): MediaCaptionPresentation {
             val messages = Collections.unmodifiableList(ArrayList(snapshot))
+            // Captions are direct-chat only, including their change fingerprints.
+            if (conversation.getMode() != Conversational.MODE_SINGLE) {
+                return MediaCaptionPresentation(conversation, messages, emptyList(), emptyMap(), emptySet())
+            }
             val candidatesByAnchor = IdentityHashMap<Message, MutableList<Message>>()
 
             for (candidate in messages) {

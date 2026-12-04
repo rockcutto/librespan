@@ -1370,13 +1370,16 @@ public class MessageParser extends AbstractParser
                                 reflectedRoomId == null ? account.getXmppConnection().inboundMucDeliveryUuid() : null,
                                 ownsInboundStream)) {
                             synchronized (sent) {
-                                if (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
-                                    sent.setStatus(status);
-                                sent.setCounterpart(counterpart);
-                                if (reflectedOccupant != null) sent.setOccupantId(reflectedOccupant);
-                                if (reflectedRoomId != null) {
-                                    sent.setRoomStanzaId(reflectedRoomId);
-                                    sent.setServerMsgId(reflectedRoomId);
+                                try (var hold = ContentPersistenceDiagnostics.begin(
+                                        ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, sent)) {
+                                    if (sent.getStatus() == Message.STATUS_UNSEND || sent.getStatus() == Message.STATUS_SEND)
+                                        sent.setStatus(status);
+                                    sent.setCounterpart(counterpart);
+                                    if (reflectedOccupant != null) sent.setOccupantId(reflectedOccupant);
+                                    if (reflectedRoomId != null) {
+                                        sent.setRoomStanzaId(reflectedRoomId);
+                                        sent.setServerMsgId(reflectedRoomId);
+                                    }
                                 }
                             }
                             conversation.markTimelineChanged();
@@ -1839,6 +1842,11 @@ public class MessageParser extends AbstractParser
                     final boolean duplicate = conversation.hasDuplicateMessage(message);
                     if (authorizedTarget && !duplicate) {
                         synchronized (replacedMessage) {
+                            final var monitorHold = ContentPersistenceDiagnostics.begin(
+                                    ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, replacedMessage);
+                            final long correctionHold = UiPerformanceDiagnostics.begin(
+                                    UiPerformanceDiagnostics.MESSAGE_CORRECTION_HOLD);
+                            try {
                             if (mamResult != null) {
                                 // A resident object may predate background protected-text promotion.
                                 mXmppConnectionService.databaseBackend.loadSecureMessagePayloadModes(
@@ -1903,6 +1911,10 @@ public class MessageParser extends AbstractParser
                                     && !selfAddressed
                                     && !isTypeGroupChat) {
                                 processMessageReceipts(account, packet, remoteMsgId, query);
+                            }
+                            } finally {
+                                UiPerformanceDiagnostics.end(correctionHold);
+                                ContentPersistenceDiagnostics.end(monitorHold);
                             }
                         }
                         mXmppConnectionService.getNotificationService().updateNotification();
@@ -3022,10 +3034,13 @@ public class MessageParser extends AbstractParser
         if (fillRoom) stored.setRoomStanzaId(roomId);
         if (resident != null && resident != stored) {
             synchronized (resident) {
-                if (fillArchive && Strings.isNullOrEmpty(resident.getServerMsgId())) {
-                    resident.setServerMsgId(replay.getServerMsgId());
+                try (var hold = ContentPersistenceDiagnostics.begin(
+                        ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, resident)) {
+                    if (fillArchive && Strings.isNullOrEmpty(resident.getServerMsgId())) {
+                        resident.setServerMsgId(replay.getServerMsgId());
+                    }
+                    if (fillRoom && Strings.isNullOrEmpty(resident.getRoomStanzaId())) resident.setRoomStanzaId(roomId);
                 }
-                if (fillRoom && Strings.isNullOrEmpty(resident.getRoomStanzaId())) resident.setRoomStanzaId(roomId);
             }
         }
         return true;

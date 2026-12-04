@@ -29,7 +29,8 @@ public final class ContentPersistenceDiagnostics {
         SCS_RECOVERY_SCAN, SCS_RECOVER_PUBLICATION, SCS_RECOVER_ORIGINAL, SCS_STORE_RECOVERY,
         DB_WRITABLE, DB_READABLE, DB_POST_KEY, DB_CONFIGURE, DB_CREATE, DB_UPGRADE, DB_OPEN,
         DB_TX_BEGIN, DB_TX_BODY, DB_TX_END,
-        SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD, SEARCH_REPAIR_TX_BODY, SEARCH_REPAIR_TX_END
+        SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD, SEARCH_REPAIR_TX_BODY, SEARCH_REPAIR_TX_END,
+        MESSAGE_MONITOR_WAIT, MESSAGE_MONITOR_HOLD
     }
 
     private static final long SLOW_MS = 1_000;
@@ -446,7 +447,8 @@ public final class ContentPersistenceDiagnostics {
 
     private static Site observedSite(Stage stage, Thread.State state, StackTraceElement[] frames) {
         if (state == Thread.State.BLOCKED && switch (stage) {
-            case REPOSITORY_WAIT, COORDINATOR_WAIT, ATTRIBUTES_WAIT, SERVICE_INIT_WAIT -> true;
+            case REPOSITORY_WAIT, COORDINATOR_WAIT, ATTRIBUTES_WAIT, SERVICE_INIT_WAIT,
+                    MESSAGE_MONITOR_WAIT -> true;
             default -> false;
         }) return Site.JAVA_MONITOR;
         boolean helperEntry = false;
@@ -465,7 +467,7 @@ public final class ContentPersistenceDiagnostics {
     private static boolean isHold(Stage stage) {
         return switch (stage) {
             case REPOSITORY_HOLD, COORDINATOR_HOLD, ATTRIBUTES_HOLD, SERVICE_INIT_HOLD,
-                    DB_CONFIGURE, DB_CREATE, DB_UPGRADE, DB_OPEN -> true;
+                    DB_CONFIGURE, DB_CREATE, DB_UPGRADE, DB_OPEN, MESSAGE_MONITOR_HOLD -> true;
             default -> false;
         };
     }

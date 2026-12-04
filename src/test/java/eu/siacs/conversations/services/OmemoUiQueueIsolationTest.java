@@ -82,6 +82,7 @@ public class OmemoUiQueueIsolationTest {
             var resolver=crypto.getUiTrustResolver();Object lease=new Object();assertEquals(OmemoTrustUiResolver.Status.PENDING,resolver.request("peer@example.test",lease,false).status);await(entered);
             AtomicInteger main=new AtomicInteger();new Handler(Looper.getMainLooper()).post(main::incrementAndGet);ShadowLooper.idleMainLooper();assertEquals(1,main.get());
             Conversation protectedChat=new Conversation("scs",account,Jid.of("scs@example.test"),Conversation.MODE_SINGLE, null);
+            service.getConversations().add(protectedChat);
             Message missing=new Message(protectedChat,"",Message.ENCRYPTION_AXOLOTL);missing.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);protectedChat.add(missing);
             assertTrue(SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(service));
             service.scheduleProtectedTextRehydrateForConversation(protectedChat);

@@ -10,6 +10,8 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
+import eu.siacs.conversations.entities.media.MediaCaptionPresentation;
+import eu.siacs.conversations.entities.media.MediaCaptionResolver;
 import eu.siacs.conversations.ui.adapter.MediaAlbumSource;
 import eu.siacs.conversations.xml.Element;
 import eu.siacs.conversations.xml.Namespace;
@@ -20,6 +22,67 @@ import org.junit.Test;
 public class MediaGalleryPresentationTest {
 
     private static final Jid ALICE = Jid.of("alice@example.test");
+
+    @Test
+    public void mucPresentationsNeverReadMessageBodiesOrMediaMetadata() {
+        final Conversation room = conversation("muc-no-relation-scan");
+        room.setMode(Conversation.MODE_MULTI);
+        final Message message = new Message(room, "protected text", Message.ENCRYPTION_NONE,
+                Message.STATUS_RECEIVED) {
+            @Override
+            public synchronized String getBody() {
+                throw new AssertionError("MUC relation presentation read the body");
+            }
+
+            @Override
+            public synchronized boolean treatAsDownloadable() {
+                throw new AssertionError("MUC relation presentation read downloadable metadata");
+            }
+
+            @Override
+            public synchronized String getMimeType() {
+                throw new AssertionError("MUC relation presentation read MIME metadata");
+            }
+        };
+        final List<Message> snapshot = List.of(message);
+        final MediaGalleryPresentation gallery = MediaGalleryPresentation.forSnapshot(room, 1, snapshot);
+        final MediaCaptionPresentation captions = MediaCaptionPresentation.forSnapshot(room, snapshot);
+        assertTrue(gallery.matchesSnapshot(room, snapshot));
+        assertTrue(captions.matchesSnapshot(room, snapshot));
+        assertTrue(gallery.getAlbum(message).isEmpty());
+        assertNull(gallery.getCaption(message));
+        assertNull(captions.getCaption(message));
+        assertFalse(captions.isCaptionChild(message));
+        assertNull(MediaCaptionResolver.resolveAnchor(message, snapshot));
+        assertFalse(gallery.matchesSnapshot(room, List.of()));
+        assertFalse(captions.matchesSnapshot(room, List.of()));
+    }
+
+    @Test
+    public void switchingToMucInvalidatesExistingDirectRelations() {
+        final Conversation conversation = conversation("mode-change");
+        final Message anchor = media(conversation, "anchor", 100);
+        final Message child = media(conversation, "child", 200);
+        final Message caption = text(conversation, "caption", ALICE, 300);
+        attach(child, "anchor");
+        attach(caption, "anchor");
+        add(conversation, anchor, child, caption);
+        final List<Message> snapshot = List.of(anchor, child, caption);
+        final MediaGalleryPresentation gallery = MediaGalleryPresentation.forSnapshot(conversation, 1, snapshot);
+        final MediaCaptionPresentation captions = MediaCaptionPresentation.forSnapshot(conversation, snapshot);
+        assertTrue(gallery.hasAlbum(anchor));
+        assertSame(caption, captions.getCaption(anchor));
+        conversation.setMode(Conversation.MODE_MULTI);
+        assertFalse(gallery.matchesSnapshot(conversation, snapshot));
+        assertFalse(captions.matchesSnapshot(conversation, snapshot));
+        final MediaGalleryPresentation mucGallery = MediaGalleryPresentation.forSnapshot(conversation, 2, snapshot);
+        final MediaCaptionPresentation mucCaptions = MediaCaptionPresentation.forSnapshot(conversation, snapshot);
+        assertFalse(mucGallery.hasAlbum(anchor));
+        assertNull(mucCaptions.getCaption(anchor));
+        conversation.setMode(Conversation.MODE_SINGLE);
+        assertFalse(mucGallery.matchesSnapshot(conversation, snapshot));
+        assertFalse(mucCaptions.matchesSnapshot(conversation, snapshot));
+    }
 
     @Test
     public void validAnchorAndChildrenProduceOneAlbumForEveryMember() {

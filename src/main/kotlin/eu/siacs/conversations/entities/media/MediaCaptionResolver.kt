@@ -84,13 +84,13 @@ object MediaCaptionResolver {
         directConversation(message) != null && isAttachableMedia(message) && !hasAttachmentPayload(message)
 
     private fun isCaptionCandidate(message: Message): Boolean {
-        if (!message.isTypeText() ||
+        if (directConversation(message) == null ||
+            !message.isTypeText() ||
             message.isFileOrImage() ||
             message.treatAsDownloadable() ||
             message.isOOb() ||
             message.isGeoUri() ||
-            message.getReplyOrReaction() != null ||
-            directConversation(message) == null) {
+            message.getReplyOrReaction() != null) {
             return false
         }
         // The attach-to relation is transport metadata and must stay stable while protected

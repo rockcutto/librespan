@@ -189,7 +189,8 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     @Nullable private String moderatedBy;
     private long moderatedAt;
     private boolean moderationRetired;
-    private boolean retracted;
+    // The presentation policy may conservatively observe retirement before its scrub finishes.
+    private volatile boolean retracted;
     private boolean retractionRetired;
     private final Conversational conversation;
     protected Transferable transferable = null;
@@ -776,6 +777,15 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public synchronized boolean isRetracted() {
+        return retracted;
+    }
+
+    /**
+     * Non-blocking, one-way hint for the timeline's defer-while-reading policy only.
+     * True may be visible while markRetracted() is still scrubbing under this monitor.
+     * Never use this hint to authorize content access, persistence or publication.
+     */
+    public final boolean isRetractedForTimelinePolicy() {
         return retracted;
     }
 

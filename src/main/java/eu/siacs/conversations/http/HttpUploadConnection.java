@@ -26,12 +26,14 @@ import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.entities.Transferable;
 import eu.siacs.conversations.persistance.FileBackend;
 import eu.siacs.conversations.services.AbstractConnectionManager;
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.storage.secure.SecureContentStore;
 import eu.siacs.conversations.storage.secure.SecureContentTransferGateway;
 import eu.siacs.conversations.storage.secure.SecureMediaPerfTrace;
 import eu.siacs.conversations.storage.secure.SecureMessageMediaFileParamsUpdater;
 import eu.siacs.conversations.storage.secure.SecureOutgoingLegacyMediaRetirement;
+import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 import eu.siacs.conversations.utils.CryptoHelper;
 import okhttp3.Call;
 import okhttp3.Callback;
@@ -650,17 +652,26 @@ public class HttpUploadConnection implements Transferable, AbstractConnectionMan
                 // Retirement clears the resident body under the same Message monitor. Do not
                 // reintroduce content if it races metadata enrichment.
                 synchronized (message) {
-                    if (message.isModerated() || message.isRetracted() || message.isDeleted()) {
-                        throw new UploadPersistenceException();
-                    }
-                    if (secureContentUploadDescriptor != null) {
-                        final Conversations application =
-                                (Conversations) mXmppConnectionService.getApplication();
-                        new SecureMessageMediaFileParamsUpdater(mXmppConnectionService,
-                                application.getSecureContentStoreProvider().get())
-                                .update(message, remoteUrl);
-                    } else {
-                        mXmppConnectionService.getFileBackend().updateFileParams(message, remoteUrl);
+                    final var monitorHold = ContentPersistenceDiagnostics.begin(
+                            ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, message);
+                    final long metadataHold = UiPerformanceDiagnostics.begin(
+                            UiPerformanceDiagnostics.MESSAGE_UPLOAD_METADATA_HOLD);
+                    try {
+                        if (message.isModerated() || message.isRetracted() || message.isDeleted()) {
+                            throw new UploadPersistenceException();
+                        }
+                        if (secureContentUploadDescriptor != null) {
+                            final Conversations application =
+                                    (Conversations) mXmppConnectionService.getApplication();
+                            new SecureMessageMediaFileParamsUpdater(mXmppConnectionService,
+                                    application.getSecureContentStoreProvider().get())
+                                    .update(message, remoteUrl);
+                        } else {
+                            mXmppConnectionService.getFileBackend().updateFileParams(message, remoteUrl);
+                        }
+                    } finally {
+                        UiPerformanceDiagnostics.end(metadataHold);
+                        ContentPersistenceDiagnostics.end(monitorHold);
                     }
                 }
                 final boolean stored;

@@ -51,16 +51,14 @@ public final class MediaGalleryPresentation {
             final Conversation conversation, final long revision, final List<Message> snapshot) {
         final List<Message> messages =
                 Collections.unmodifiableList(new ArrayList<>(snapshot));
-        final List<String> relationStates = relationStates(messages);
-        final Map<Message, List<Message>> albums = new IdentityHashMap<>();
+        // XEP-0367 album resolution is direct-chat only. Do not read protected
+        // bodies, MIME metadata or other Message monitors for an empty MUC result.
         if (conversation.getMode() != Conversational.MODE_SINGLE) {
             return new MediaGalleryPresentation(
-                    conversation,
-                    revision,
-                    messages,
-                    relationStates,
-                    Collections.unmodifiableMap(albums));
+                    conversation, revision, messages, Collections.emptyList(), Collections.emptyMap());
         }
+        final List<String> relationStates = relationStates(messages);
+        final Map<Message, List<Message>> albums = new IdentityHashMap<>();
         final Map<Message, List<Message>> childrenByAnchor = new IdentityHashMap<>();
 
         for (final Message candidate : messages) {
@@ -116,7 +114,9 @@ public final class MediaGalleryPresentation {
      */
     @Nullable
     public Message getCaption(@Nullable final Message anchor) {
-        return MediaCaptionResolver.getCaption(anchor, snapshot);
+        return conversation.getMode() == Conversational.MODE_SINGLE
+                ? MediaCaptionResolver.getCaption(anchor, snapshot)
+                : null;
     }
 
     /** Returns false after the owner replaces or invalidates the conversation presentation state. */
@@ -129,7 +129,9 @@ public final class MediaGalleryPresentation {
             final Conversation conversation, final List<Message> snapshot) {
         return this.conversation == conversation
                 && this.snapshot.equals(snapshot)
-                && this.relationStates.equals(relationStates(snapshot));
+                && (conversation.getMode() == Conversational.MODE_SINGLE
+                        ? this.relationStates.equals(relationStates(snapshot))
+                        : this.relationStates.isEmpty());
     }
 
     /**
