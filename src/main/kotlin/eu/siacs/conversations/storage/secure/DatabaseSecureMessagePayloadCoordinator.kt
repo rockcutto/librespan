@@ -40,6 +40,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     private val store: SecureContentStore,
     private val databaseBackend: DatabaseBackend,
     private val searchCoordinator: SecureMessageSearchCoordinator? = null,
+    private val onInitialSearchIndexDeferred: Runnable? = null,
 ) : SecureMessagePayloadCoordinator {
 
     // Separate from locks used by the public read/cache and privacy paths.
@@ -935,9 +936,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 val reference = SecureMessagePayloadReference(
                     journal.accountUuid, journal.messageUuid, journal.contentId, journal.namespace,
                 )
-                indexPublishedPlaintext(reference, expected)
+                val deferred = shouldDeferInitialSearchIndex(journal, trackedText = true)
+                if (deferred) decodeIndexPlaintext(expected) else indexPublishedPlaintext(reference, expected)
                 check(promoteOutgoingTextModeIfTracked(journal))
                 retirePublicationEvidence(journal)
+                if (deferred) notifyInitialSearchIndexDeferred()
             } catch (_: Exception) {
                 return Reason.SCS_JOURNAL_FINALIZE
             }
@@ -1185,7 +1188,16 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             )
         }
         if (publication.hasEditIntent) requireEditAccess(generation)
-        indexCommittedPayload(newReference)
+        val deferred = shouldDeferInitialSearchIndex(publication, trackedText = true) &&
+            databaseBackend.getSecureMessagePayloadMode(publication.accountUuid, publication.messageUuid)
+                .let { it == SecureMessagePayloadMode.PENDING || it == SecureMessagePayloadMode.PROTECTED } &&
+            databaseBackend.isTextMessageForAccount(publication.accountUuid, publication.messageUuid)
+        if (deferred) {
+            // Recovery must still read and terminally verify the committed payload, including UTF-8.
+            withVerifiedIndexPlaintext(newReference, null) { bytes -> decodeIndexPlaintext(bytes) }
+        } else {
+            indexCommittedPayload(newReference)
+        }
         check(promoteOutgoingTextModeIfTracked(publication))
         if (previous != null && publication.hasEditIntent && store is RuntimeSecureContentStore) {
             retireTypedObject(store, publication, previous.contentId)
@@ -1204,6 +1216,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             }
         }
         retirePublicationEvidence(publication)
+        if (deferred) notifyInitialSearchIndexDeferred()
     }
 
     private fun retirePublicationEvidence(publication: SecureMessagePayloadPublicationRecord) {
@@ -1491,6 +1504,26 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
+    /** Only first, classified text publications can be reconstructed by the missing-index scan. */
+    private fun shouldDeferInitialSearchIndex(
+        publication: SecureMessagePayloadPublicationRecord,
+        trackedText: Boolean,
+    ): Boolean = Config.SCS_ASYNC_INITIAL_SEARCH_INDEX && searchCoordinator != null && trackedText &&
+        !publication.hasEditIntent && publication.previousContentId == null &&
+        !publication.publicationId.startsWith("incoming-muc/")
+
+    /** Called only after classification and publication evidence are durably finalized. */
+    private fun notifyInitialSearchIndexDeferred() {
+        SearchDiagnostics.searchCount(SearchStage.INITIAL_DEFERRED, 1)
+        try {
+            // Signal only: the worker discovers exact missing references in SQL, not in this callback.
+            onInitialSearchIndexDeferred?.run()
+        } catch (_: RuntimeException) {
+            // A lost wake cannot invalidate a committed message. Startup/periodic scans recover debt.
+            SearchDiagnostics.searchCount(SearchStage.INITIAL_WAKE_FAILED, 1)
+        }
+    }
+
     /** Exceptional recovery path: runtime plaintext is unavailable after process death. */
     private fun indexCommittedPayload(reference: SecureMessagePayloadReference) {
         if (searchCoordinator == null) return
@@ -1704,7 +1737,16 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 ) {
                     "Unable to record secure message payload relation"
                 }
-                if (indexPlaintextUtf8 == null) {
+                val deferred = shouldDeferInitialSearchIndex(publication, outgoingTextModeTracked)
+                if (deferred) {
+                    // Preserve existing input validation and the no-buffer path's terminal verification.
+                    // The repository's post-publication read/verification remains unchanged.
+                    if (indexPlaintextUtf8 == null) {
+                        withVerifiedIndexPlaintext(reference, null) { bytes -> decodeIndexPlaintext(bytes) }
+                    } else {
+                        decodeIndexPlaintext(indexPlaintextUtf8)
+                    }
+                } else if (indexPlaintextUtf8 == null) {
                     indexCommittedPayload(reference)
                 } else {
                     indexPublishedPlaintext(reference, indexPlaintextUtf8)
@@ -1734,6 +1776,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     "Unable to retire secure message publication evidence"
                 }
                 terminal = true
+                if (deferred) notifyInitialSearchIndexDeferred()
                 return reference
             } catch (error: Exception) {
                 terminal = true

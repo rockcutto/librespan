@@ -144,6 +144,8 @@ public final class Config {
      */
     public static final boolean SECURE_CONTENT_MEDIA_ROLLOUT = true;
     public static final boolean SECURE_MESSAGE_PAYLOAD_ROLLOUT = true;
+    // P1.2: first protected text publication leaves durable search debt for the existing worker.
+    public static final boolean SCS_ASYNC_INITIAL_SEARCH_INDEX = true;
     // Enable only in a test build until process-death and privacy acceptance on device.
     public static final boolean SCS_OWN_MUC_EDIT_WRITER = false;
 
