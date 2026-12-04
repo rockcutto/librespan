@@ -28,7 +28,8 @@ public final class ContentPersistenceDiagnostics {
         SCS_PREPARE_COMMIT, SCS_STORE_COMMIT, SCS_PUBLICATION, SCS_VERIFY,
         SCS_RECOVERY_SCAN, SCS_RECOVER_PUBLICATION, SCS_RECOVER_ORIGINAL, SCS_STORE_RECOVERY,
         DB_WRITABLE, DB_READABLE, DB_POST_KEY, DB_CONFIGURE, DB_CREATE, DB_UPGRADE, DB_OPEN,
-        DB_TX_BEGIN, DB_TX_BODY, DB_TX_END
+        DB_TX_BEGIN, DB_TX_BODY, DB_TX_END,
+        SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD, SEARCH_REPAIR_TX_BODY, SEARCH_REPAIR_TX_END
     }
 
     private static final long SLOW_MS = 1_000;
@@ -48,7 +49,8 @@ public final class ContentPersistenceDiagnostics {
         SCS_PUBLISH_TOTAL, SCS_VERIFY_TOTAL,
         REPAIR_SELECTED, REPAIR_WRITTEN, REPAIR_REJECTED, REPAIR_FAILED,
         REPAIR_COMMIT_ADMITTED, REPAIR_COMMIT_OBSERVED_REVOKED,
-        INITIAL_DEFERRED, INITIAL_WAKE_FAILED
+        INITIAL_DEFERRED, INITIAL_WAKE_FAILED,
+        SQL_REPAIR_TX_BEGIN, SQL_REPAIR_TX_BODY, SQL_REPAIR_TX_END
     }
 
     private static final class SearchState {
@@ -80,6 +82,39 @@ public final class ContentPersistenceDiagnostics {
         if (BuildConfig.DEBUG && count > 0) SearchState.counts.addAndGet(stage.ordinal(), count);
     }
 
+    private record DatabaseConfiguration(boolean walRequested, boolean walApi, String journalMode,
+                                         int poolLimit, long foreignKeys, long secureDelete,
+                                         long synchronous) {}
+
+    public static void recordDatabaseConfiguration(boolean walRequested, boolean walApi,
+            String mode, int poolLimit, long foreignKeys, long secureDelete, long synchronous) {
+        if (!BuildConfig.DEBUG) return;
+        // Accept only fixed journal labels; never export arbitrary database-returned text.
+        final String journalMode = switch (mode == null ? "" : mode.toLowerCase(java.util.Locale.ROOT)) {
+            case "wal" -> "wal";
+            case "delete" -> "delete";
+            case "truncate" -> "truncate";
+            case "persist" -> "persist";
+            case "memory" -> "memory";
+            case "off" -> "off";
+            default -> "unknown";
+        };
+        State.databaseConfiguration = new DatabaseConfiguration(walRequested, walApi, journalMode,
+                poolLimit, foreignKeys, secureDelete, synchronous);
+    }
+
+    private static void appendDatabaseConfiguration(StringBuilder out) {
+        final var config = State.databaseConfiguration;
+        if (config == null) return;
+        out.append("SQLCIPHER_CONFIG wal_requested=").append(config.walRequested)
+                .append(" wal_api=").append(config.walApi)
+                .append(" journal_mode=").append(config.journalMode)
+                .append(" pool_limit=").append(config.poolLimit)
+                .append(" foreign_keys=").append(config.foreignKeys)
+                .append(" secure_delete=").append(config.secureDelete)
+                .append(" synchronous=").append(config.synchronous).append('\n');
+    }
+
     private static void appendSearchReport(StringBuilder out) {
         out.append("Secure search cost (process lifetime; non-transactional; ns)\n");
         for (final SearchStage stage : SearchStage.values()) {
@@ -106,6 +141,10 @@ public final class ContentPersistenceDiagnostics {
         static final AtomicReferenceArray<Ticket> pending = new AtomicReferenceArray<>(48);
         static final AtomicReferenceArray<Finished> history = new AtomicReferenceArray<>(48);
         static final AtomicReferenceArray<Finished> critical = new AtomicReferenceArray<>(24);
+        // Independent, bounded context for transactions shorter than the slow-span threshold.
+        static final AtomicLong sqlTransactions = new AtomicLong();
+        static final AtomicReferenceArray<Finished> sqlHistory = new AtomicReferenceArray<>(64);
+        static volatile DatabaseConfiguration databaseConfiguration;
     }
 
     public static Span begin(Stage stage) {
@@ -182,6 +221,16 @@ public final class ContentPersistenceDiagnostics {
                 final long endUptime = SystemClock.uptimeMillis();
                 final long late = ticket == null ? 0 : elapsed - ticket.elapsed - ticket.delay;
                 final long duration = endElapsed - elapsed;
+                if (duration >= 50 && isSqlTransactionContext(stage)) {
+                    final long index = State.sqlTransactions.getAndIncrement();
+                    final var record = new Finished(index, endElapsed,
+                            "sql_tx_context op=" + id + " stage=" + stage + " thread=" + thread
+                                    + " parent=" + (parent == null ? 0 : parent.id)
+                                    + " start_elapsed_ms=" + elapsed + " end_elapsed_ms=" + endElapsed
+                                    + " elapsed_ms=" + duration);
+                    State.sqlHistory.accumulateAndGet((int) (index % State.sqlHistory.length()), record,
+                            (previous, next) -> previous == null || previous.index < next.index ? next : previous);
+                }
                 if (duration >= SLOW_MS || late >= LATE_MS) {
                     final boolean critical = duration >= CRITICAL_MS || late >= CRITICAL_MS;
                     final var ring = critical ? State.critical : State.history;
@@ -219,7 +268,12 @@ public final class ContentPersistenceDiagnostics {
             if (observed != null) {
                 out.append(" sample_elapsed_ms=").append(observed.elapsed).append(" state=").append(observed.state)
                         .append(" observed_site=").append(observed.site)
-                        .append(" observed_holder_thread=").append(observed.holder).append(" stack=").append(observed.stack);
+                        .append(" observed_holder_thread=").append(observed.holder);
+                if (observed.site == Site.SQLCIPHER_POOL) {
+                    // Candidate stages overlap the sample; SQLCipher connection ownership is not proven.
+                    out.append(" sql_tx_candidates=").append(observed.sqlCandidates);
+                }
+                out.append(" stack=").append(observed.stack);
             }
             return out.toString();
         }
@@ -229,6 +283,8 @@ public final class ContentPersistenceDiagnostics {
             return switch (stage) {
                 case XMPP_INBOUND, MAM_RESULT -> "XMPP_READER";
                 case MAM_CHECKPOINT -> "DB_WRITER";
+                case SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD, SEARCH_REPAIR_TX_BODY,
+                        SEARCH_REPAIR_TX_END -> "SECURE_SEARCH_REPAIR";
                 case SERVICE_TIMER, SERVICE_ACCOUNT_STATE, SERVICE_NETWORK_RECOVERY, SERVICE_SM_TIMEOUT,
                         SERVICE_CONNECT_TIMEOUT, SERVICE_VISIBLE_TEXT_RETRY, SERVICE_MUC_PREFLIGHT,
                         SERVICE_OWN_EDIT_RETRY, SERVICE_PUSH_RECONNECT, MAM_DEADLINE, MAM_WRITE_DEADLINE,
@@ -325,8 +381,27 @@ public final class ContentPersistenceDiagnostics {
 
     private enum Site { JAVA_MONITOR, SQLCIPHER_HELPER, SQLCIPHER_POOL, OTHER }
 
-    private record Sample(long elapsed, Thread.State state, Site site, long holder, String stack) {}
+    private record Sample(long elapsed, Thread.State state, Site site, long holder,
+                          String sqlCandidates, String stack) {}
     private record Finished(long index, long elapsed, String line) {}
+
+    private static boolean isSqlTransactionContext(Stage stage) {
+        return stage == Stage.DB_TX_BODY || stage == Stage.DB_TX_END
+                || stage == Stage.SEARCH_REPAIR_TX_HOLD;
+    }
+
+    private static String sqlTransactionCandidates(ArrayList<Span> spans, Span waiter) {
+        final var result = new StringBuilder();
+        int count = 0;
+        for (final var candidate : spans) {
+            if (candidate.worker == waiter.worker || !isSqlTransactionContext(candidate.stage)
+                    || State.active.get(candidate.slot) != candidate) continue;
+            if (count++ == 6) { result.append(",more"); break; }
+            if (result.length() > 0) result.append(',');
+            result.append(candidate.thread).append(':').append(candidate.id).append(':').append(candidate.stage);
+        }
+        return result.length() == 0 ? "none" : result.toString();
+    }
 
     private static void sample() {
         try {
@@ -359,7 +434,9 @@ public final class ContentPersistenceDiagnostics {
                         }
                     }
                 }
-                span.sample = new Sample(now, state, site, holder, symbols(frames));
+                final String sqlCandidates = site == Site.SQLCIPHER_POOL
+                        ? sqlTransactionCandidates(spans, span) : "none";
+                span.sample = new Sample(now, state, site, holder, sqlCandidates, symbols(frames));
                 sampled++;
             }
         } catch (RuntimeException | LinkageError unavailable) {
@@ -438,6 +515,7 @@ public final class ContentPersistenceDiagnostics {
                 .append(" completed_overwritten=").append(Math.max(0, State.completed.get() - State.history.length()))
                 .append(" critical_overwritten=").append(Math.max(0, State.criticalCompleted.get() - State.critical.length()))
                 .append('\n');
+        appendDatabaseConfiguration(out);
         appendSearchReport(out);
         pruneCancelledTickets();
         for (final var ticket : snapshot(State.pending)) {
@@ -460,6 +538,12 @@ public final class ContentPersistenceDiagnostics {
         final var completed = snapshot(State.history);
         completed.sort(Comparator.comparingLong(Finished::elapsed).reversed());
         for (final var record : completed) if (!appendLine(out, record.line)) omitted++;
+        out.append("SQLCipher transaction context coverage=selected_background_operations overlap_is_not_ownership=true")
+                .append(" overwritten=").append(Math.max(0, State.sqlTransactions.get() - State.sqlHistory.length()))
+                .append('\n');
+        final var transactions = snapshot(State.sqlHistory);
+        transactions.sort(Comparator.comparingLong(Finished::elapsed).reversed());
+        for (final var record : transactions) if (!appendLine(out, record.line)) omitted++;
         return out.append("export_omitted=").append(omitted).append('\n').toString();
     }
 

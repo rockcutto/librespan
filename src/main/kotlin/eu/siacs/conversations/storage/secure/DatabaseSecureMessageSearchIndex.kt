@@ -6,6 +6,7 @@ import eu.siacs.conversations.entities.Message
 import eu.siacs.conversations.persistance.DatabaseBackend
 import eu.siacs.conversations.services.ContentPersistenceDiagnostics as SearchDiagnostics
 import eu.siacs.conversations.services.ContentPersistenceDiagnostics.SearchStage
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage
 import java.io.IOException
 import java.util.function.BooleanSupplier
 
@@ -170,33 +171,58 @@ class DatabaseSecureMessageSearchIndex(
         val started = SearchDiagnostics.searchStart()
         try {
             val database = databaseBackend.writableDatabase
-            database.beginTransaction()
+            measuredRepairSql(SearchStage.SQL_REPAIR_TX_BEGIN, Stage.SEARCH_REPAIR_TX_BEGIN) {
+                // In WAL, keep the single writer transaction atomic while allowing concurrent readers.
+                // Preserve the legacy transaction mode if WAL is disabled or unavailable.
+                if (database.isWriteAheadLoggingEnabled) database.beginTransactionNonExclusive()
+                else database.beginTransaction()
+            }
+            val hold = SearchDiagnostics.begin(Stage.SEARCH_REPAIR_TX_HOLD)
             try {
-                checkSearchRepairAdmission(admission)
-                val eligible = database.rawQuery(
-                    "SELECT 1 " + unindexedProtectedRowsSql() +
-                        " AND reference.message_uuid=? AND reference.content_id=?" +
-                        " AND message.${Message.CONVERSATION}=? LIMIT 1",
-                    unindexedArgs(reference.accountUuid) +
-                        arrayOf(reference.messageUuid, reference.contentId, conversationUuid),
-                ).use { it.moveToFirst() }
-                if (!eligible) return false
-                insertTokens(database, reference.accountUuid, conversationUuid,
-                    reference.messageUuid, tokens, admission)
-                // No plaintext, Store access or HMAC remains. Order the final commit admission
-                // against privacy invalidation without holding the crypto monitor over SQL I/O.
-                checkSearchRepairAdmission(admission)
-                if (!commitAdmission.asBoolean) {
-                    throw java.util.concurrent.CancellationException("Secure search commit admission closed")
+                return measuredRepairSql(SearchStage.SQL_REPAIR_TX_BODY, Stage.SEARCH_REPAIR_TX_BODY) {
+                    checkSearchRepairAdmission(admission)
+                    val eligible = database.rawQuery(
+                        "SELECT 1 " + unindexedProtectedRowsSql() +
+                            " AND reference.message_uuid=? AND reference.content_id=?" +
+                            " AND message.${Message.CONVERSATION}=? LIMIT 1",
+                        unindexedArgs(reference.accountUuid) +
+                            arrayOf(reference.messageUuid, reference.contentId, conversationUuid),
+                    ).use { it.moveToFirst() }
+                    if (!eligible) return@measuredRepairSql false
+                    insertTokens(database, reference.accountUuid, conversationUuid,
+                        reference.messageUuid, tokens, admission)
+                    // No plaintext, Store access or HMAC remains. Order the final commit admission
+                    // against privacy invalidation without holding the crypto monitor over SQL I/O.
+                    checkSearchRepairAdmission(admission)
+                    if (!commitAdmission.asBoolean) {
+                        throw java.util.concurrent.CancellationException("Secure search commit admission closed")
+                    }
+                    database.setTransactionSuccessful()
+                    SearchDiagnostics.searchCount(SearchStage.REPAIR_COMMIT_ADMITTED, 1)
+                    true
                 }
-                database.setTransactionSuccessful()
-                SearchDiagnostics.searchCount(SearchStage.REPAIR_COMMIT_ADMITTED, 1)
-                return true
             } finally {
-                database.endTransaction()
+                try {
+                    measuredRepairSql(SearchStage.SQL_REPAIR_TX_END, Stage.SEARCH_REPAIR_TX_END) {
+                        database.endTransaction()
+                    }
+                } finally {
+                    SearchDiagnostics.end(hold)
+                }
             }
         } finally {
             SearchDiagnostics.searchEnd(SearchStage.SQL_REPAIR, started)
+        }
+    }
+
+    private inline fun <T> measuredRepairSql(metric: SearchStage, stage: Stage, action: () -> T): T {
+        val started = SearchDiagnostics.searchStart()
+        val span = SearchDiagnostics.begin(stage)
+        try {
+            return action()
+        } finally {
+            SearchDiagnostics.end(span)
+            SearchDiagnostics.searchEnd(metric, started)
         }
     }
 

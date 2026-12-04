@@ -105,6 +105,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     private final Context applicationContext;
     private final boolean managedEditWrites;
+    private final boolean walRequested;
     private final CopyOnWriteArrayList<AttachmentChangeListener> attachmentChangeListeners =
             new CopyOnWriteArrayList<>();
 
@@ -664,8 +665,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         @Override
         public void postKey(SQLiteConnection connection) {
             try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_POST_KEY)) {
-                connection.executeRaw("PRAGMA journal_mode = WAL;", null, null);
-                connection.executeRaw("PRAGMA synchronous = NORMAL;", null, null);
+                // The driver applies journal/sync modes after this hook. secure_delete is
+                // connection-local: execute and verify it on every keyed connection.
+                if (connection.executeForLong("PRAGMA secure_delete=ON", null, null) != 1L) {
+                    throw new IllegalStateException("SQLCipher secure_delete unavailable");
+                }
             }
         }
     };
@@ -676,9 +680,15 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     // Only isolated integration fixtures opt in until all producers have compatible admission.
     DatabaseBackendImpl(Context context, String password, boolean managedEditWrites) {
-        super(context, DATABASE_NAME, password.getBytes(StandardCharsets.UTF_8), null, DATABASE_VERSION, 0, null, hook, false);
+        this(context, password, managedEditWrites, Config.SQLCIPHER_WAL_CONNECTION_POOL);
+    }
+
+    // Isolated database tests can exercise the rollback configuration without changing a build flag.
+    DatabaseBackendImpl(Context context, String password, boolean managedEditWrites, boolean walRequested) {
+        super(context, DATABASE_NAME, password.getBytes(StandardCharsets.UTF_8), null, DATABASE_VERSION, 0, null, hook, walRequested);
         this.applicationContext = context.getApplicationContext();
         this.managedEditWrites = managedEditWrites;
+        this.walRequested = walRequested;
     }
 
     private static ContentValues createFingerprintStatusContentValues(
@@ -721,14 +731,48 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public void onOpen(SQLiteDatabase db) {
         try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_OPEN, this)) {
             super.onOpen(db);
+            // No SQL, file paths, keys or account data enter the exported diagnostic record.
+            if (eu.siacs.conversations.BuildConfig.DEBUG) {
+                try {
+                    ContentPersistenceDiagnostics.recordDatabaseConfiguration(walRequested,
+                            db.isWriteAheadLoggingEnabled(), readJournalMode(db),
+                            db.isWriteAheadLoggingEnabled()
+                                    ? net.zetetic.database.sqlcipher.SQLiteGlobal.getWALConnectionPoolSize() : 1,
+                            readPragmaLong(db, "PRAGMA foreign_keys"),
+                            readPragmaLong(db, "PRAGMA secure_delete"),
+                            readPragmaLong(db, "PRAGMA synchronous"));
+                } catch (RuntimeException unavailable) {
+                    // Diagnostics must not prevent opening a valid encrypted database.
+                    ContentPersistenceDiagnostics.recordDatabaseConfiguration(walRequested,
+                            db.isWriteAheadLoggingEnabled(), "unknown", -1, -1, -1, -1);
+                }
+            }
         }
     }
 
     @Override
     public void onConfigure(SQLiteDatabase db) {
         try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_CONFIGURE, this)) {
-            db.execSQL("PRAGMA foreign_keys=ON");
-            db.rawQuery("PRAGMA secure_delete=ON", null).close();
+            // This API updates the pool configuration for current and future connections.
+            db.setForeignKeyConstraintsEnabled(true);
+            if (db.isWriteAheadLoggingEnabled() && !"wal".equalsIgnoreCase(readJournalMode(db))) {
+                // An unavailable WAL mode is an optimization failure, not a reason to run
+                // multiple connections with an incompatible journal. Fall back before publication.
+                db.disableWriteAheadLogging();
+                Log.w(Config.LOGTAG, "SQLCipher WAL unavailable; using single-connection pool");
+            }
+        }
+    }
+
+    private static String readJournalMode(SQLiteDatabase db) {
+        try (final Cursor cursor = db.rawQuery("PRAGMA journal_mode", null)) {
+            return cursor.moveToFirst() ? cursor.getString(0) : "unknown";
+        }
+    }
+
+    private static long readPragmaLong(SQLiteDatabase db, String fixedPragma) {
+        try (final Cursor cursor = db.rawQuery(fixedPragma, null)) {
+            return cursor.moveToFirst() ? cursor.getLong(0) : -1L;
         }
     }
 
@@ -1386,9 +1430,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
         if (oldVersion < 46 && newVersion >= 46) {
             final long start = SystemClock.elapsedRealtime();
-            db.rawQuery("PRAGMA secure_delete = FALSE", null).close();
+            // Keep the connection's secure_delete policy enabled during legacy migration too.
             db.execSQL("update " + Message.TABLENAME + " set " + Message.EDITED + "IS NULL");
-            db.rawQuery("PRAGMA secure_delete=ON", null).close();
             final long diff = SystemClock.elapsedRealtime() - start;
             Log.d(Config.LOGTAG, "deleted old edit information in " + diff + "ms");
         }
