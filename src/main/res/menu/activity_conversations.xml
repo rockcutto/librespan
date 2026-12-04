@@ -4,7 +4,7 @@
     <item
         android:id="@+id/action_search"
         android:icon="@drawable/ic_search_24dp"
-        app:iconTint="?attr/colorPrimary"
+        app:iconTint="?attr/neoColorHeaderForeground"
         android:orderInCategory="5"
         android:title="@string/search_conversations_hint"
         app:actionLayout="@layout/actionview_conversation_search"
@@ -13,7 +13,7 @@
     <item
         android:id="@+id/action_settings"
         android:icon="@drawable/ic_settings_24dp"
-        app:iconTint="?attr/colorPrimary"
+        app:iconTint="?attr/neoColorHeaderForeground"
         android:orderInCategory="10"
         android:title="@string/action_settings"
         app:showAsAction="always" />

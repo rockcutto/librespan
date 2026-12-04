@@ -25,9 +25,9 @@
             <TextView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:text="@string/profile_manage_accounts_title"
+                android:text="@string/accounts"
                 android:textAppearance="@style/TextAppearance.Material3.HeadlineSmall"
-                android:textColor="?attr/colorPrimary" />
+                android:textColor="?attr/neoColorHeaderForeground" />
 
             <TextView
                 android:id="@+id/manage_accounts_summary"
@@ -49,6 +49,7 @@
             android:text=""
             app:icon="@drawable/ic_person_add_24dp"
             app:iconGravity="textStart"
+            app:iconTint="?attr/neoColorHeaderForeground"
             app:iconPadding="0dp"
             app:iconSize="24dp" />
 
@@ -60,7 +61,7 @@
             android:contentDescription="@string/more_options"
             android:padding="12dp"
             android:src="@drawable/ic_more_horiz_24dp"
-            app:tint="?attr/colorPrimary" />
+            app:tint="?attr/neoColorHeaderForeground" />
     </LinearLayout>
 
     <FrameLayout

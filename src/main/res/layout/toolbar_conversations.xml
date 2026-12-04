@@ -19,8 +19,8 @@
         app:contentInsetEnd="4dp"
         app:titleMarginStart="12dp"
         app:titleMarginEnd="4dp"
-        app:navigationIconTint="?attr/colorPrimary"
-        app:titleTextColor="?attr/colorPrimary"
+        app:navigationIconTint="?attr/neoColorHeaderForeground"
+        app:titleTextColor="?attr/neoColorHeaderForeground"
         app:titleTextAppearance="@style/TextAppearance.App.Toolbar.Overview.Title"
         app:subtitleTextAppearance="@style/TextAppearance.App.Toolbar.Overview.Subtitle" />
 

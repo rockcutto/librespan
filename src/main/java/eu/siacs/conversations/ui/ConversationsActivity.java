@@ -491,7 +491,7 @@ public class ConversationsActivity extends XmppActivity
         if (overflowIcon != null) {
             overflowIcon.mutate().setTint(
                     com.google.android.material.color.MaterialColors.getColor(
-                            conversationToolbar, com.google.android.material.R.attr.colorPrimary));
+                            conversationToolbar, R.attr.neoColorHeaderForeground));
         }
         conversationToolbar.setOverflowIcon(overflowIcon);
         this.getFragmentManager().addOnBackStackChangedListener(this::invalidateActionBarTitle);
@@ -1485,8 +1485,8 @@ public class ConversationsActivity extends XmppActivity
         toolbar.setTitleTextColor(
                 com.google.android.material.color.MaterialColors.getColor(
                         toolbar,
-                        conversation == null && !isDarkTheme()
-                                ? com.google.android.material.R.attr.colorPrimary
+                        conversation == null
+                                ? R.attr.neoColorHeaderForeground
                                 : com.google.android.material.R.attr.colorOnSurface));
         if (conversation != null) {
             setChatEdgeToEdgeEnabled(true);

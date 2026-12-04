@@ -50,6 +50,7 @@
         <item name="android:textAppearanceLargePopupMenu">@style/TextAppearance.App.PopupMenu</item>
         <item name="android:textAppearanceSmallPopupMenu">@style/TextAppearance.App.PopupMenu</item>
         <item name="materialCardViewStyle">@style/Widget.App.Card</item>
+        <item name="neoColorHeaderForeground">?attr/colorPrimary</item>
         <item name="neoColorComposerSurface">?attr/colorSurfaceContainerHigh</item>
         <item name="neoColorMessageIncomingSurface">?attr/colorSurfaceContainerLow</item>
         <item name="neoColorMessageIncomingElevatedSurface">?attr/colorSurfaceContainerHigh</item>
@@ -102,6 +103,7 @@
         <item name="android:textAppearanceLargePopupMenu">@style/TextAppearance.App.PopupMenu</item>
         <item name="android:textAppearanceSmallPopupMenu">@style/TextAppearance.App.PopupMenu</item>
         <item name="materialCardViewStyle">@style/Widget.App.Card</item>
+        <item name="neoColorHeaderForeground">?attr/colorOnSurface</item>
         <item name="neoColorComposerSurface">?attr/colorSurfaceContainerHighest</item>
         <item name="neoColorMessageIncomingSurface">?attr/colorSurfaceContainerHigh</item>
         <item name="neoColorMessageIncomingElevatedSurface">?attr/colorSurfaceContainerHighest</item>
@@ -154,6 +156,7 @@
         <item name="android:textAppearanceLargePopupMenu">@style/TextAppearance.App.PopupMenu</item>
         <item name="android:textAppearanceSmallPopupMenu">@style/TextAppearance.App.PopupMenu</item>
         <item name="materialCardViewStyle">@style/Widget.App.Card</item>
+        <item name="neoColorHeaderForeground">?attr/colorOnSurface</item>
         <item name="neoColorComposerSurface">?attr/colorSurfaceContainerHighest</item>
         <item name="neoColorMessageIncomingSurface">?attr/colorSurfaceContainerHigh</item>
         <item name="neoColorMessageIncomingElevatedSurface">?attr/colorSurfaceContainerHighest</item>
