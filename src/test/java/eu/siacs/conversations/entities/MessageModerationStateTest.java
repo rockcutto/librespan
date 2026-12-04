@@ -76,7 +76,6 @@ public class MessageModerationStateTest {
         message.markModerated("mod", null, 8L);
 
         message.setVerifiedProtectedBody("attempted resurrection");
-        message.promoteLegacyToVerifiedProtectedBody("attempted legacy resurrection");
 
         assertNull(message.getVerifiedProtectedBodyOrNull());
         assertFalse(message.hasVerifiedProtectedBody());

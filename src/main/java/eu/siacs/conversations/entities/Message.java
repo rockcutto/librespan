@@ -27,6 +27,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArraySet;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.R;
@@ -34,7 +35,6 @@ import eu.siacs.conversations.crypto.axolotl.AxolotlService;
 import eu.siacs.conversations.crypto.axolotl.FingerprintStatus;
 import eu.siacs.conversations.http.URL;
 import eu.siacs.conversations.services.AvatarService;
-import eu.siacs.conversations.storage.secure.MessagePayloadClassification;
 import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
@@ -104,6 +104,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     public static final String COUNTERPART = "counterpart";
     public static final String TRUE_COUNTERPART = "trueCounterpart";
     public static final String BODY = "body";
+    public static final String STORED_TEXT_HAS_SECURE_MODE = "storedTextHasSecureMode";
     public static final String BODY_LANGUAGE = "bodyLanguage";
     public static final String TIME_SENT = "timeSent";
     public static final String ENCRYPTION = "encryption";
@@ -200,6 +201,8 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     private volatile Collection<Reaction> reactions = Collections.emptyList();
     private volatile CachedAggregatedReactions aggregatedReactions;
     @Nullable private transient SecureMessagePayloadMode secureMessagePayloadMode;
+    private boolean unexpectedStoredPlaintext;
+    private static final AtomicBoolean REPORTED_UNEXPECTED_STORED_PLAINTEXT = new AtomicBoolean();
     @Nullable private transient String verifiedProtectedBody;
     @Nullable private transient SecureMessagePayloadReference verifiedEditReference;
     private transient long verifiedEditGeneration;
@@ -398,6 +401,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         message.moderationRetired = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATION_RETIRED)) != 0;
         message.retracted = cursor.getInt(cursor.getColumnIndexOrThrow(RETRACTED)) != 0;
         message.retractionRetired = cursor.getInt(cursor.getColumnIndexOrThrow(RETRACTION_RETIRED)) != 0;
+        message.suppressStoredPlaintext(cursor);
         return message;
     }
 
@@ -442,11 +446,13 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         } else {
             values.put(TRUE_COUNTERPART, trueCounterpart.toString());
         }
-        values.put(
-                BODY,
-                body.length() > Config.MAX_STORAGE_MESSAGE_CHARS
-                        ? body.substring(0, Config.MAX_STORAGE_MESSAGE_CHARS)
-                        : body);
+        if (!unexpectedStoredPlaintext || moderated || retracted) {
+            values.put(
+                    BODY,
+                    body.length() > Config.MAX_STORAGE_MESSAGE_CHARS
+                            ? body.substring(0, Config.MAX_STORAGE_MESSAGE_CHARS)
+                            : body);
+        }
         values.put(TIME_SENT, timeSent);
         values.put(ENCRYPTION, encryption);
         values.put(STATUS, status);
@@ -1581,7 +1587,8 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public synchronized void setSecureMessagePayloadMode(
-            @Nullable final SecureMessagePayloadMode mode) {
+            @Nullable SecureMessagePayloadMode mode) {
+        if (mode == null && unexpectedStoredPlaintext) mode = SecureMessagePayloadMode.UNAVAILABLE;
         if (secureMessagePayloadMode != mode) verifiedEditReference = null;
         this.secureMessagePayloadMode = mode;
         if (mode != null) {
@@ -1598,15 +1605,22 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         return secureMessagePayloadMode;
     }
 
-    public synchronized MessagePayloadClassification getPayloadClassification() {
-        return MessagePayloadClassification.classify(
-                secureMessagePayloadMode,
-                type == TYPE_TEXT || type == TYPE_PRIVATE,
-                body != null && !body.isEmpty());
+    /** Text kinds whose body is stored in SCS. Attachment URLs use the message row. */
+    public boolean isProtectedTextKind() {
+        return isTypeText() && !isOOb() && !treatAsDownloadable();
     }
 
-    public synchronized boolean hasLegacyPlaintextBody() {
-        return getPayloadClassification() == MessagePayloadClassification.LEGACY_PLAINTEXT;
+    /** Apply durable protection before considering any attachment-shaped body. */
+    protected final void suppressStoredPlaintext(Cursor cursor) {
+        if (!isTypeText() || body == null || body.isEmpty()) return;
+        final int modeColumn = cursor.getColumnIndex(STORED_TEXT_HAS_SECURE_MODE);
+        final boolean hasStoredMode = modeColumn >= 0 && cursor.getInt(modeColumn) != 0;
+        if (!hasStoredMode && !(Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT && isProtectedTextKind())) return;
+        unexpectedStoredPlaintext = true;
+        setSecureMessagePayloadMode(SecureMessagePayloadMode.UNAVAILABLE);
+        if (REPORTED_UNEXPECTED_STORED_PLAINTEXT.compareAndSet(false, true)) {
+            Log.w(Config.LOGTAG, "Unexpected stored message plaintext suppressed");
+        }
     }
 
     public synchronized boolean hasProtectedTextPayload() {
@@ -1631,29 +1645,6 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         if (secureMessagePayloadMode != SecureMessagePayloadMode.PROTECTED) {
             throw new IllegalStateException("Protected text is not readable");
         }
-        this.body = "";
-        verifiedEditReference = null;
-        this.verifiedProtectedBody = text;
-        this.isGeoUri = null;
-        this.isEmojisOnly = null;
-        this.treatAsDownloadable = null;
-        this.fileParams = null;
-    }
-
-    /**
-     * Atomically switches an already-migrated resident legacy Message to verified protected
-     * presentation. The caller must have completed terminal SCS verification before invoking this.
-     */
-    public synchronized void promoteLegacyToVerifiedProtectedBody(final String text) {
-        if (moderated || retracted) return;
-        if (text == null) {
-            throw new IllegalArgumentException("Verified protected text must not be null");
-        }
-        if (secureMessagePayloadMode != null
-                && secureMessagePayloadMode != SecureMessagePayloadMode.PROTECTED) {
-            throw new IllegalStateException("Protected text migration conflicts with message mode");
-        }
-        this.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED;
         this.body = "";
         verifiedEditReference = null;
         this.verifiedProtectedBody = text;

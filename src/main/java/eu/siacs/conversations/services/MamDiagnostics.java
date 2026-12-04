@@ -307,11 +307,11 @@ public final class MamDiagnostics {
             log("event=ARCHIVE_CLOCK source=" + source + " fallback=" + fallback);
         }
 
-        void deadline(Reason reason, int admitted, int processing, long localMillis, long networkMillis,
+        void deadline(Reason reason, long attempt, int admitted, int processing, long localMillis, long networkMillis,
                 LocalWork localWork) {
             log("event=DEADLINE reason=" + reason + " admitted=" + admitted
                     + " processing=" + processing + " local_ms=" + localMillis + " network_ms=" + networkMillis
-                    + " local_stage=" + localWork);
+                    + " local_stage=" + localWork + " io=" + attempt);
         }
 
         void retry(Reason reason, int attempt) {

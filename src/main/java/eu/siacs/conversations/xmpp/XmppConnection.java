@@ -94,6 +94,7 @@ import eu.siacs.conversations.parser.MessageParser;
 import eu.siacs.conversations.parser.PresenceParser;
 import eu.siacs.conversations.persistance.FileBackend;
 import eu.siacs.conversations.services.MemorizingTrustManager;
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics;
 import eu.siacs.conversations.services.MamDiagnostics;
 import eu.siacs.conversations.services.MessageArchiveService;
 import eu.siacs.conversations.services.NotificationService;
@@ -1758,7 +1759,7 @@ public class XmppConnection implements Runnable {
                             + "Not processing message. Thread was interrupted");
             return;
         }
-        try {
+        try (var trace = ContentPersistenceDiagnostics.begin(ContentPersistenceDiagnostics.Stage.XMPP_INBOUND)) {
             handleOmemoAwareInbound(packet, () -> this.messageListener.accept(packet));
         } catch (InboundPersistenceException unavailable) {
             throw new IOException("MUC message persistence incomplete", unavailable);

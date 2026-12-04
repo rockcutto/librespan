@@ -207,22 +207,10 @@ internal class AccountSecretMigrationStoreV1(
     }
 }
 
-/**
- * Java-visible write policy. PREPARED is already an authority boundary: once a verified Vault
- * candidate exists, normal account updates may never repopulate retired legacy secret fields.
- * Corrupt migration state also fails closed.
- */
+/** Writes account settings with authentication secrets excluded from SQLite. */
 object AccountSecretPersistencePolicyV1 {
     @JvmStatic
-    fun sanitizeForDatabase(
-        context: Context,
-        accountUuid: String,
-        values: ContentValues,
-    ): ContentValues {
-        val read = AccountSecretMigrationStoreV1(context).read(accountUuid)
-        if (read is AccountSecretMigrationReadResultV1.Absent) {
-            return values
-        }
+    fun sanitizeForDatabase(values: ContentValues): ContentValues {
         values.putNull(Account.PASSWORD)
         values.putNull(Account.FAST_TOKEN)
         val keys = JSONObject(values.getAsString(Account.KEYS) ?: "{}")
@@ -230,14 +218,6 @@ object AccountSecretPersistencePolicyV1 {
         values.put(Account.KEYS, keys.toString())
         return values
     }
-
-    @JvmStatic
-    fun legacyPersistenceAllowed(
-        context: Context,
-        accountUuid: String,
-    ): Boolean =
-        AccountSecretMigrationStoreV1(context).read(accountUuid) is
-            AccountSecretMigrationReadResultV1.Absent
 }
 
 internal enum class AccountSecretDurableUpdateV1 {

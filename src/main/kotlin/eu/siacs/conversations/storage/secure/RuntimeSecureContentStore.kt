@@ -4,6 +4,7 @@
 
 package eu.siacs.conversations.storage.secure
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage
 import android.content.Context
 import java.io.FilterInputStream
 import java.io.IOException
@@ -296,7 +297,7 @@ class RuntimeSecureContentStore private constructor(
      * metadata remains consumer-invisible, while committed objects are revalidated when opened.
      */
     @Synchronized
-    fun recoverInterruptedWrites() {
+    fun recoverInterruptedWrites() = persistenceStage(Stage.SCS_STORE_RECOVERY) {
         val recoveryRecords = recoveryStore.allRecords()
         SecureColdStartPerfTrace.increment(
             "store_recovery_records",

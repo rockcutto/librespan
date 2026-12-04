@@ -1,5 +1,6 @@
 package eu.siacs.conversations.services;
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage;
 import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 
@@ -123,9 +124,6 @@ import eu.siacs.conversations.storage.secure.AccountSecretRuntimePersistenceV1;
 import eu.siacs.conversations.storage.secure.AndroidSecureMessageMediaReadCache;
 import eu.siacs.conversations.storage.secure.AndroidSecureMessageMediaSaver;
 import eu.siacs.conversations.storage.secure.DatabaseSecureMessagePayloadCoordinator;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextMessageMigrator;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextSqliteCleanupCoordinator;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextSqliteCleanupResult;
 import eu.siacs.conversations.storage.secure.PersistentSecureContentKeyMaterialStore;
 import eu.siacs.conversations.storage.secure.ScopedAccountSecretVaultV1;
 import eu.siacs.conversations.storage.secure.SecureColdStartPerfTrace;
@@ -287,8 +285,8 @@ public class XmppConnectionService extends Service {
     private static final String SETTING_LAST_ACTIVITY_TS = "last_activity_timestamp";
     private static final String MUC_EXPLICIT_LEAVE_PREF_PREFIX = "muc_explicit_leave_v1:";
     private static final String MUC_FORGOTTEN_PREF_PREFIX = "muc_forgotten_v1:";
-    private static final long LEGACY_BACKGROUND_MIGRATION_STARTUP_GRACE_MS = 30_000L;
-    private static final long LEGACY_BACKGROUND_MIGRATION_CADENCE_MS = 60_000L;
+    private static final long SECURE_SEARCH_REPAIR_STARTUP_GRACE_MS = 30_000L;
+    private static final long SECURE_SEARCH_REPAIR_CADENCE_MS = 60_000L;
 
     public final CountDownLatch restoredFromDatabaseLatch = new CountDownLatch(1);
     private static final Executor FILE_OBSERVER_EXECUTOR = Executors.newSingleThreadExecutor();
@@ -371,16 +369,15 @@ public class XmppConnectionService extends Service {
     @Nullable private volatile SecureMessagePayloadCoordinator secureMessagePayloadCoordinator;
     @Nullable private volatile SecureMessageTextRepository secureMessageTextRepository;
     private final Executor secureTextSendExecutor = Executors.newSingleThreadExecutor();
-    private final Executor legacyTextMigrationExecutor = Executors.newSingleThreadExecutor();
+    private final Executor secureSearchRepairExecutor = Executors.newSingleThreadExecutor();
     private final Executor secureContentMaintenanceExecutor = Executors.newSingleThreadExecutor();
-    private final Set<String> legacyTextMigrationInFlight = ConcurrentHashMap.newKeySet();
     private final Set<String> secureContentAccountCleanupInProgress = ConcurrentHashMap.newKeySet();
-    private final Object secureContentMigrationCleanupLock = new Object();
+    private final Object secureSearchRepairLock = new Object();
     private final Object secureContentMediaMutationLock = new Object();
-    private final AtomicBoolean legacyBackgroundMigrationScheduled = new AtomicBoolean(false);
+    private final AtomicBoolean secureSearchRepairScheduled = new AtomicBoolean(false);
     private final AtomicBoolean secureContentRelationBackfillInFlight = new AtomicBoolean(false);
-    private final AtomicLong legacyBackgroundMigrationLastScheduledAt = new AtomicLong(0L);
-    private final AtomicLong legacyBackgroundMigrationAccountCursor = new AtomicLong(0L);
+    private final AtomicLong secureSearchRepairLastScheduledAt = new AtomicLong(0L);
+    private final AtomicLong secureSearchRepairAccountCursor = new AtomicLong(0L);
     private final AtomicLong messageRestoreCompletedAt = new AtomicLong(0L);
     private final AtomicLong protectedTextRehydrateCryptoEpoch = new AtomicLong(Long.MIN_VALUE);
     private final AtomicLong conversationPresentationRevision = new AtomicLong(0L);
@@ -864,33 +861,37 @@ public class XmppConnectionService extends Service {
         if (current != null) {
             return current;
         }
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.SERVICE_INIT_WAIT, this);
         synchronized (this) {
-            if (secureMessagePayloadCoordinator == null) {
-                final long coordinatorStarted = System.nanoTime();
-                final Conversations application = (Conversations) getApplication();
-                final DatabaseSecureMessagePayloadCoordinator coordinator =
-                        new DatabaseSecureMessagePayloadCoordinator(
-                                application.getSecureContentStoreProvider().get(),
-                                databaseBackend,
-                                SecureMessageSearchRuntime.INSTANCE.create(databaseBackend));
-                final long publicationRecoveryStarted = System.nanoTime();
-                coordinator.recoverInterruptedPublications();
-                SecureColdStartPerfTrace.stage(
-                        "secure_text_publication_recovery",
-                        System.nanoTime() - publicationRecoveryStarted);
-                final long retirementRecoveryStarted = System.nanoTime();
-                coordinator.recoverInterruptedRetirements();
-                SecureColdStartPerfTrace.stage(
-                        "secure_text_retirement_recovery",
-                        System.nanoTime() - retirementRecoveryStarted);
-                secureMessagePayloadCoordinator = coordinator;
-                mDatabaseWriterExecutor.execute(this::recoverModeratedMessageRetirements);
-                mDatabaseWriterExecutor.execute(this::recoverMucRetractionRetirements);
-                mDatabaseWriterExecutor.execute(this::recoverVerifiedMucRetractions);
-                SecureColdStartPerfTrace.stage(
-                        "secure_text_coordinator_init", System.nanoTime() - coordinatorStarted);
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.SERVICE_INIT_HOLD, this)) {
+                if (secureMessagePayloadCoordinator == null) {
+                    final long coordinatorStarted = System.nanoTime();
+                    final Conversations application = (Conversations) getApplication();
+                    final DatabaseSecureMessagePayloadCoordinator coordinator =
+                            new DatabaseSecureMessagePayloadCoordinator(
+                                    application.getSecureContentStoreProvider().get(),
+                                    databaseBackend,
+                                    SecureMessageSearchRuntime.INSTANCE.create(databaseBackend));
+                    final long publicationRecoveryStarted = System.nanoTime();
+                    coordinator.recoverInterruptedPublications();
+                    SecureColdStartPerfTrace.stage(
+                            "secure_text_publication_recovery",
+                            System.nanoTime() - publicationRecoveryStarted);
+                    final long retirementRecoveryStarted = System.nanoTime();
+                    coordinator.recoverInterruptedRetirements();
+                    SecureColdStartPerfTrace.stage(
+                            "secure_text_retirement_recovery",
+                            System.nanoTime() - retirementRecoveryStarted);
+                    secureMessagePayloadCoordinator = coordinator;
+                    mDatabaseWriterExecutor.execute(this::recoverModeratedMessageRetirements);
+                    mDatabaseWriterExecutor.execute(this::recoverMucRetractionRetirements);
+                    mDatabaseWriterExecutor.execute(this::recoverVerifiedMucRetractions);
+                    SecureColdStartPerfTrace.stage(
+                            "secure_text_coordinator_init", System.nanoTime() - coordinatorStarted);
+                }
+                return secureMessagePayloadCoordinator;
             }
-            return secureMessagePayloadCoordinator;
         }
     }
 
@@ -926,12 +927,16 @@ public class XmppConnectionService extends Service {
         if (current != null) {
             return current;
         }
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.SERVICE_INIT_WAIT, this);
         synchronized (this) {
-            if (secureMessageTextRepository == null) {
-                secureMessageTextRepository =
-                        new SecureMessageTextRepository(coordinator, databaseBackend, Config.SCS_OWN_MUC_EDIT_WRITER);
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.SERVICE_INIT_HOLD, this)) {
+                if (secureMessageTextRepository == null) {
+                    secureMessageTextRepository =
+                            new SecureMessageTextRepository(coordinator, databaseBackend, Config.SCS_OWN_MUC_EDIT_WRITER);
+                }
+                return secureMessageTextRepository;
             }
-            return secureMessageTextRepository;
         }
     }
 
@@ -970,12 +975,12 @@ public class XmppConnectionService extends Service {
     }
 
     /**
-     * Drains account-owned secure-text producers and legacy migration before destructive account
+     * Drains account-owned secure-text producers and protected search repair before destructive account
      * cleanup. New mutations are already rejected by the account cleanup gate.
      */
     private void runWithSecureContentMutationsQuiesced(
             final SecureContentCleanupOperation operation) throws Exception {
-        synchronized (secureContentMigrationCleanupLock) {
+        synchronized (secureSearchRepairLock) {
             final SecureMessageTextRepository repository = secureMessageTextRepository;
             if (repository == null) {
                 synchronized (secureContentMediaMutationLock) {
@@ -983,9 +988,13 @@ public class XmppConnectionService extends Service {
                 }
                 return;
             }
+            final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
             synchronized (repository) {
-                synchronized (secureContentMediaMutationLock) {
-                    operation.run();
+                ContentPersistenceDiagnostics.end(diagnosticWait);
+                try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                    synchronized (secureContentMediaMutationLock) {
+                        operation.run();
+                    }
                 }
             }
         }
@@ -1019,17 +1028,21 @@ public class XmppConnectionService extends Service {
             failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
             return false;
         }
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
         synchronized (repository) {
-            if (!isSecureContentAccountAvailableForMutation(message)) {
-                failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
-                return false;
-            }
-            try {
-                repository.publishInitial(message, failure);
-                return true;
-            } catch (IOException | RuntimeException e) {
-                Log.w(Config.LOGTAG, "unable to publish incoming protected text", e);
-                return false;
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                if (!isSecureContentAccountAvailableForMutation(message)) {
+                    failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
+                    return false;
+                }
+                try {
+                    repository.publishInitial(message, failure);
+                    return true;
+                } catch (IOException | RuntimeException e) {
+                    Log.w(Config.LOGTAG, "unable to publish incoming protected text", e);
+                    return false;
+                }
             }
         }
     }
@@ -1089,19 +1102,23 @@ public class XmppConnectionService extends Service {
         if (!admission.getAsBoolean() || !mamSecureStorageAvailable()) return false;
         final var repository = getSecureMessageTextRepository();
         if (repository == null) return false;
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
         synchronized (repository) {
-            try {
-                databaseBackend.loadSecureMessagePayloadModes(stored.getConversation().getAccount().getUuid(), List.of(stored));
-                if (stored.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED) {
-                    return repository.hydrate(stored) && admission.getAsBoolean();
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                try {
+                    databaseBackend.loadSecureMessagePayloadModes(stored.getConversation().getAccount().getUuid(), List.of(stored));
+                    if (stored.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED) {
+                        return repository.hydrate(stored) && admission.getAsBoolean();
+                    }
+                    return retry && repository.retryInitialFromMam(replay, stored.getUuid(), null, admission) == null
+                            && admission.getAsBoolean();
+                } catch (IOException | RuntimeException unavailable) {
+                    return false;
+                } finally {
+                    repository.invalidate(stored.getConversation().getAccount().getUuid(), stored.getUuid());
+                    stored.clearVerifiedProtectedBody();
                 }
-                return retry && repository.retryInitialFromMam(replay, stored.getUuid(), null, admission) == null
-                        && admission.getAsBoolean();
-            } catch (IOException | RuntimeException unavailable) {
-                return false;
-            } finally {
-                repository.invalidate(stored.getConversation().getAccount().getUuid(), stored.getUuid());
-                stored.clearVerifiedProtectedBody();
             }
         }
     }
@@ -1156,31 +1173,35 @@ public class XmppConnectionService extends Service {
         }
         final SecureMessageTextRepository repository = getSecureMessageTextRepository();
         if (repository == null) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
         synchronized (repository) {
-            if (!isSecureContentAccountAvailableForMutation(replay)) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
-            final var failure = repository.retryInitialFromMam(replay, duplicate.getUuid(), smSlot, ownsStream);
-            if (failure != null) return failure;
-            final Message resident = room.findMessageWithUuid(replay.getUuid());
-            if (resident == null) {
-                final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(replay.getUuid()));
-                if (rows == null || rows.size() != 1) return MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE;
-                final Message persisted = rows.get(0);
-                if (persisted.isRetracted() || persisted.isModerated() || persisted.isDeleted()) return null;
-                if (!persisted.isRead()) replay.markUnread();
-                restoreReplyForMessage(room, replay);
-                room.addMucCatchupMessage(replay);
-            } else if (!resident.isDeleted() && !resident.isRetracted() && !resident.isModerated()) {
-                // The retry already verified the durable payload. A transient presentation
-                // failure cannot revoke that proof or keep the recovery cursor on this page.
-                resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                try {
-                    repository.hydrate(resident);
-                } catch (IOException | RuntimeException unavailable) {
-                    resident.clearVerifiedProtectedBody();
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                if (!isSecureContentAccountAvailableForMutation(replay)) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
+                final var failure = repository.retryInitialFromMam(replay, duplicate.getUuid(), smSlot, ownsStream);
+                if (failure != null) return failure;
+                final Message resident = room.findMessageWithUuid(replay.getUuid());
+                if (resident == null) {
+                    final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(replay.getUuid()));
+                    if (rows == null || rows.size() != 1) return MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE;
+                    final Message persisted = rows.get(0);
+                    if (persisted.isRetracted() || persisted.isModerated() || persisted.isDeleted()) return null;
+                    if (!persisted.isRead()) replay.markUnread();
+                    restoreReplyForMessage(room, replay);
+                    room.addMucCatchupMessage(replay);
+                } else if (!resident.isDeleted() && !resident.isRetracted() && !resident.isModerated()) {
+                    // The retry already verified the durable payload. A transient presentation
+                    // failure cannot revoke that proof or keep the recovery cursor on this page.
+                    resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                    try {
+                        repository.hydrate(resident);
+                    } catch (IOException | RuntimeException unavailable) {
+                        resident.clearVerifiedProtectedBody();
+                    }
+                    markTimelineChanged(resident);
                 }
-                markTimelineChanged(resident);
+                return null;
             }
-            return null;
         }
     }
 
@@ -1251,53 +1272,57 @@ public class XmppConnectionService extends Service {
             final java.util.function.BooleanSupplier admission = () -> ownsStream.getAsBoolean()
                     && isSecureContentAccountAvailableForMutation(edit)
                     && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation);
+            final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
             synchronized (repository) {
-                final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
-                if (rows.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                final Message candidate = rows.get(0);
-                if (candidate == resident || candidate.isDeleted() || candidate.isModerated() || candidate.isRetracted()
-                        || !Objects.equal(candidate.getCounterpart(), edit.getCounterpart())
-                        || !Objects.equal(candidate.getFingerprint(), resident.getFingerprint())
-                        || !Objects.equal(candidate.getOccupantId(), resident.getOccupantId())
-                        || !Objects.equal(candidate.getTrueCounterpart(), resident.getTrueCounterpart())) {
-                    return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                }
-                if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
-                repository.recoverIncomingMucEdit(candidate);
-                final var reference = databaseBackend.findSecureMessagePayloadReference(account, uuid);
-                if (reference == null) return IncomingMucEditResult.RETRYABLE_FAILURE;
-                candidate.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                final boolean alreadyApplied = candidate.containsIncomingCorrection(archiveId, deliveryProof);
-                final eu.siacs.conversations.storage.secure.SecureMessagePayloadReference accepted;
-                if (alreadyApplied) {
-                    if (!repository.hydrate(candidate)) return IncomingMucEditResult.RETRYABLE_FAILURE;
-                    accepted = reference;
-                } else {
-                    if (!Objects.equal(candidate.getContentValues().getAsString(Message.EDITED),
-                            resident.getContentValues().getAsString(Message.EDITED))
-                            || !candidate.recordIncomingCorrection(edit.getRemoteMsgId(), archiveId, archiveTime, deliveryProof)) {
+                ContentPersistenceDiagnostics.end(diagnosticWait);
+                try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                    final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
+                    if (rows.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                    final Message candidate = rows.get(0);
+                    if (candidate == resident || candidate.isDeleted() || candidate.isModerated() || candidate.isRetracted()
+                            || !Objects.equal(candidate.getCounterpart(), edit.getCounterpart())
+                            || !Objects.equal(candidate.getFingerprint(), resident.getFingerprint())
+                            || !Objects.equal(candidate.getOccupantId(), resident.getOccupantId())
+                            || !Objects.equal(candidate.getTrueCounterpart(), resident.getTrueCounterpart())) {
                         return IncomingMucEditResult.AMBIGUOUS_TARGET;
                     }
-                    candidate.setBody(edit.getBody());
-                    candidate.setStylingDisabled(edit.isStylingDisabled());
-                    candidate.setMessageMarkup(edit.getMessageMarkup());
-                    candidate.setEncryption(edit.getEncryption());
-                    accepted = repository.replaceIncomingMuc(candidate, reference, clientId,
-                            room.getMucOptions().acceptedOccupantId(edit.getOccupantId()), admission);
-                }
-                if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
-                synchronized (resident) {
-                    resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                    if (resident.adoptManagedEditPresentation(candidate, candidate.getBody(), accepted, generation)) {
-                        resident.setStylingDisabled(candidate.isStylingDisabled());
-                        resident.setMessageMarkup(candidate.getMessageMarkup());
-                        resident.setEncryption(candidate.getEncryption());
+                    if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
+                    repository.recoverIncomingMucEdit(candidate);
+                    final var reference = databaseBackend.findSecureMessagePayloadReference(account, uuid);
+                    if (reference == null) return IncomingMucEditResult.RETRYABLE_FAILURE;
+                    candidate.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                    final boolean alreadyApplied = candidate.containsIncomingCorrection(archiveId, deliveryProof);
+                    final eu.siacs.conversations.storage.secure.SecureMessagePayloadReference accepted;
+                    if (alreadyApplied) {
+                        if (!repository.hydrate(candidate)) return IncomingMucEditResult.RETRYABLE_FAILURE;
+                        accepted = reference;
+                    } else {
+                        if (!Objects.equal(candidate.getContentValues().getAsString(Message.EDITED),
+                                resident.getContentValues().getAsString(Message.EDITED))
+                                || !candidate.recordIncomingCorrection(edit.getRemoteMsgId(), archiveId, archiveTime, deliveryProof)) {
+                            return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                        }
+                        candidate.setBody(edit.getBody());
+                        candidate.setStylingDisabled(edit.isStylingDisabled());
+                        candidate.setMessageMarkup(edit.getMessageMarkup());
+                        candidate.setEncryption(edit.getEncryption());
+                        accepted = repository.replaceIncomingMuc(candidate, reference, clientId,
+                                room.getMucOptions().acceptedOccupantId(edit.getOccupantId()), admission);
                     }
+                    if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
+                    synchronized (resident) {
+                        resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                        if (resident.adoptManagedEditPresentation(candidate, candidate.getBody(), accepted, generation)) {
+                            resident.setStylingDisabled(candidate.isStylingDisabled());
+                            resident.setMessageMarkup(candidate.getMessageMarkup());
+                            resident.setEncryption(candidate.getEncryption());
+                        }
+                    }
+                    room.markTimelineChanged();
+                    updateConversationUi();
+                    getNotificationService().updateNotification();
+                    return alreadyApplied ? IncomingMucEditResult.ALREADY_APPLIED : IncomingMucEditResult.ACCEPTED;
                 }
-                room.markTimelineChanged();
-                updateConversationUi();
-                getNotificationService().updateNotification();
-                return alreadyApplied ? IncomingMucEditResult.ALREADY_APPLIED : IncomingMucEditResult.ACCEPTED;
             }
         } catch (IncomingMucEditResult.Rejected rejected) {
             return rejected.result;
@@ -1315,20 +1340,24 @@ public class XmppConnectionService extends Service {
         if (repository == null || !message.hasProtectedTextPayload()) {
             return false;
         }
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
         synchronized (repository) {
-            if (!isSecureContentAccountAvailableForMutation(message)) {
-                return false;
-            }
-            try {
-                repository.replace(message);
-                final boolean updated = databaseBackend.updateMessage(message, expectedMessageUuid);
-                if (updated) {
-                    markTimelineChanged(message);
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                if (!isSecureContentAccountAvailableForMutation(message)) {
+                    return false;
                 }
-                return updated;
-            } catch (IOException | RuntimeException e) {
-                Log.w(Config.LOGTAG, "unable to replace incoming protected text", e);
-                return false;
+                try {
+                    repository.replace(message);
+                    final boolean updated = databaseBackend.updateMessage(message, expectedMessageUuid);
+                    if (updated) {
+                        markTimelineChanged(message);
+                    }
+                    return updated;
+                } catch (IOException | RuntimeException e) {
+                    Log.w(Config.LOGTAG, "unable to replace incoming protected text", e);
+                    return false;
+                }
             }
         }
     }
@@ -1336,12 +1365,7 @@ public class XmppConnectionService extends Service {
     public static boolean isProtectedTextCandidate(final Message message) {
         return !message.isModerated()
                 && Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT
-                && !message.needsUploading()
-                && !message.isFileOrImage()
-                && !message.isOOb()
-                && !message.treatAsDownloadable()
-                && (message.getType() == Message.TYPE_TEXT
-                        || message.getType() == Message.TYPE_PRIVATE);
+                && message.isProtectedTextKind();
     }
 
     private static boolean shouldPublishManagedOriginal(Message message, boolean resend) {
@@ -1412,62 +1436,66 @@ public class XmppConnectionService extends Service {
         if (repository == null) {
             return false;
         }
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
         synchronized (repository) {
-            if (!isSecureContentAccountAvailableForMutation(message)) {
-                return false;
-            }
-            try {
-                boolean publishedInThisCall = false;
-                if (message.hasProtectedTextPayload()) {
-                    if (message.edited() && !resend) {
-                        repository.replace(message);
-                        publishedInThisCall = true;
-                    }
-                } else if (!resend) {
-                    if (shouldPublishManagedOriginal(message, false)) {
-                        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
-                                || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator managed)) {
-                            return false;
-                        }
-                        try {
-                            managed.publishOwnOriginal(message);
-                        } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
-                            message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                            throw accepted;
-                        } catch (IOException | RuntimeException failure) {
-                            final var mode = databaseBackend.getSecureMessagePayloadMode(
-                                    message.getConversation().getAccount().getUuid(), message.getUuid());
-                            message.setSecureMessagePayloadMode(
-                                    mode == null ? SecureMessagePayloadMode.UNAVAILABLE : mode);
-                            throw failure;
-                        }
-                        message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                        try {
-                            if (!repository.hydrate(message)) {
-                                throw new IOException("Accepted original is unavailable for transport");
-                            }
-                        } catch (IOException | RuntimeException unavailable) {
-                            throw new DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization(unavailable);
-                        }
-                    } else {
-                        repository.publishInitial(message);
-                    }
-                    publishedInThisCall = true;
-                } else {
-                    // Historical unclassified messages retain their legacy retry semantics.
-                    return true;
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                if (!isSecureContentAccountAvailableForMutation(message)) {
+                    return false;
                 }
-                // Publication completed a verified Store read and hydrated Message.body. Reading
-                // the
-                // same large payload again here used to duplicate the entire post-commit hot path.
-                return publishedInThisCall
-                        || !message.hasProtectedTextPayload()
-                        || repository.resolveForTransport(message) != null;
-            } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
-                throw accepted;
-            } catch (IOException | RuntimeException e) {
-                Log.w(Config.LOGTAG, "unable to prepare protected outgoing text", e);
-                return false;
+                try {
+                    boolean publishedInThisCall = false;
+                    if (message.hasProtectedTextPayload()) {
+                        if (message.edited() && !resend) {
+                            repository.replace(message);
+                            publishedInThisCall = true;
+                        }
+                    } else if (!resend) {
+                        if (shouldPublishManagedOriginal(message, false)) {
+                            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                                    || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator managed)) {
+                                return false;
+                            }
+                            try {
+                                managed.publishOwnOriginal(message);
+                            } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
+                                message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                                throw accepted;
+                            } catch (IOException | RuntimeException failure) {
+                                final var mode = databaseBackend.getSecureMessagePayloadMode(
+                                        message.getConversation().getAccount().getUuid(), message.getUuid());
+                                message.setSecureMessagePayloadMode(
+                                        mode == null ? SecureMessagePayloadMode.UNAVAILABLE : mode);
+                                throw failure;
+                            }
+                            message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                            try {
+                                if (!repository.hydrate(message)) {
+                                    throw new IOException("Accepted original is unavailable for transport");
+                                }
+                            } catch (IOException | RuntimeException unavailable) {
+                                throw new DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization(unavailable);
+                            }
+                        } else {
+                            repository.publishInitial(message);
+                        }
+                        publishedInThisCall = true;
+                    } else {
+                        // Historical unclassified messages retain their legacy retry semantics.
+                        return true;
+                    }
+                    // Publication completed a verified Store read and hydrated Message.body. Reading
+                    // the
+                    // same large payload again here used to duplicate the entire post-commit hot path.
+                    return publishedInThisCall
+                            || !message.hasProtectedTextPayload()
+                            || repository.resolveForTransport(message) != null;
+                } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
+                    throw accepted;
+                } catch (IOException | RuntimeException e) {
+                    Log.w(Config.LOGTAG, "unable to prepare protected outgoing text", e);
+                    return false;
+                }
             }
         }
     }
@@ -1539,13 +1567,13 @@ public class XmppConnectionService extends Service {
                     || !canSendOwnMucEdit(room, token.connection, generation)
                     || !token.connection.ownsDurableEditTransport(token.attempt)) return false;
             if (token.connection.shouldRetryDurableEdit(target, token.wire, token.attempt)) {
-                internalPingExecutor.schedule(() -> {
+                internalPingExecutor.schedule(ContentPersistenceDiagnostics.worker(Stage.SERVICE_OWN_EDIT_RETRY, () -> {
                     if (canSendOwnMucEdit(room, token.connection, generation)
                             && token.connection.ownsDurableEditTransport(token.attempt)
                             && token.connection.shouldRetryDurableEdit(target, token.wire, token.attempt)) {
                         scheduleOwnEditDelivery(room);
                     }
-                }, XmppConnection.DURABLE_EDIT_REFLECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                }), XmppConnection.DURABLE_EDIT_REFLECTION_TIMEOUT_MS, TimeUnit.MILLISECONDS);
             }
             return token.connection.ownsDurableEditTransport(token.attempt)
                     && canSendOwnMucEdit(room, token.connection, generation)
@@ -1638,11 +1666,15 @@ public class XmppConnectionService extends Service {
             final var repository = getSecureMessageTextRepository();
             if (repository == null) return OwnEditOutcome.REJECTED;
             final SecureMessagePayloadReference reference;
+            final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
             synchronized (repository) {
-                if (!canSendOwnMucEdit(room, connection, generation)) return OwnEditOutcome.REJECTED;
-                // Account cleanup drains this same producer lock before enumerating Store objects.
-                queuedOwnEdits.remove(displayed.getUuid());
-                reference = coordinator.publishOwnRevision(base, text);
+                ContentPersistenceDiagnostics.end(diagnosticWait);
+                try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
+                    if (!canSendOwnMucEdit(room, connection, generation)) return OwnEditOutcome.REJECTED;
+                    // Account cleanup drains this same producer lock before enumerating Store objects.
+                    queuedOwnEdits.remove(displayed.getUuid());
+                    reference = coordinator.publishOwnRevision(base, text);
+                }
             }
             accepted = true;
             refreshOwnManagedEdit(coordinator, room, reference, generation);
@@ -2645,7 +2677,8 @@ public class XmppConnectionService extends Service {
         }
         final var extras = intent == null ? null : intent.getExtras();
         try {
-            internalPingExecutor.execute(() -> manageAccountConnectionStates(action, extras));
+            internalPingExecutor.execute(ContentPersistenceDiagnostics.worker(
+                    Stage.SERVICE_ACCOUNT_STATE, () -> manageAccountConnectionStates(action, extras)));
         } catch (final RejectedExecutionException e) {
             Log.e(Config.LOGTAG, "can not schedule connection states manager");
         }
@@ -2677,13 +2710,13 @@ public class XmppConnectionService extends Service {
             return;
         }
         scheduleResidentProtectedTextRehydrateAfterCryptoUnlock();
-        final var accountSecretMigration =
+        final var accountSecretHydration =
                 new AccountSecretMigrationCoordinatorV1(getApplicationContext(), databaseBackend);
         final HashSet<Account> accountsWithUnavailableSecrets = new HashSet<>();
         for (final Account account : accounts) {
             if (!account.isSecretVaultHydrated()) {
                 try {
-                    final var outcome = accountSecretMigration.migrateAndHydrate(account);
+                    final var outcome = accountSecretHydration.hydrate(account);
                     if (outcome == AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
                             || outcome == AccountSecretMigrationOutcomeV1.FAILED) {
                         accountsWithUnavailableSecrets.add(account);
@@ -2770,10 +2803,10 @@ public class XmppConnectionService extends Service {
             }
         }
         WakeLockHelper.release(wakeLock);
-        scheduleLegacyPlaintextBackgroundMigration();
+        scheduleSecureSearchRepair();
     }
 
-    private void scheduleLegacyPlaintextBackgroundMigration() {
+    private void scheduleSecureSearchRepair() {
         if (!Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT
                 || destroyed
                 || restoredFromDatabaseLatch.getCount() != 0
@@ -2783,39 +2816,39 @@ public class XmppConnectionService extends Service {
         final long now = SystemClock.elapsedRealtime();
         final long restoreCompleted = messageRestoreCompletedAt.get();
         if (restoreCompleted <= 0L
-                || now - restoreCompleted < LEGACY_BACKGROUND_MIGRATION_STARTUP_GRACE_MS) {
+                || now - restoreCompleted < SECURE_SEARCH_REPAIR_STARTUP_GRACE_MS) {
             return;
         }
-        final long previous = legacyBackgroundMigrationLastScheduledAt.get();
-        if (previous > 0L && now - previous < LEGACY_BACKGROUND_MIGRATION_CADENCE_MS) {
+        final long previous = secureSearchRepairLastScheduledAt.get();
+        if (previous > 0L && now - previous < SECURE_SEARCH_REPAIR_CADENCE_MS) {
             return;
         }
         if (!SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
                 getApplicationContext())) {
             return;
         }
-        if (!legacyBackgroundMigrationScheduled.compareAndSet(false, true)) {
+        if (!secureSearchRepairScheduled.compareAndSet(false, true)) {
             return;
         }
-        legacyBackgroundMigrationLastScheduledAt.set(now);
-        legacyTextMigrationExecutor.execute(
+        secureSearchRepairLastScheduledAt.set(now);
+        secureSearchRepairExecutor.execute(
                 () -> {
                     try {
-                        synchronized (secureContentMigrationCleanupLock) {
-                            runLegacyPlaintextBackgroundMigrationBatch();
+                        synchronized (secureSearchRepairLock) {
+                            runSecureSearchRepairBatch();
                         }
                     } catch (final RuntimeException exception) {
                         Log.w(
                                 Config.LOGTAG,
-                                "background legacy plaintext migration failed",
+                                "background secure search repair failed",
                                 exception);
                     } finally {
-                        legacyBackgroundMigrationScheduled.set(false);
+                        secureSearchRepairScheduled.set(false);
                     }
                 });
     }
 
-    private void runLegacyPlaintextBackgroundMigrationBatch() {
+    private void runSecureSearchRepairBatch() {
         if (destroyed
                 || !checkListeners()
                 || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
@@ -2835,47 +2868,15 @@ public class XmppConnectionService extends Service {
                 eligibleAccounts.add(account);
             }
         }
-        if (eligibleAccounts.isEmpty()) {
-            maybeRunLegacyPlaintextSqliteCleanup();
-            return;
-        }
-
-        final long cursor = legacyBackgroundMigrationAccountCursor.getAndIncrement();
+        if (eligibleAccounts.isEmpty()) return;
+        final long cursor = secureSearchRepairAccountCursor.getAndIncrement();
         final int start = (int) Math.floorMod(cursor, (long) eligibleAccounts.size());
-        final LegacyPlaintextMessageMigrator migrator =
-                new LegacyPlaintextMessageMigrator(databaseBackend, coordinator);
         for (int offset = 0; offset < eligibleAccounts.size(); ++offset) {
             if (destroyed
                     || !checkListeners()
-                    || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
-                            getApplicationContext())) {
+                    || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(getApplicationContext())) {
                 return;
             }
-            final Account account =
-                    eligibleAccounts.get((start + offset) % eligibleAccounts.size());
-            if (!isSecureContentAccountAvailableForMutation(account)) {
-                continue;
-            }
-            final LegacyPlaintextMessageMigrator.BatchResult result =
-                    migrator.migrateNewestBackgroundBatch(
-                            account.getUuid(),
-                            LegacyPlaintextMessageMigrator.DEFAULT_BACKGROUND_BATCH_SIZE);
-            if (result.getSelected() > 0) {
-                Log.d(
-                        Config.LOGTAG,
-                        "background legacy plaintext migration selected="
-                                + result.getSelected()
-                                + " migrated="
-                                + result.getMigrated()
-                                + " skipped="
-                                + result.getSkipped()
-                                + " failed="
-                                + result.getFailed());
-                return;
-            }
-        }
-
-        for (int offset = 0; offset < eligibleAccounts.size(); ++offset) {
             final Account account =
                     eligibleAccounts.get((start + offset) % eligibleAccounts.size());
             if (!isSecureContentAccountAvailableForMutation(account)) {
@@ -2896,87 +2897,6 @@ public class XmppConnectionService extends Service {
                     return;
                 }
             }
-        }
-
-        // Private crypto state is migrated independently and includes disabled accounts because
-        // local key material remains sensitive.
-        if (migrateLegacyPrivateCryptoStateBatch()) {
-            return;
-        }
-
-        // No message/private-crypto candidate remains. Run the normal message
-        // residue scrub and a second one-shot scrub for pages that previously contained OMEMO private state.
-        maybeRunLegacyPlaintextSqliteCleanup();
-        maybeRunPrivateCryptoSqliteCleanup();
-    }
-
-    private boolean migrateLegacyPrivateCryptoStateBatch() {
-        if (accounts == null
-                || destroyed
-                || !checkListeners()
-                || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
-                        getApplicationContext())) {
-            return false;
-        }
-        for (final Account account : accounts) {
-            if (account == null) {
-                continue;
-            }
-            final int migrated = databaseBackend.migrateLegacyPrivateCryptoStateBatch(account, 32);
-            if (migrated > 0) {
-                Log.d(Config.LOGTAG, "background private crypto migration migrated=" + migrated);
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private void maybeRunPrivateCryptoSqliteCleanup() {
-        final SharedPreferences prefs =
-                getApplicationContext()
-                        .getSharedPreferences(
-                                "private_crypto_sqlite_cleanup_v1", Context.MODE_PRIVATE);
-        if (prefs.getBoolean("completed", false)) {
-            return;
-        }
-        if (accounts != null) {
-            for (final Account account : accounts) {
-                if (account != null && databaseBackend.hasLegacyPrivateCryptoState(account)) {
-                    return;
-                }
-            }
-        }
-        final LegacyPlaintextSqliteCleanupResult result =
-                databaseBackend.cleanupMigratedLegacyPlaintextResidue();
-        if (result.getCompleted()) {
-            prefs.edit().putBoolean("completed", true).commit();
-        }
-    }
-
-    private void maybeRunLegacyPlaintextSqliteCleanup() {
-        if (destroyed
-                || !checkListeners()
-                || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
-                        getApplicationContext())) {
-            return;
-        }
-        final LegacyPlaintextSqliteCleanupCoordinator cleanup =
-                new LegacyPlaintextSqliteCleanupCoordinator(
-                        getApplicationContext(), databaseBackend);
-        final LegacyPlaintextSqliteCleanupResult result = cleanup.runIfEligible();
-        if (result != null) {
-            Log.d(
-                    Config.LOGTAG,
-                    "legacy plaintext sqlite cleanup eligible="
-                            + result.getEligible()
-                            + " completed="
-                            + result.getCompleted()
-                            + " bodiesBefore="
-                            + result.getPlaintextBodyRowsBefore()
-                            + " bodiesAfter="
-                            + result.getPlaintextBodyRowsAfter()
-                            + " freelistAfter="
-                            + result.getFreelistPagesAfterVacuum());
         }
     }
 
@@ -3348,7 +3268,8 @@ public class XmppConnectionService extends Service {
 
     private void scheduleNetworkTask(final Runnable task, final long delayMs) {
         try {
-            internalPingExecutor.schedule(task, delayMs, TimeUnit.MILLISECONDS);
+            internalPingExecutor.schedule(ContentPersistenceDiagnostics.worker(Stage.SERVICE_NETWORK_RECOVERY, task),
+                    delayMs, TimeUnit.MILLISECONDS);
         } catch (final RejectedExecutionException e) {
             Log.d(Config.LOGTAG, "network transition ignored while service is shutting down");
         }
@@ -3632,7 +3553,8 @@ public class XmppConnectionService extends Service {
         mForceDuringOnCreate.set(false);
         toggleForegroundService();
         internalPingExecutor.scheduleWithFixedDelay(
-                this::manageAccountConnectionStatesInternal, 10, 10, TimeUnit.SECONDS);
+                ContentPersistenceDiagnostics.worker(Stage.SERVICE_ACCOUNT_STATE, this::manageAccountConnectionStatesInternal),
+                10, 10, TimeUnit.SECONDS);
         final SharedPreferences sharedPreferences =
                 androidx.preference.PreferenceManager.getDefaultSharedPreferences(this);
         sharedPreferences.registerOnSharedPreferenceChangeListener(
@@ -4008,7 +3930,7 @@ public class XmppConnectionService extends Service {
             final Account account, final XmppConnection connection) {
         try {
             internalPingExecutor.schedule(
-                    () -> {
+                    ContentPersistenceDiagnostics.worker(Stage.SERVICE_SM_TIMEOUT, () -> {
                         if (destroyed
                                 || account.getXmppConnection() != connection
                                 || !connection.isWaitingForSmCatchup()) {
@@ -4019,7 +3941,7 @@ public class XmppConnectionService extends Service {
                                 account.getJid().asBareJid()
                                         + ": no XEP-0198 ack after resume; reconnecting");
                         reconnectAccount(account, true, false);
-                    },
+                    }),
                     Config.SM_RESUME_ACK_TIMEOUT,
                     TimeUnit.SECONDS);
         } catch (final RejectedExecutionException e) {
@@ -4033,11 +3955,11 @@ public class XmppConnectionService extends Service {
             final Account account, final XmppConnection connection, final long generation) {
         try {
             internalPingExecutor.schedule(
-                    () -> {
+                    ContentPersistenceDiagnostics.worker(Stage.SERVICE_CONNECT_TIMEOUT, () -> {
                         if (!destroyed && account.getXmppConnection() == connection) {
                             connection.triggerConnectionTimeout(generation);
                         }
-                    },
+                    }),
                     Math.max(0L, connection.getConnectionDeadlineRemaining()),
                     TimeUnit.MILLISECONDS);
         } catch (final RejectedExecutionException e) {
@@ -5851,7 +5773,7 @@ public class XmppConnectionService extends Service {
                         if (scheduleRetry) {
                             try {
                                 internalPingExecutor.schedule(
-                                        () -> {
+                                        ContentPersistenceDiagnostics.worker(Stage.SERVICE_VISIBLE_TEXT_RETRY, () -> {
                                             if (destroyed) {
                                                 protectedTextVisibleMessageRehydrateInFlight
                                                         .remove(key);
@@ -5864,7 +5786,7 @@ public class XmppConnectionService extends Service {
                                                     expectedState,
                                                     expectedEpoch,
                                                     true);
-                                        },
+                                        }),
                                         PROTECTED_TEXT_VISIBLE_RETRY_DELAY_MS,
                                         TimeUnit.MILLISECONDS);
                             } catch (final RejectedExecutionException e) {
@@ -5968,86 +5890,6 @@ public class XmppConnectionService extends Service {
                         updateConversationPresentationUi();
                     }
                 });
-    }
-
-    /**
-     * Schedules a tiny migration batch only from Messages already loaded for actual chat reading.
-     *
-     * <p>This method must not be called by cold-start conversation restoration. It performs no
-     * account-wide scan: candidate identities and plaintext come exclusively from the supplied
-     * resident page, and duplicate in-flight message identities are suppressed.
-     */
-    public void scheduleLegacyPlaintextMigrationForLoadedPage(final List<Message> loadedPage) {
-        if (!Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT || loadedPage == null || loadedPage.isEmpty()) {
-            return;
-        }
-        final List<Message> candidates = new ArrayList<>();
-        final List<String> keys = new ArrayList<>();
-        for (final Message message : loadedPage) {
-            if (candidates.size()
-                    >= SecureMessageTextRepository.DEFAULT_LAZY_MIGRATION_BATCH_SIZE) {
-                break;
-            }
-            if (message == null
-                    || !message.hasLegacyPlaintextBody()
-                    || !isSecureContentAccountAvailableForMutation(message)) {
-                continue;
-            }
-            final String key =
-                    message.getConversation().getAccount().getUuid() + ":" + message.getUuid();
-            if (legacyTextMigrationInFlight.add(key)) {
-                candidates.add(message);
-                keys.add(key);
-            }
-        }
-        if (candidates.isEmpty()) {
-            return;
-        }
-        legacyTextMigrationExecutor.execute(
-                () -> {
-                    try {
-                        synchronized (secureContentMigrationCleanupLock) {
-                            final List<Message> eligible = new ArrayList<>();
-                            for (final Message candidate : candidates) {
-                                if (isSecureContentAccountAvailableForMutation(candidate)) {
-                                    eligible.add(candidate);
-                                }
-                            }
-                            if (eligible.isEmpty()) {
-                                return;
-                            }
-                            final SecureMessageTextRepository repository =
-                                    getSecureMessageTextRepository();
-                            if (repository == null) {
-                                return;
-                            }
-                            final var result =
-                                    repository.migrateLegacyLoadedPage(
-                                            eligible,
-                                            SecureMessageTextRepository
-                                                    .DEFAULT_LAZY_MIGRATION_BATCH_SIZE);
-                            if (result.getRefreshed() > 0) {
-                                updateConversationUi();
-                            }
-                        }
-                    } catch (final RuntimeException exception) {
-                        Log.w(Config.LOGTAG, "lazy legacy plaintext migration failed", exception);
-                    } finally {
-                        for (final String key : keys) {
-                            legacyTextMigrationInFlight.remove(key);
-                        }
-                    }
-                });
-    }
-
-    /** Schedules migration only for the page currently resident in an opened conversation. */
-    public void scheduleLegacyPlaintextMigrationForConversation(final Conversation conversation) {
-        if (conversation == null) {
-            return;
-        }
-        final List<Message> resident = new ArrayList<>();
-        conversation.populateWithMessages(resident);
-        scheduleLegacyPlaintextMigrationForLoadedPage(resident);
     }
 
     public void loadPhoneContacts() {
@@ -6203,7 +6045,6 @@ public class XmppConnectionService extends Service {
                     restoreRepliesForMessages(conversation, messages);
 
                     conversation.jumpToHistoryPart(messages);
-                    scheduleLegacyPlaintextMigrationForLoadedPage(messages);
                     listener.onSuccess();
                 };
 
@@ -6378,7 +6219,6 @@ public class XmppConnectionService extends Service {
                 if (!messages.isEmpty()) {
                     restoreRepliesForMessages(conversation, messages);
                     conversation.addAll(isForward ? -1 : 0, messages, true);
-                    scheduleLegacyPlaintextMigrationForLoadedPage(messages);
                 }
             } catch (RuntimeException failed) {
                 finishHistoryAction(conversation, callback, HistoryActionResult.PERSISTENCE_FAILURE);
@@ -7031,9 +6871,9 @@ public class XmppConnectionService extends Service {
 
         final var secretOutcome =
                 new AccountSecretMigrationCoordinatorV1(getApplicationContext(), databaseBackend)
-                        .migrateNewAccount(account);
+                        .hydrate(account);
         if (!AccountSecretConnectionPolicyV1.permitsConnection(secretOutcome)) {
-            Log.w(Config.LOGTAG, "new account secret migration not committed; blocking reconnect");
+            Log.w(Config.LOGTAG, "protected new account secrets unavailable; blocking reconnect");
             return false;
         }
 
@@ -8012,9 +7852,9 @@ public class XmppConnectionService extends Service {
         synchronized (serviceWorkAdmission) {
             if (destroyed) return null;
             try {
-                return internalPingExecutor.schedule(() -> {
+                return internalPingExecutor.schedule(ContentPersistenceDiagnostics.worker(Stage.SERVICE_TIMER, () -> {
                     if (!destroyed) work.run();
-                }, delay, unit);
+                }), delay, unit);
             } catch (RejectedExecutionException closed) {
                 return null;
             }
@@ -8720,15 +8560,22 @@ public class XmppConnectionService extends Service {
     }
 
     ScheduledFuture<?> scheduleMamFinTimeout(final Runnable timeout) {
-        return scheduleServiceTask(timeout, Config.CONNECT_DISCO_TIMEOUT, TimeUnit.SECONDS);
+        final long delay = TimeUnit.SECONDS.toMillis(Config.CONNECT_DISCO_TIMEOUT);
+        final var ticket = ContentPersistenceDiagnostics.ticket(Stage.MAM_FIN_TIMEOUT, delay, 0, 0);
+        final var future = scheduleServiceTask(ContentPersistenceDiagnostics.timed(ticket, timeout),
+                Config.CONNECT_DISCO_TIMEOUT, TimeUnit.SECONDS);
+        ContentPersistenceDiagnostics.scheduled(ticket, future);
+        return future;
     }
 
     void dispatchMucJoinCatchup(final Runnable catchup) {
-        scheduleServiceTask(catchup, 0, TimeUnit.MILLISECONDS);
+        final var ticket = ContentPersistenceDiagnostics.ticket(Stage.MAM_DISPATCH, 0, 0, 0);
+        final var future = scheduleServiceTask(ContentPersistenceDiagnostics.timed(ticket, catchup), 0, TimeUnit.MILLISECONDS);
+        ContentPersistenceDiagnostics.scheduled(ticket, future);
     }
 
     void dispatchMucRecoveryWrite(final Runnable write) {
-        if (!destroyed) mDatabaseWriterExecutor.execute(write);
+        if (!destroyed) mDatabaseWriterExecutor.execute(ContentPersistenceDiagnostics.worker(Stage.MAM_CHECKPOINT, write));
     }
 
     ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
@@ -9372,19 +9219,7 @@ public class XmppConnectionService extends Service {
         }
         final String accountUuid = conversation.getAccount().getUuid();
 
-        final String legacyMuc = conversation.getLegacyMucPassword();
-        if (!Strings.isNullOrEmpty(legacyMuc)
-                && ScopedAccountSecretVaultV1.storeString(
-                        getApplicationContext(),
-                        accountUuid,
-                        "MUC_PASSWORD",
-                        conversation.getUuid(),
-                        legacyMuc)) {
-            conversation.getMucOptions().setPassword(legacyMuc);
-            if (conversation.clearLegacyMucPassword()) {
-                updateConversation(conversation);
-            }
-        } else if (conversation.getMode() == Conversation.MODE_MULTI) {
+        if (conversation.getMode() == Conversation.MODE_MULTI) {
             String password =
                     ScopedAccountSecretVaultV1.readString(
                             getApplicationContext(),
@@ -9417,6 +9252,8 @@ public class XmppConnectionService extends Service {
             }
             if (password != null) {
                 conversation.getMucOptions().setPassword(password);
+            } else if (conversation.hasLegacyMucPassword()) {
+                Log.w(Config.LOGTAG, "Unexpected stored MUC password ignored");
             }
         }
 
@@ -10842,11 +10679,12 @@ public class XmppConnectionService extends Service {
     }
 
     void executeMucAffiliationPreflight(final Runnable work) {
-        internalPingExecutor.execute(work);
+        internalPingExecutor.execute(ContentPersistenceDiagnostics.worker(Stage.SERVICE_MUC_PREFLIGHT, work));
     }
 
     ScheduledFuture<?> scheduleMucAffiliationPreflight(final Runnable timeout, final long seconds) {
-        return internalPingExecutor.schedule(timeout, seconds, TimeUnit.SECONDS);
+        return internalPingExecutor.schedule(ContentPersistenceDiagnostics.worker(Stage.SERVICE_MUC_PREFLIGHT, timeout),
+                seconds, TimeUnit.SECONDS);
     }
 
     private void queryMucAffiliationList(
@@ -11755,7 +11593,7 @@ public class XmppConnectionService extends Service {
             final var secretOutcome =
                     new AccountSecretMigrationCoordinatorV1(
                                     getApplicationContext(), databaseBackend)
-                            .migrateAndHydrate(account);
+                            .hydrate(account);
             if (!AccountSecretConnectionPolicyV1.permitsConnection(secretOutcome)) {
                 Log.w(
                         Config.LOGTAG,
@@ -11854,7 +11692,7 @@ public class XmppConnectionService extends Service {
             final long generation, final long packetAtProbe, final PushDeliveryDiagnostics.WakeTrace trace,
             final java.util.function.BooleanSupplier stillPending, final Consumer<Boolean> completion) {
         try {
-            internalPingExecutor.execute(() -> {
+            internalPingExecutor.execute(ContentPersistenceDiagnostics.worker(Stage.SERVICE_PUSH_RECONNECT, () -> {
                 boolean retry = false;
                 try {
                     if (destroyed || findAccountByUuid(account.getUuid()) != account
@@ -11883,7 +11721,7 @@ public class XmppConnectionService extends Service {
                     completion.accept(retry && !destroyed && fossPushWakeBudget.active(
                             account.getUuid(), trace.owner, trace.version, SystemClock.elapsedRealtime()));
                 }
-            });
+            }));
             return true;
         } catch (RejectedExecutionException ignored) {
             // Durable pendingWake and WorkManager retain the recovery path.

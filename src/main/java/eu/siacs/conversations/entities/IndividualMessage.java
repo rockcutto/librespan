@@ -96,7 +96,7 @@ public class IndividualMessage extends Message {
 		} catch (IllegalArgumentException e) {
 			trueCounterpart = null;
 		}
-		return new IndividualMessage(conversation,
+		final var message = new IndividualMessage(conversation,
 				cursor.getString(cursor.getColumnIndexOrThrow(UUID)),
 				cursor.getString(cursor.getColumnIndexOrThrow(CONVERSATION)),
 				jid,
@@ -122,5 +122,7 @@ public class IndividualMessage extends Message {
 				cursor.getString(cursor.getColumnIndexOrThrow(OCCUPANT_ID)),
 				Reaction.fromString(cursor.getString(cursor.getColumnIndexOrThrow(REACTIONS)))
 		);
+		message.suppressStoredPlaintext(cursor);
+		return message;
 	}
 }

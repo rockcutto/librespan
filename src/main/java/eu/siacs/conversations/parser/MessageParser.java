@@ -1,5 +1,6 @@
 package eu.siacs.conversations.parser;
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics;
 import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 import eu.siacs.conversations.persistance.DatabaseBackend;
@@ -765,6 +766,7 @@ public class MessageParser extends AbstractParser
             query.observeTransport(MamDiagnostics.Transport.RESULT_PAGE_CLOSED);
             return;
         }
+        final var persistenceTrace = query == null ? null : query.beginPersistenceDiagnostic();
         long mamParseStarted = 0;
         Long archiveTimestamp = null;
         MamArchiveIdentity.RoomId historicalRoomId = null;
@@ -2862,17 +2864,21 @@ public class MessageParser extends AbstractParser
             mamOutcome(mamResult, false); // Latch before transport can process a subsequent fin.
             throw failure;
         } finally {
-            // Accounting precedes optional diagnostics, including when its clock/log fails.
-            if (mamResult != null) {
-                if (eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundFailure()) {
-                    query.noteRecoveryFailure(MamDiagnostics.Reason.OMEMO_PERSISTENCE);
-                    mamResult.complete(false);
+            try {
+                // Accounting precedes closing the persistence diagnostic.
+                if (mamResult != null) {
+                    if (eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundFailure()) {
+                        query.noteRecoveryFailure(MamDiagnostics.Reason.OMEMO_PERSISTENCE);
+                        mamResult.complete(false);
+                    }
+                    mamResult.close();
                 }
-                mamResult.close();
-            }
-            if (query != null) {
-                query.recoveryResultFinished();
-                query.diagnostics.parsed(mamParseStarted);
+                if (query != null) {
+                    query.recoveryResultFinished();
+                    query.diagnostics.parsed(mamParseStarted);
+                }
+            } finally {
+                ContentPersistenceDiagnostics.end(persistenceTrace);
             }
         }
 

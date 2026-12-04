@@ -55,23 +55,6 @@ public class FtsUtils {
 		return term;
 	}
 
-	public static String toMatchString(List<String> terms) {
-		StringBuilder builder = new StringBuilder();
-		for (String term : terms) {
-			if (builder.length() != 0) {
-				builder.append(' ');
-			}
-			if (isKeyword(term)) {
-				builder.append(term.toUpperCase(Locale.ENGLISH));
-			} else if (term.contains("*") || term.startsWith("-")) {
-				builder.append(term);
-			} else {
-				builder.append(term).append('*');
-			}
-		}
-		return builder.toString();
-	}
-
 	static boolean isKeyword(String term) {
 		return KEYWORDS.contains(term.toUpperCase(Locale.ENGLISH));
 	}

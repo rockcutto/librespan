@@ -29,7 +29,6 @@
 
 package eu.siacs.conversations.services;
 
-import android.database.Cursor;
 import android.os.SystemClock;
 import android.util.Log;
 
@@ -50,7 +49,6 @@ import eu.siacs.conversations.Config;
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.entities.Conversational;
-import eu.siacs.conversations.entities.IndividualMessage;
 import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.entities.StubConversation;
 import eu.siacs.conversations.storage.secure.SecureMessageSearchCandidate;
@@ -61,7 +59,6 @@ import eu.siacs.conversations.storage.secure.SecureMessageSearchHydrationResult;
 import eu.siacs.conversations.storage.secure.SecureMessageSearchRuntime;
 import eu.siacs.conversations.ui.interfaces.OnSearchResultsAvailable;
 import eu.siacs.conversations.utils.Cancellable;
-import eu.siacs.conversations.utils.MessageUtils;
 import eu.siacs.conversations.utils.ReplacingSerialSingleThreadExecutor;
 import eu.siacs.conversations.xmpp.Jid;
 
@@ -108,51 +105,8 @@ public class MessageSearchTask implements Runnable, Cancellable {
 	@Override
 	public void run() {
 		long startTimestamp = SystemClock.elapsedRealtime();
-		Cursor cursor = null;
 		try {
-			final HashMap<String, Conversational> conversationCache = new HashMap<>();
 			final List<Message> result = new ArrayList<>();
-			cursor = xmppConnectionService.databaseBackend.getLegacyMessageSearchCursor(term, uuid);
-			long legacyFtsStopTimestamp = SystemClock.elapsedRealtime();
-			if (isCancelled) {
-				Log.d(Config.LOGTAG, "canceled search task");
-				return;
-			}
-			if (cursor != null && cursor.getCount() > 0) {
-				cursor.moveToFirst();
-				final int indexBody = cursor.getColumnIndex(Message.BODY);
-				final int indexOob = cursor.getColumnIndex(Message.OOB);
-				final int indexConversation = cursor.getColumnIndex(Message.CONVERSATION);
-				final int indexAccount = cursor.getColumnIndex(Conversation.ACCOUNT);
-				final int indexContact = cursor.getColumnIndex(Conversation.CONTACTJID);
-				final int indexMode = cursor.getColumnIndex(Conversation.MODE);
-				final int indexNextCounterpart = cursor.getColumnIndex(Conversation.NEXT_COUNTERPART);
-				do {
-					if (isCancelled) {
-						Log.d(Config.LOGTAG, "canceled search task");
-						return;
-					}
-					final String body = cursor.getString(indexBody);
-					final boolean oob = cursor.getInt(indexOob) > 0;
-					if (MessageUtils.treatAsDownloadable(body,oob)) {
-						continue;
-					}
-					final String conversationUuid = cursor.getString(indexConversation);
-					Conversational conversation = conversationCache.get(conversationUuid);
-					if (conversation == null) {
-						String accountUuid = cursor.getString(indexAccount);
-						String contactJid = cursor.getString(indexContact);
-						String nextCounterpart = cursor.getString(indexNextCounterpart);
-						int mode = cursor.getInt(indexMode);
-						conversation = findOrGenerateStub(conversationUuid, accountUuid, contactJid, mode, nextCounterpart);
-						conversationCache.put(conversationUuid, conversation);
-					}
-					Message message = IndividualMessage.fromCursor(cursor, conversation);
-					if (isSearchVisible(message)) {
-						result.add(message);
-					}
-				} while (cursor.moveToNext());
-			}
 			if (Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT && !isCancelled) {
 				try {
 					final SecureMessageSearchCoordinator secureSearch =
@@ -166,7 +120,7 @@ public class MessageSearchTask implements Runnable, Cancellable {
 				} catch (final Exception exception) {
 					Log.w(
 							Config.LOGTAG,
-							"secure message search failed; returning legacy results",
+							"secure message search failed",
 							exception);
 				}
 			}
@@ -177,14 +131,10 @@ public class MessageSearchTask implements Runnable, Cancellable {
 				return;
 			}
 			long stopTimestamp = SystemClock.elapsedRealtime();
-			Log.d(Config.LOGTAG, "found " + result.size() + " messages in " + (stopTimestamp - startTimestamp) + "ms"+ " (legacy FTS was "+(legacyFtsStopTimestamp - startTimestamp)+"ms)");
+			Log.d(Config.LOGTAG, "found " + result.size() + " messages in " + (stopTimestamp - startTimestamp) + "ms");
 			onSearchResultsAvailable.onSearchResultsAvailable(term, result);
 		} catch (Exception e) {
 			Log.d(Config.LOGTAG, "exception while searching ", e);
-		} finally {
-			if (cursor != null) {
-				cursor.close();
-			}
 		}
 	}
 

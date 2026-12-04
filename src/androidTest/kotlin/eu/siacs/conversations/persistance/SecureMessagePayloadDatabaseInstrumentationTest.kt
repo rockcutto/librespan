@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import eu.siacs.conversations.crypto.axolotl.SQLiteAxolotlStore
 import eu.siacs.conversations.entities.Account
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
@@ -13,7 +14,7 @@ import eu.siacs.conversations.services.MessageArchiveService
 import eu.siacs.conversations.services.XmppConnectionService
 import eu.siacs.conversations.services.MamDiagnostics.Reason
 import eu.siacs.conversations.storage.secure.DatabaseSecureMessagePayloadCoordinator
-import eu.siacs.conversations.storage.secure.MessagePayloadClassification
+import eu.siacs.conversations.storage.secure.OmemoSessionVaultException
 import eu.siacs.conversations.storage.secure.RuntimeSecureContentStore
 import eu.siacs.conversations.storage.secure.SecureContentAccountRegistry
 import eu.siacs.conversations.storage.secure.SecureContentMetadata
@@ -48,6 +49,7 @@ import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.whispersystems.libsignal.SignalProtocolAddress
 
 /** Real SQLCipher DB + RuntimeSecureContentStore coverage for protected message payloads. */
 @RunWith(AndroidJUnit4::class)
@@ -71,115 +73,177 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
     }
 
     @Test
-    fun legacyBodyClassificationIsDerivedWithoutBackfill() {
-        val fixture = insertOutgoingTextMessage()
-
-        assertEquals(
-            MessagePayloadClassification.LEGACY_PLAINTEXT,
-            databaseBackend.getMessagePayloadClassification(
-                fixture.accountUuid,
-                fixture.messageUuid,
-            ),
+    fun unexpectedStoredTextIsUnavailableOnBothReadPathsAndSurvivesMetadataUpdate() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
         )
-        assertEquals(1L, databaseBackend.countLegacyPlaintextMessages(fixture.accountUuid))
+        val legacy = mamReplay(room).also {
+            it.serverMsgId = "unexpected-legacy"
+        }
+        val originalBody = legacy.body
+        databaseBackend.writableDatabase.insertOrThrow(Message.TABLENAME, null, legacy.contentValues)
 
-        assertTrue(
-            databaseBackend.claimSecureMessagePayloadMode(
-                fixture.accountUuid,
-                fixture.messageUuid,
-                SecureMessagePayloadMode.PENDING,
-            ),
-        )
-        assertEquals(
-            MessagePayloadClassification.PENDING,
-            databaseBackend.getMessagePayloadClassification(
-                fixture.accountUuid,
-                fixture.messageUuid,
-            ),
-        )
-        assertEquals(0L, databaseBackend.countLegacyPlaintextMessages(fixture.accountUuid))
-
-        // Classification alone does not scrub the historical body. Body retirement belongs to
-        // the later migration checkpoint after a verified SCS commit.
-        val cursor =
-            databaseBackend.readableDatabase.query(
-                Message.TABLENAME,
-                arrayOf(Message.BODY),
-                Message.UUID + "=?",
-                arrayOf(fixture.messageUuid),
-                null,
-                null,
-                null,
-            )
-        cursor.use {
+        val restored = databaseBackend.getMessageWithServerMsgId(room, "unexpected-legacy")
+        val detached = databaseBackend.getMessagesByLocalUuids(room, listOf(legacy.uuid)).single()
+        for (message in listOf(restored, detached)) {
+            assertEquals(SecureMessagePayloadMode.UNAVAILABLE, message.secureMessagePayloadMode)
+            assertEquals("", message.body)
+            assertNull(message.bodyForSecurePublication)
+            databaseBackend.loadSecureMessagePayloadModes(room.account.uuid, listOf(message))
+            assertEquals(SecureMessagePayloadMode.UNAVAILABLE, message.secureMessagePayloadMode)
+        }
+        assertTrue(databaseBackend.updateMessage(restored, true))
+        databaseBackend.readableDatabase.query(
+            Message.TABLENAME,
+            arrayOf(Message.BODY),
+            Message.UUID + "=?",
+            arrayOf(legacy.uuid),
+            null, null, null,
+        ).use {
             assertTrue(it.moveToFirst())
-            assertEquals("legacy-body-sentinel", it.getString(0))
+            assertEquals(originalBody, it.getString(0))
         }
+        assertNull(databaseBackend.getSecureMessagePayloadMode(room.account.uuid, legacy.uuid))
     }
 
     @Test
-    fun sqliteResidueCleanupRefusesWhileLegacyBodyRemains() {
-        val fixture = insertOutgoingTextMessage()
-
-        val result = databaseBackend.cleanupMigratedLegacyPlaintextResidue()
-
-        assertFalse(result.eligible)
-        assertEquals(1L, result.plaintextBodyRowsBefore)
-        assertFalse(result.completed)
-        assertEquals(
-            MessagePayloadClassification.LEGACY_PLAINTEXT,
-            databaseBackend.getMessagePayloadClassification(
-                fixture.accountUuid,
-                fixture.messageUuid,
-            ),
+    fun oobAndDownloadableMetadataSurviveWriteAndBothCursorReaders() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
         )
-    }
-
-    @Test
-    fun sqliteResidueCleanupRebuildsFtsTruncatesWalAndVacuumsAfterBodyRetirement() {
-        val db = databaseBackend.writableDatabase
-
-        db.rawQuery("PRAGMA journal_mode=WAL", null).use { cursor ->
-            assertTrue(cursor.moveToFirst())
-            assertEquals("wal", cursor.getString(0).lowercase())
-        }
-
-        val fixture = insertOutgoingTextMessage()
-        db.execSQL(
-            "UPDATE " + Message.TABLENAME + " SET " + Message.BODY + "='' WHERE " +
-                Message.UUID + "=?",
-            arrayOf(fixture.messageUuid),
-        )
-
-        val result = databaseBackend.cleanupMigratedLegacyPlaintextResidue()
-
-        val journalMode =
-            databaseBackend.readableDatabase
-                .rawQuery("PRAGMA journal_mode", null)
-                .use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getString(0)
-                    else "unknown"
+        val service = object : XmppConnectionService() {
+            init { attachBaseContext(this@SecureMessagePayloadDatabaseInstrumentationTest.context) }
+        }.also { it.databaseBackend = databaseBackend }
+        val url = "https://example.test/oob"
+        val oobBody = "$url|4096"
+        val downloadable = "https://example.test/download#" + "a0".repeat(44)
+        val written = buildList {
+            for (type in listOf(Message.TYPE_TEXT, Message.TYPE_PRIVATE)) {
+                for ((body, oob) in listOf(oobBody to true, downloadable to false)) {
+                    val message = mamReplay(room, body).also {
+                        it.type = type
+                        it.setOob(oob)
+                        it.serverMsgId = freshId("attachment")
+                    }
+                    assertFalse(XmppConnectionService.isProtectedTextCandidate(message))
+                    assertTrue(service.persistIncomingMamMessage(message))
+                    assertNull(databaseBackend.getSecureMessagePayloadMode(room.account.uuid, message.uuid))
+                    add(Triple(message, body, oob))
                 }
+            }
+        }
 
-        println(
-            "SCS_SQLITE_CLEANUP " +
-                "journalMode=$journalMode " +
-                "checkpointBusy=${result.walCheckpointBusy} " +
-                "walFrames=${result.walFramesRemaining} " +
-                "freelist=${result.freelistPagesAfterVacuum} " +
-                "completed=${result.completed}"
+        reopenDatabase()
+        for ((writtenMessage, body, oob) in written) {
+            for (restored in readThroughBothCursors(room, writtenMessage)) {
+                assertEquals(writtenMessage.type, restored.type)
+                assertEquals(oob, restored.isOOb())
+                assertEquals(body, restored.body)
+                assertEquals(!oob, restored.treatAsDownloadable())
+                if (oob) {
+                    assertEquals(url, restored.fileParams.url)
+                    assertEquals(4096L, restored.fileParams.getSize())
+                }
+                assertFalse(XmppConnectionService.isProtectedTextCandidate(restored))
+                databaseBackend.loadSecureMessagePayloadModes(room.account.uuid, listOf(restored))
+                assertNull(restored.secureMessagePayloadMode)
+                assertEquals(body, restored.body)
+            }
+        }
+    }
+
+    @Test
+    fun protectedTextReopensWithoutFallbackEvenWithAttachmentShapedSqlBody() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val accountUuid = room.account.uuid
+        val registry = registeredRegistry(accountUuid)
+        val repo = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(RuntimeSecureContentStore(context, registry), databaseBackend),
+            databaseBackend,
+        )
+        val plaintext = "https://example.test/ordinary-link"
+        val written = listOf(Message.TYPE_TEXT, Message.TYPE_PRIVATE).map { type ->
+            mamReplay(room, plaintext).also {
+                it.type = type
+                it.serverMsgId = freshId("protected")
+                assertTrue(XmppConnectionService.isProtectedTextCandidate(it))
+                repo.publishInitial(it)
+            }
+        }
+        reopenDatabase()
+        val reopenedRepo = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(RuntimeSecureContentStore(context, registry), databaseBackend),
+            databaseBackend,
+        )
+        for (message in written) {
+            for (restored in readThroughBothCursors(room, message)) {
+                assertEquals("", restored.body)
+                databaseBackend.loadSecureMessagePayloadModes(accountUuid, listOf(restored))
+                assertEquals(SecureMessagePayloadMode.PROTECTED, restored.secureMessagePayloadMode)
+                assertTrue(reopenedRepo.hydrate(restored))
+                assertEquals(plaintext, restored.body)
+            }
+        }
+
+        // Even a conflicting OOB flag or downloadable URL is not presentation authority.
+        for ((message, metadata) in written.zip(listOf(
+            "https://example.test/stale|64" to 1,
+            "https://example.test/stale-download#" + "a0".repeat(44) to 0,
+        ))) {
+            databaseBackend.writableDatabase.execSQL(
+                "UPDATE messages SET body=?,oob=? WHERE uuid=?",
+                arrayOf(metadata.first, metadata.second, message.uuid),
+            )
+            for (restored in readThroughBothCursors(room, message)) {
+                assertEquals(SecureMessagePayloadMode.UNAVAILABLE, restored.secureMessagePayloadMode)
+                assertEquals("", restored.body)
+                assertNull(restored.bodyForSecurePublication)
+            }
+        }
+    }
+
+    private fun reopenDatabase() {
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+    }
+
+    private fun readThroughBothCursors(room: Conversation, written: Message): List<Message> =
+        listOf(
+            requireNotNull(databaseBackend.getMessageWithServerMsgId(room, written.serverMsgId)),
+            databaseBackend.getMessagesByLocalUuids(room, listOf(written.uuid)).single(),
         )
 
-        assertTrue(result.eligible)
-        assertTrue(result.secureDeleteEnabled)
-        assertTrue(result.ftsCanaryObservedBeforeRebuild)
-        assertTrue(result.ftsCanaryAbsentAfterRebuild)
-        assertTrue(result.ftsIntegrityVerified)
-        assertEquals(0, result.walCheckpointBusy)
-        assertEquals(0, result.walFramesRemaining)
-        assertEquals(0L, result.freelistPagesAfterVacuum)
-        assertEquals(0L, result.plaintextBodyRowsAfter)
-        assertTrue(result.completed)
+    @Test
+    fun legacyPrivateSessionIsRejectedWithoutRewritingItsRow() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val address = SignalProtocolAddress("peer@example.test", 19)
+        val session = ContentValues().apply {
+            put(SQLiteAxolotlStore.ACCOUNT, room.account.uuid)
+            put(SQLiteAxolotlStore.NAME, address.name)
+            put(SQLiteAxolotlStore.DEVICE_ID, address.deviceId)
+            put(SQLiteAxolotlStore.KEY, "legacy-session-sentinel")
+        }
+        databaseBackend.writableDatabase.insertOrThrow(SQLiteAxolotlStore.SESSION_TABLENAME, null, session)
+        try {
+            databaseBackend.loadSession(room.account, address)
+            fail("expected blocked legacy private record")
+        } catch (rejected: OmemoSessionVaultException) {
+            assertEquals("READ_LEGACY_PRIVATE_RECORD", rejected.reason)
+        }
+        databaseBackend.readableDatabase.query(
+            SQLiteAxolotlStore.SESSION_TABLENAME,
+            arrayOf(SQLiteAxolotlStore.KEY),
+            SQLiteAxolotlStore.ACCOUNT + "=? AND " + SQLiteAxolotlStore.NAME + "=?",
+            arrayOf(room.account.uuid, address.name),
+            null, null, null,
+        ).use {
+            assertTrue(it.moveToFirst())
+            assertEquals("legacy-session-sentinel", it.getString(0))
+        }
     }
 
     @Test
@@ -853,7 +917,9 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
             val handle = connection.javaClass.getDeclaredMethod("handleInboundMessage", Runnable::class.java)
                 .also { it.isAccessible = true }
             val slot = requireNotNull(connection.inboundMucDeliveryUuid())
-            val incoming = mamReplay(room).also {
+            val body = if (protectedText) "historical" else "https://example.test/attachment"
+            val incoming = mamReplay(room, body).also {
+                it.setOob(!protectedText)
                 it.uuid = slot
                 it.serverMsgId = null
                 it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("live-client", null, true) { true })
@@ -890,7 +956,7 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
                     databaseBackend.loadSecureMessagePayloadModes(account.uuid, listOf(row))
                     assertTrue(reopenedRepo.hydrate(row))
                 }
-                assertEquals("historical", row.body)
+                assertEquals(body, row.body)
                 assertEquals(0, handled.getInt(connection))
             })
             assertEquals(1, handled.getInt(connection))

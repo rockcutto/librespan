@@ -31,9 +31,6 @@ import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.entities.PresenceTemplate;
 import eu.siacs.conversations.entities.Roster;
 import eu.siacs.conversations.entities.ServiceDiscoveryResult;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextMessageRecord;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextSqliteCleanupResult;
-import eu.siacs.conversations.storage.secure.MessagePayloadClassification;
 import eu.siacs.conversations.storage.secure.SecureContentMetadataStore;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadPublicationRecord;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadRetirementRecord;
@@ -150,7 +147,6 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     ArrayList<Message> getMessagesByLocalUuids(
             Conversational conversation, Collection<String> uuids);
     ArrayList<Message> getMessages(Conversation conversation, int limit, long timestamp, boolean isForward);
-    Cursor getLegacyMessageSearchCursor(final List<String> term, final String uuid);
     List<String> markFileAsDeleted(final File file, final boolean internal);
     void markFileAsDeleted(List<String> uuids);
     void markFilesAsChanged(List<FilePathInfo> files);
@@ -331,17 +327,8 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     List<Jid> getAccountJids(final boolean enabledOnly);
     boolean updateAccount(Account account);
 
-    /** Retires only the v1 migrated authentication secrets from the legacy account row. */
-    boolean scrubMigratedAccountSecrets(String accountUuid);
-
-    /** Exact verification used before the Vault migration journal may become COMMITTED. */
+    /** Checks that the account row contains no legacy authentication secrets. */
     boolean areMigratedAccountSecretsScrubbed(String accountUuid);
-
-    /**
-     * Transitional source for the v1 Vault migration only. Callers must not use this after the
-     * migration journal is authoritative.
-     */
-    Map<String, String> getLegacyAccountAuthenticationSecrets(String accountUuid);
 
     boolean deleteAccount(final Account account);
     boolean updateMessage(final Message message, final boolean includeBody);
@@ -406,53 +393,6 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     /** Account-scoped classification for incoming or outgoing text/private messages. */
     boolean isTextMessageForAccount(String accountUuid, String messageUuid);
-
-    /**
-     * Exact local storage/protection classification. LEGACY_PLAINTEXT is derived from the durable
-     * Message.body fact and absence of a protected-mode row; it is never treated as Secure Content.
-     */
-    MessagePayloadClassification getMessagePayloadClassification(
-            String accountUuid, String messageUuid);
-
-    /** Cheap inventory for future bounded legacy-text migration and coverage reporting. */
-    long countLegacyPlaintextMessages(String accountUuid);
-
-    /**
-     * Returns at most a small keyset page of durable LEGACY_PLAINTEXT rows.
-     *
-     * The plaintext is a short-lived migration input only. Implementations must scope by account,
-     * exclude any row that already has a secure mode, and order by Message rowid so callers can
-     * make forward progress without an OFFSET scan.
-     */
-    List<LegacyPlaintextMessageRecord> getLegacyPlaintextMessageBatch(
-            String accountUuid, long afterRowId, int limit);
-
-    /**
-     * Returns the newest remaining LEGACY_PLAINTEXT rows for low-priority background migration.
-     *
-     * This is intentionally separate from the ascending keyset boundary used by explicit bounded
-     * callers. No OFFSET is allowed; rows that successfully migrate naturally disappear from the
-     * next newest-first selection.
-     */
-    List<LegacyPlaintextMessageRecord> getNewestLegacyPlaintextMessageBatch(
-            String accountUuid, int limit);
-
-    /**
-     * Atomically promotes one already-published legacy payload to PROTECTED and retires its
-     * Message.body plaintext. The exact account/message/content relation and expected body must
-     * still match; otherwise the operation fails without modifying the legacy row.
-     */
-    boolean finalizeLegacyPlaintextMigration(
-            String accountUuid,
-            String messageUuid,
-            String expectedBody,
-            SecureMessagePayloadReference reference);
-
-    /**
-     * Performs the expensive one-shot SQLite residue cleanup only when no TEXT/PRIVATE body
-     * plaintext remains. Implementations must fail closed instead of deleting unresolved bodies.
-     */
-    LegacyPlaintextSqliteCleanupResult cleanupMigratedLegacyPlaintextResidue();
 
     /** Durable fail-closed classification for an explicitly selected protected outgoing text. */
     SecureMessagePayloadMode getSecureMessagePayloadMode(String accountUuid, String messageUuid);
@@ -687,8 +627,6 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
             Account account, String name, IdentityKey identityKey, FingerprintStatus status);
     void storeOwnIdentityKeyPair(Account account, IdentityKeyPair identityKeyPair);
     boolean retireProtectedAccountScopedSecrets(Account account);
-    int migrateLegacyPrivateCryptoStateBatch(Account account, int limit);
-    boolean hasLegacyPrivateCryptoState(Account account);
     void resetOwnAxolotlStateForRestore(Account account);
     void wipeAxolotlDb(Account account);
     List<ShortcutService.FrequentContact> getFrequentContacts(final int days);

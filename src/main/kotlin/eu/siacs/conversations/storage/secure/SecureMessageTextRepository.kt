@@ -1,5 +1,6 @@
 package eu.siacs.conversations.storage.secure
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage
 import android.os.SystemClock
 import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
 import eu.siacs.conversations.entities.Conversation
@@ -116,7 +117,9 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         val accountUuid = message.conversation.account.uuid
         try {
             val created = try {
-                databaseBackend.createProtectedTextMessage(message, accountUuid)
+                persistenceStage(Stage.SCS_METADATA_WRITE) {
+                    databaseBackend.createProtectedTextMessage(message, accountUuid)
+                }
             } catch (error: RuntimeException) {
                 failure?.accept(Reason.SCS_METADATA_WRITE)
                 throw error
@@ -155,14 +158,18 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         }
         val account = replay.conversation.account.uuid
         try {
-            synchronized(coordinator) {
+            coordinatorMonitor(coordinator) {
                 if (!ownsStream.asBoolean) return Reason.SCS_UNAVAILABLE
-                val journals = databaseBackend.getSecureMessagePayloadPublications(account, uuid)
+                val journals = persistenceStage(Stage.SCS_RECOVERY_SCAN) {
+                    databaseBackend.getSecureMessagePayloadPublications(account, uuid)
+                }
                 if (journals.isNotEmpty()) {
                     val journal = journals.singleOrNull() ?: return Reason.SCS_JOURNAL_CONFLICT
                     val databaseCoordinator = coordinator as? DatabaseSecureMessagePayloadCoordinator
                         ?: return Reason.SCS_UNAVAILABLE
-                    val failure = databaseCoordinator.recoverMamOriginal(replay, journal, utf8, smSlot, ownsStream)
+                    val failure = persistenceStage(Stage.SCS_RECOVER_ORIGINAL) {
+                        databaseCoordinator.recoverMamOriginal(replay, journal, utf8, smSlot, ownsStream)
+                    }
                     if (failure != null) return failure
                 }
                 if (databaseBackend.getSecureMessagePayloadMode(account, uuid) == SecureMessagePayloadMode.PROTECTED) {
@@ -178,7 +185,10 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                     }
                 }
                 if (!ownsStream.asBoolean) return Reason.SCS_UNAVAILABLE
-                if (!databaseBackend.reserveMamProtectedOriginal(replay, uuid, smSlot)) {
+                val reserved = persistenceStage(Stage.SCS_RESERVE) {
+                    databaseBackend.reserveMamProtectedOriginal(replay, uuid, smSlot)
+                }
+                if (!reserved) {
                     return if (smSlot == null) databaseBackend.mamOriginalReservationFailure(replay, uuid)
                     else Reason.SCS_RESERVATION_REJECTED
                 }
@@ -256,7 +266,9 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     ): SecureMessagePayloadReference {
         val context = contextOf(message)
         val session = try {
-            prepared ?: coordinator.beginProtectedTextWrite(context)
+            prepared ?: persistenceStage(Stage.SCS_STORE_BEGIN) {
+                coordinator.beginProtectedTextWrite(context)
+            }
         } catch (error: Exception) {
             failure?.accept(Reason.SCS_STORE_BEGIN)
             throw error
@@ -266,16 +278,20 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         var failedStage = Reason.SCS_STORE_WRITE
         try {
             val writeStartedAt = SystemClock.elapsedRealtime()
-            session.openPlaintextOutputStream().use { output ->
-                // Avoid InputStream.copyTo(): it allocates an internal plaintext copy buffer that
-                // the caller cannot zeroize. RuntimeSecureContentStore validates the crypto epoch
-                // on write(ByteArray), so write the owned mutable buffer directly.
-                output.write(plaintext)
+            persistenceStage(Stage.SCS_STORE_WRITE) {
+                session.openPlaintextOutputStream().use { output ->
+                    // Avoid InputStream.copyTo(): it allocates an internal plaintext copy buffer that
+                    // the caller cannot zeroize. RuntimeSecureContentStore validates the crypto epoch
+                    // on write(ByteArray), so write the owned mutable buffer directly.
+                    output.write(plaintext)
+                }
             }
             SecureTextPayload.logStage(plaintext.size, "store_write", writeStartedAt)
             val commitStartedAt = SystemClock.elapsedRealtime()
             failedStage = Reason.SCS_PUBLICATION_COMMIT
-            session.commitAndPublish(plaintext)
+            persistenceStage(Stage.SCS_PUBLICATION) {
+                session.commitAndPublish(plaintext)
+            }
             SecureTextPayload.logStage(plaintext.size, "store_commit", commitStartedAt)
             completed = true
             failedStage = Reason.SCS_PAYLOAD_VERIFY
@@ -494,7 +510,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     }
 
     /**
-     * Returns legacy text only for an unclassified message. A body stays available only while its
+     * Returns the current body for an unclassified message. Protected text stays available only while its
      * verified cache entry owns the Message; otherwise it is read and terminally verified again.
      */
     fun resolveForTransport(message: Message): String? {
@@ -525,95 +541,6 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         }
         readAndCache(message)
         return true
-    }
-
-    data class LegacyLoadedPageMigrationResult(
-        val selected: Int,
-        val migrated: Int,
-        val skipped: Int,
-        val failed: Int,
-        val refreshed: Int,
-    )
-
-    /**
-     * Migrates only legacy plaintext already present in this loaded page.
-     *
-     * No database sweep or OFFSET scan is performed. At most [maximumMessages] resident Messages
-     * are attempted, and every successful durable migration is read back through terminal SCS
-     * verification before the resident Message is atomically switched to protected presentation.
-     */
-    fun migrateLegacyLoadedPage(
-        messages: List<Message>,
-        maximumMessages: Int = DEFAULT_LAZY_MIGRATION_BATCH_SIZE,
-    ): LegacyLoadedPageMigrationResult {
-        require(maximumMessages in 1..MAXIMUM_LAZY_MIGRATION_BATCH_SIZE) {
-            "legacy loaded-page migration batch is out of bounds"
-        }
-        val candidates =
-            messages
-                .asSequence()
-                .filter { it.hasLegacyPlaintextBody() }
-                .take(maximumMessages)
-                .toList()
-        if (candidates.isEmpty()) {
-            return LegacyLoadedPageMigrationResult(0, 0, 0, 0, 0)
-        }
-
-        val migrator = LegacyPlaintextMessageMigrator(databaseBackend, coordinator)
-        var migrated = 0
-        var skipped = 0
-        var failed = 0
-        var refreshed = 0
-        candidates.forEach { message ->
-            val accountUuid = message.conversation.account.uuid
-            val expectedBody = message.bodyForSecurePublication
-            if (expectedBody.isNullOrEmpty()) {
-                skipped += 1
-                return@forEach
-            }
-            when (
-                migrator.migrateLoadedMessage(
-                    accountUuid = accountUuid,
-                    messageUuid = message.uuid,
-                    expectedBody = expectedBody,
-                )
-            ) {
-                LegacyPlaintextMessageMigrator.ItemResult.MIGRATED -> migrated += 1
-                LegacyPlaintextMessageMigrator.ItemResult.SKIPPED -> skipped += 1
-                LegacyPlaintextMessageMigrator.ItemResult.FAILED -> {
-                    failed += 1
-                    return@forEach
-                }
-            }
-
-            if (databaseBackend.getSecureMessagePayloadMode(accountUuid, message.uuid) ==
-                SecureMessagePayloadMode.PROTECTED
-            ) {
-                // Durable classification is authoritative immediately. Clearing the resident
-                // legacy body before read-back prevents any later includeBody update from
-                // re-persisting plaintext if SCS verification temporarily fails.
-                message.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
-                try {
-                    readVerified(
-                        message = message,
-                        cacheResult = true,
-                        readPlan = null,
-                        promoteLegacy = false,
-                    )
-                    refreshed += 1
-                } catch (_: Exception) {
-                    // Fail closed in-memory. A future normal page hydration retries the SCS read.
-                    message.clearVerifiedProtectedBody()
-                }
-            }
-        }
-        return LegacyLoadedPageMigrationResult(
-            selected = candidates.size,
-            migrated = migrated,
-            skipped = skipped,
-            failed = failed,
-            refreshed = refreshed,
-        )
     }
 
     @Synchronized
@@ -702,24 +629,30 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         readPlan: SecureMessagePayloadReadPlan? = null,
         pinPreview: Boolean = false,
     ): SecureMessagePayloadReference =
-        readVerified(
-            message,
-            cacheResult = true,
-            readPlan = readPlan,
-            promoteLegacy = false,
-            pinPreview = pinPreview,
-        )
+        persistenceStage(Stage.REPOSITORY_HOLD, this) {
+            persistenceStage(Stage.SCS_VERIFY) {
+                readVerified(
+                    message,
+                    cacheResult = true,
+                    readPlan = readPlan,
+                    pinPreview = pinPreview,
+                )
+            }
+        }
 
     @Synchronized
     @Throws(IOException::class)
     private fun readForSearch(message: Message): SecureMessagePayloadReference =
-        readVerified(
-            message,
-            cacheResult = false,
-            readPlan = null,
-            promoteLegacy = false,
-            pinPreview = false,
-        )
+        persistenceStage(Stage.REPOSITORY_HOLD, this) {
+            persistenceStage(Stage.SCS_VERIFY) {
+                readVerified(
+                    message,
+                    cacheResult = false,
+                    readPlan = null,
+                    pinPreview = false,
+                )
+            }
+        }
 
     /**
      * A resident Message may predate an atomic SQLCipher retirement.
@@ -743,7 +676,6 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         message: Message,
         cacheResult: Boolean,
         readPlan: SecureMessagePayloadReadPlan?,
-        promoteLegacy: Boolean,
         pinPreview: Boolean = false,
     ): SecureMessagePayloadReference {
         rejectDurablyRetracted(message)
@@ -782,7 +714,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             val cached = cache[key] ?: previewCache[key]
             if (cached != null && cached.generation == generation) {
                 rejectDurablyRetracted(message)
-                applyVerifiedBody(message, cached.text, persistedReference, promoteLegacy, generation)
+                applyVerifiedBody(message, cached.text, persistedReference, generation)
                 rejectDurablyRetracted(message)
                 val refreshedEntry = CacheEntry(cached.text, WeakReference(message), generation)
                 cache[key] = refreshedEntry
@@ -838,7 +770,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 snapshot.metadata.namespace,
             )
             rejectDurablyRetracted(message)
-            applyVerifiedBody(message, text, reference, promoteLegacy, generation)
+            applyVerifiedBody(message, text, reference, generation)
             rejectDurablyRetracted(message)
             if (cacheResult) {
                 val key =
@@ -891,13 +823,10 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         message: Message,
         text: String,
         reference: SecureMessagePayloadReference,
-        promoteLegacy: Boolean,
         generation: Long,
     ) {
         if (message.isModerated || message.isRetracted) return
-        if (promoteLegacy) {
-            message.promoteLegacyToVerifiedProtectedBody(text)
-        } else if (trackEditPresentation) {
+        if (trackEditPresentation) {
             if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
                 throw IOException("Protected edit presentation was revoked")
             }
@@ -923,7 +852,5 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     companion object {
         const val DEFAULT_CACHE_SIZE = 256
         const val DEFAULT_PREVIEW_CACHE_SIZE = 128
-        const val DEFAULT_LAZY_MIGRATION_BATCH_SIZE = 4
-        const val MAXIMUM_LAZY_MIGRATION_BATCH_SIZE = 8
     }
 }

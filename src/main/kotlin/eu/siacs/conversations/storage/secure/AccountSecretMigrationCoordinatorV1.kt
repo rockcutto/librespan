@@ -9,7 +9,6 @@ import eu.siacs.conversations.entities.Account
 import eu.siacs.conversations.persistance.DatabaseBackend
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
-import org.json.JSONObject
 
 enum class AccountSecretMigrationOutcomeV1 {
     COMMITTED,
@@ -39,15 +38,15 @@ internal class AccountSecretMigrationCoordinatorV1 @JvmOverloads constructor(
     private val store: AccountSecretMigrationStoreV1 =
         AccountSecretMigrationStoreV1(context.applicationContext),
 ) {
-    private val applicationContext = context.applicationContext
-
-    fun migrateAndHydrate(account: Account): AccountSecretMigrationOutcomeV1 {
+    fun hydrate(account: Account): AccountSecretMigrationOutcomeV1 {
+        if (!database.areMigratedAccountSecretsScrubbed(account.uuid)) {
+            account.clearTransientAuthenticationSecrets()
+            return AccountSecretMigrationOutcomeV1.FAILED
+        }
         val accountUuid = account.uuid
         return when (val read = store.read(accountUuid)) {
             AccountSecretMigrationReadResultV1.Corrupt ->
-                if (database.areMigratedAccountSecretsScrubbed(accountUuid) &&
-                    hydrateKnownAuthSecretsReadOnly(account)
-                ) {
+                if (hydrateKnownAuthSecretsReadOnly(account)) {
                     AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
                 } else {
                     AccountSecretMigrationOutcomeV1.FAILED
@@ -56,104 +55,33 @@ internal class AccountSecretMigrationCoordinatorV1 @JvmOverloads constructor(
                 when (read.record.phase) {
                     AccountSecretMigrationPhaseV1.PREPARED ->
                         completePrepared(account, read.record)
-                    AccountSecretMigrationPhaseV1.COMMITTED -> {
-                        if (!database.areMigratedAccountSecretsScrubbed(accountUuid)) {
-                            AccountSecretMigrationOutcomeV1.FAILED
-                        } else if (read.record.expectedMask == 0) {
-                            when {
-                                hydrateKnownAuthSecretsReadOnly(account) ->
-                                    AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
-                                AccountSecretAuthorityPolicyV1.emptyMaskCanHydrate(
-                                    account.getPrivateKeyAlias(),
-                                ) -> {
-                                    // Client-certificate authentication legitimately has no
-                                    // password/FAST/pre-auth secret in Account Secret Vault.
-                                    account.markSecretVaultHydrated()
-                                    AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
-                                }
-                                else ->
-                                    AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
-                            }
+                    AccountSecretMigrationPhaseV1.COMMITTED ->
+                        if (read.record.expectedMask == 0) {
+                            hydrateWithoutMask(account, journalCommitted = true)
                         } else if (hydrateFromVault(account, read.record.expectedMask)) {
                             AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
                         } else {
                             AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
                         }
-                    }
                 }
-            AccountSecretMigrationReadResultV1.Absent ->
-                if (database.areMigratedAccountSecretsScrubbed(accountUuid) &&
-                    hydrateKnownAuthSecretsReadOnly(account)
-                ) {
-                    AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
-                } else {
-                    migrateLegacy(account)
-                }
+            AccountSecretMigrationReadResultV1.Absent -> hydrateWithoutMask(account, journalCommitted = false)
         }
     }
 
-    fun migrateNewAccount(account: Account): AccountSecretMigrationOutcomeV1 =
-        migrateAndHydrate(account)
-
-    private fun migrateLegacy(account: Account): AccountSecretMigrationOutcomeV1 {
-        if (!vault.isWriteAvailable(account.uuid)) {
-            account.clearTransientAuthenticationSecrets()
-            return AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
+    private fun hydrateWithoutMask(
+        account: Account,
+        journalCommitted: Boolean,
+    ): AccountSecretMigrationOutcomeV1 {
+        if (hydrateKnownAuthSecretsReadOnly(account)) {
+            return AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
         }
-        val secrets = collectLegacySecrets(account.uuid)
-        val expectedMask = secrets.fold(0) { mask, secret -> mask or secret.bit }
-        val evidence = MessageDigest.getInstance("SHA-256")
-        try {
-            for (secret in secrets) {
-                val bytes = secret.value.toByteArray(StandardCharsets.UTF_8)
-                try {
-                    when (vault.put(secret.key(account.uuid), bytes)) {
-                        is AccountSecretVaultResultV1.Success -> Unit
-                        is AccountSecretVaultResultV1.Failure ->
-                            return AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
-                    }
-                    when (val opened = vault.open(secret.key(account.uuid))) {
-                        is AccountSecretVaultResultV1.Failure ->
-                            return AccountSecretMigrationOutcomeV1.FAILED
-                        is AccountSecretVaultResultV1.Success -> {
-                            val value = opened.value ?: return AccountSecretMigrationOutcomeV1.FAILED
-                            value.use {
-                                val matches =
-                                    it.useBytes { stored ->
-                                        MessageDigest.isEqual(bytes, stored)
-                                    }
-                                if (!matches) {
-                                    return AccountSecretMigrationOutcomeV1.FAILED
-                                }
-                            }
-                        }
-                    }
-                    evidence.update(secret.type.wireName.toByteArray(StandardCharsets.UTF_8))
-                    evidence.update(0.toByte())
-                    evidence.update(bytes)
-                } finally {
-                    bytes.fill(0)
-                }
-            }
-
-            val digest = evidence.digest()
-            val now = System.currentTimeMillis().coerceAtLeast(1L)
-            val prepared =
-                AccountSecretMigrationRecordV1(
-                    accountUuid = account.uuid,
-                    phase = AccountSecretMigrationPhaseV1.PREPARED,
-                    expectedMask = expectedMask,
-                    evidenceValue = digest,
-                    updatedAt = now,
-                )
-            digest.fill(0)
-            if (!store.write(prepared)) {
-                return AccountSecretMigrationOutcomeV1.FAILED
-            }
-            return completePrepared(account, prepared)
-        } catch (_: Exception) {
-            return AccountSecretMigrationOutcomeV1.FAILED
+        if (AccountSecretAuthorityPolicyV1.emptyMaskCanHydrate(account.getPrivateKeyAlias()) &&
+            (journalCommitted || vault.isWriteAvailable(account.uuid))
+        ) {
+            account.markSecretVaultHydrated()
+            return AccountSecretMigrationOutcomeV1.ALREADY_COMMITTED
         }
+        return AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
     }
 
     private fun completePrepared(
@@ -162,12 +90,6 @@ internal class AccountSecretMigrationCoordinatorV1 @JvmOverloads constructor(
     ): AccountSecretMigrationOutcomeV1 {
         if (!verifyPreparedEvidence(account.uuid, record)) {
             return AccountSecretMigrationOutcomeV1.LOCKED_OR_UNAVAILABLE
-        }
-        if (!database.scrubMigratedAccountSecrets(account.uuid)) {
-            return AccountSecretMigrationOutcomeV1.FAILED
-        }
-        if (!database.areMigratedAccountSecretsScrubbed(account.uuid)) {
-            return AccountSecretMigrationOutcomeV1.FAILED
         }
         val committed =
             AccountSecretMigrationRecordV1(
@@ -262,7 +184,7 @@ internal class AccountSecretMigrationCoordinatorV1 @JvmOverloads constructor(
         return hydratedAny
     }
 
-    fun hydrateFromVault(
+    private fun hydrateFromVault(
         account: Account,
         expectedMaskOverride: Int? = null,
     ): Boolean {
@@ -311,30 +233,6 @@ internal class AccountSecretMigrationCoordinatorV1 @JvmOverloads constructor(
         }
         account.markSecretVaultHydrated()
         return true
-    }
-
-    private fun collectLegacySecrets(accountUuid: String): List<LegacySecret> {
-        val legacy = database.getLegacyAccountAuthenticationSecrets(accountUuid)
-        val result = ArrayList<LegacySecret>(3)
-        legacy[Account.PASSWORD]?.takeIf { it.isNotEmpty() }?.let {
-            result += LegacySecret(Secret.PASSWORD, it)
-        }
-        legacy[Account.FAST_TOKEN]?.takeIf { it.isNotEmpty() }?.let {
-            result += LegacySecret(Secret.FAST_TOKEN, it)
-        }
-        legacy[Account.KEY_PRE_AUTH_REGISTRATION_TOKEN]
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { result += LegacySecret(Secret.PRE_AUTH, it) }
-        return result
-    }
-
-    private data class LegacySecret(
-        val secret: Secret,
-        val value: String,
-    ) {
-        val bit: Int get() = secret.bit
-        val type: AccountSecretTypeV1 get() = secret.type
-        fun key(accountUuid: String) = secret.key(accountUuid)
     }
 
     private enum class Secret(

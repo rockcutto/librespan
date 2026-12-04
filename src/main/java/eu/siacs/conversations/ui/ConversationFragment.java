@@ -8181,8 +8181,6 @@ public class ConversationFragment extends XmppFragment
         HistoryPageRequest.resetIfIdle(this.conversation.messagesLoaded);
         activity.xmppConnectionService.scheduleProtectedTextRehydrateForConversation(
                 this.conversation);
-        activity.xmppConnectionService.scheduleLegacyPlaintextMigrationForConversation(
-                this.conversation);
         Log.d(Config.LOGTAG, "scrolledToBottomAndNoPending=" + scrolledToBottomAndNoPending);
 
         if (!hasMessageUUID && (hasExtras || scrolledToBottomAndNoPending)) {

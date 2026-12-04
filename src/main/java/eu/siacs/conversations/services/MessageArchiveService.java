@@ -1,5 +1,6 @@
 package eu.siacs.conversations.services;
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage;
 import static eu.siacs.conversations.utils.Random.SECURE_RANDOM;
 
 import android.os.SystemClock;
@@ -1224,7 +1225,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 if (!queued) {
                     stopRecoveryBeforeFin(query, query.transportFailure);
                 } else if (!query.recoveryWritten && !query.recoveryFin.get() && isQueryActive(query)) {
-                    final var writeDeadline = mXmppConnectionService.scheduleMamRecoveryTask(() -> {
+                    final var writeDeadline = scheduleTracedDeadline(query, Stage.MAM_WRITE_DEADLINE, () -> {
                         synchronized (query) {
                             if (query.recoveryWritten || !query.recoveryFin.compareAndSet(false, true)) return;
                             query.diagnosticReason = MamDiagnostics.Reason.TRANSPORT_WRITE_PENDING;
@@ -1283,10 +1284,20 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
 
     private void scheduleRecoveryDeadline(Query page, long delayMillis) {
         if (!isQueryActive(page) || page.recoveryFin.get()) return;
-        if (!installFinTimeout(page, mXmppConnectionService.scheduleMamRecoveryTask(
+        if (!installFinTimeout(page, scheduleTracedDeadline(page, Stage.MAM_DEADLINE,
                 () -> finishRecoveryDeadline(page, false), delayMillis))) {
             stopRecoveryBeforeFin(page, MamDiagnostics.Reason.SCHEDULER_REJECTED);
         }
+    }
+
+    private java.util.concurrent.ScheduledFuture<?> scheduleTracedDeadline(
+            Query page, Stage stage, Runnable task, long delayMillis) {
+        final var ticket = ContentPersistenceDiagnostics.ticket(stage, delayMillis,
+                page.recovery.trace.pass(), Math.max(1, page.ioAttempt));
+        final var future = mXmppConnectionService.scheduleMamRecoveryTask(
+                ContentPersistenceDiagnostics.timed(ticket, task), delayMillis);
+        ContentPersistenceDiagnostics.scheduled(ticket, future);
+        return future;
     }
 
     private boolean installFinTimeout(Query page, java.util.concurrent.ScheduledFuture<?> future) {
@@ -1320,7 +1331,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             case AWAITING_FIN -> MamDiagnostics.Reason.TIMEOUT_AWAITING_FIN;
             case RESULTS_REJECTED -> MamDiagnostics.Reason.RESULT_REJECTED_BY_CLIENT;
         };
-        page.recovery.trace.deadline(page.diagnosticReason, deadline.admitted(),
+        page.recovery.trace.deadline(page.diagnosticReason, Math.max(1, page.ioAttempt), deadline.admitted(),
                 deadline.processing(), deadline.localMillis(), deadline.networkMillis(),
                 deadline.processing() > 0 ? page.localWork : MamDiagnostics.LocalWork.NONE);
         if (!transportEnded && !page.recoveryPreview && deadline.processing() == 0
@@ -3050,6 +3061,11 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             }
             observeTransport(denied);
             return false;
+        }
+
+        public ContentPersistenceDiagnostics.Span beginPersistenceDiagnostic() {
+            final var trace = mucQueryTrace;
+            return trace == null ? null : ContentPersistenceDiagnostics.mamResult(trace.pass(), Math.max(1, ioAttempt));
         }
 
         public MamPersistenceBarrier.Result beginMamResult() {

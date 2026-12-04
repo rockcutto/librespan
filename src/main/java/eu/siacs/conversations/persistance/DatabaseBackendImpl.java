@@ -1,5 +1,7 @@
 package eu.siacs.conversations.persistance;
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics;
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage;
 import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import com.google.common.base.Strings;
 
@@ -73,9 +75,6 @@ import eu.siacs.conversations.entities.Roster;
 import eu.siacs.conversations.entities.ServiceDiscoveryResult;
 import eu.siacs.conversations.storage.secure.AccountSecretPersistencePolicyV1;
 import eu.siacs.conversations.storage.secure.AccountSecretRuntimePersistenceV1;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextMessageRecord;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextSqliteCleanupResult;
-import eu.siacs.conversations.storage.secure.MessagePayloadClassification;
 import eu.siacs.conversations.storage.secure.SecureContentMetadata;
 import eu.siacs.conversations.storage.secure.SecureContentMetadataRecord;
 import eu.siacs.conversations.storage.secure.SecureContentState;
@@ -92,7 +91,6 @@ import eu.siacs.conversations.services.QuickConversationsService;
 import eu.siacs.conversations.services.ShortcutService;
 import eu.siacs.conversations.utils.CryptoHelper;
 import eu.siacs.conversations.utils.CursorUtils;
-import eu.siacs.conversations.utils.FtsUtils;
 import eu.siacs.conversations.utils.MimeUtils;
 import eu.siacs.conversations.utils.Resolver;
 import eu.siacs.conversations.xmpp.MamArchiveIdentity;
@@ -129,7 +127,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     private static final String CREATE_OWN_REFLECTION_SM_SLOT_INDEX =
             "CREATE UNIQUE INDEX muc_own_reflection_sm_slot ON messages(conversationUuid,"
                     + OWN_REFLECTION_SM_SLOT + ") WHERE " + OWN_REFLECTION_SM_SLOT + " IS NOT NULL";
-    private static final int MAX_LEGACY_PLAINTEXT_MIGRATION_BATCH = 50;
 
     private static final String MODERATION_TABLENAME = "message_moderation";
     private static final String CREATE_MODERATION_TABLE =
@@ -355,6 +352,22 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     + "("
                     + Message.UUID
                     + ") ON DELETE CASCADE);";
+
+    private static final String STORED_TEXT_SECURE_MODE_PROJECTION =
+            "CASE WHEN " + Message.TABLENAME + "." + Message.TYPE + " IN ("
+                    + Message.TYPE_TEXT + "," + Message.TYPE_PRIVATE + ") AND "
+                    + Message.TABLENAME + "." + Message.BODY + "<>'' THEN EXISTS (SELECT 1 FROM "
+                    + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME + " mode WHERE mode."
+                    + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID + "=" + Message.TABLENAME + "." + Message.UUID
+                    + " AND mode." + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID + "=(SELECT c."
+                    + Conversation.ACCOUNT + " FROM " + Conversation.TABLENAME + " c WHERE c."
+                    + Conversation.UUID + "=" + Message.TABLENAME + "." + Message.CONVERSATION
+                    + ")) ELSE 0 END AS " + Message.STORED_TEXT_HAS_SECURE_MODE;
+    private static final String[] RESTORED_MESSAGE_COLUMNS =
+            {Message.TABLENAME + ".*", STORED_TEXT_SECURE_MODE_PROJECTION};
+    private static final String SELECT_RESTORED_MESSAGES =
+            "SELECT " + Message.TABLENAME + ".*, " + STORED_TEXT_SECURE_MODE_PROJECTION
+                    + " FROM " + Message.TABLENAME;
 
     private static final String CREATE_SECURE_CONTENT_STATEMENT =
             "CREATE TABLE IF NOT EXISTS "
@@ -650,8 +663,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
         @Override
         public void postKey(SQLiteConnection connection) {
-            connection.executeRaw("PRAGMA journal_mode = WAL;", null, null);
-            connection.executeRaw("PRAGMA synchronous = NORMAL;", null, null);
+            try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_POST_KEY)) {
+                connection.executeRaw("PRAGMA journal_mode = WAL;", null, null);
+                connection.executeRaw("PRAGMA synchronous = NORMAL;", null, null);
+            }
         }
     };
 
@@ -689,13 +704,42 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     @Override
+    public SQLiteDatabase getWritableDatabase() {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_WRITABLE, this)) {
+            return super.getWritableDatabase();
+        }
+    }
+
+    @Override
+    public SQLiteDatabase getReadableDatabase() {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_READABLE, this)) {
+            return super.getReadableDatabase();
+        }
+    }
+
+    @Override
+    public void onOpen(SQLiteDatabase db) {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_OPEN, this)) {
+            super.onOpen(db);
+        }
+    }
+
+    @Override
     public void onConfigure(SQLiteDatabase db) {
-        db.execSQL("PRAGMA foreign_keys=ON");
-        db.rawQuery("PRAGMA secure_delete=ON", null).close();
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_CONFIGURE, this)) {
+            db.execSQL("PRAGMA foreign_keys=ON");
+            db.rawQuery("PRAGMA secure_delete=ON", null).close();
+        }
     }
 
     @Override
     public void onCreate(SQLiteDatabase db) {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_CREATE, this)) {
+            createSchema(db);
+        }
+    }
+
+    private void createSchema(SQLiteDatabase db) {
         db.execSQL(
                 "create table "
                         + Account.TABLENAME
@@ -876,6 +920,12 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_UPGRADE, this)) {
+            upgradeSchema(db, oldVersion, newVersion);
+        }
+    }
+
+    private void upgradeSchema(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion < 2 && newVersion >= 2) {
             db.execSQL(
                     "update "
@@ -1039,7 +1089,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                         new SignalProtocolAddress(
                                 account.getJid().asBareJid().toString(), ownDeviceId);
                 deleteSession(db, account, ownAddress);
-                IdentityKeyPair identityKeyPair = loadOwnIdentityKeyPair(db, account);
+                IdentityKeyPair identityKeyPair = loadOwnIdentityKeyPair(db, account, true);
                 if (identityKeyPair != null) {
                     String[] selectionArgs = {
                         account.getUuid(),
@@ -1735,8 +1785,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 applyModerationMarker(message);
                 return db.insert(Message.TABLENAME, null, message.getContentValues());
             }
-            db.beginTransaction();
-            try {
+            tracedBeginTransaction(db);
+            try (var transaction = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BODY)) {
                 applyModerationMarker(message);
                 final var values = message.getContentValues();
                 if (!canInsertDistinctHistoricalMessage(db, message, values)) return -1L;
@@ -1745,7 +1795,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 if (inserted != -1L) db.setTransactionSuccessful();
                 return inserted;
             } finally {
-                db.endTransaction();
+                tracedEndTransaction(db);
             }
         } finally { UiPerformanceDiagnostics.end(span); UiPerformanceDiagnostics.popSource(source); }
     }
@@ -1773,8 +1823,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             args = new String[] {args[0], write.row.getAsString(Conversation.ACCOUNT)};
         }
         if (!write.needsAttributes()) return db.update(Conversation.TABLENAME, write.row, where, args);
-        db.beginTransaction();
-        try {
+        tracedBeginTransaction(db);
+        try (var transaction = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BODY)) {
             String merged;
             try (Cursor c = db.query(Conversation.TABLENAME, new String[]{Conversation.ATTRIBUTES},
                     where, args, null, null, null)) {
@@ -1791,7 +1841,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         } catch (JSONException invalid) {
             throw new IllegalStateException("Invalid stored conversation attributes", invalid);
         } finally {
-            db.endTransaction();
+            tracedEndTransaction(db);
         }
     }
 
@@ -1925,7 +1975,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         modeValues.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
         diagnosticTransactionBegin(db,UiPerformanceDiagnostics.SCS_TEXT);
         final long bodySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY,UiPerformanceDiagnostics.SCS_TEXT);
-        try {
+        try (var transaction = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BODY)) {
             if ((message.getHistoricalDistinctInsert() != null && !canInsertDistinctHistoricalMessage(db, message, messageValues))
                     || db.insert(Message.TABLENAME, null, messageValues) == -1) {
                 return false;
@@ -2126,8 +2176,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public boolean resolveMamProtectedOriginalPublication(
             Message replay, SecureMessagePayloadPublicationRecord journal, boolean discard, String smSlot) {
         final SQLiteDatabase db = diagnosticWritable();
-        db.beginTransaction();
-        try {
+        tracedBeginTransaction(db);
+        try (var transaction = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BODY)) {
             final var mode = mamOriginalJournalMode(db, replay, journal, discard, smSlot);
             if (mode == null) return false;
             final String account = journal.getAccountUuid();
@@ -2149,7 +2199,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             db.setTransactionSuccessful();
             return true;
         } finally {
-            db.endTransaction();
+            tracedEndTransaction(db);
         }
     }
 
@@ -2206,8 +2256,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public void createAccount(Account account) {
         SQLiteDatabase db = this.getWritableDatabase();
         final ContentValues values =
-                AccountSecretPersistencePolicyV1.sanitizeForDatabase(
-                        applicationContext, account.getUuid(), account.getContentValues());
+                AccountSecretPersistencePolicyV1.sanitizeForDatabase(account.getContentValues());
         db.insert(Account.TABLENAME, null, values);
     }
 
@@ -2419,7 +2468,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         SQLiteDatabase db = this.getReadableDatabase();
 
         String[] selectionArgs = {conversation.getUuid(), uuid, uuid, uuid};
-        Cursor cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+        Cursor cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                 + "=? and " + Message.MODERATED + "=0 and " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter() + " and (" + Message.SERVER_MSG_ID + "=? or " + Message.REMOTE_MSG_ID +  "=? or " + Message.UUID + "=?)", selectionArgs, null, null, Message.TIME_SENT
                 + " DESC", String.valueOf(1));
         CursorUtils.upgradeCursorWindowSize(cursor);
@@ -2470,7 +2519,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             }
         }
 
-        Cursor cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+        Cursor cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                 + "=? AND mucDeferredArchivePeer IS NULL and (" + Message.SERVER_MSG_ID + " in (" + parametersString + ") or " + Message.REMOTE_MSG_ID +  " in (" + parametersString + ") or " + Message.UUID + " in (" + parametersString + "))", selectionArgs, null, null, Message.TIME_SENT
                 + " DESC", String.valueOf(ids.size()));
         CursorUtils.upgradeCursorWindowSize(cursor);
@@ -2514,7 +2563,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 getReadableDatabase()
                         .query(
                                 Message.TABLENAME,
-                                null,
+                                RESTORED_MESSAGE_COLUMNS,
                                 Message.CONVERSATION
                                         + "=? AND "
                                         + Message.UUID
@@ -2551,35 +2600,35 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         if (timestamp == -1) {
             if (conversation.getNextCounterpart() != null && conversation.hasPermanentCounterpart() && conversation.getMode() == Conversational.MODE_MULTI) {
                 String[] selectionArgs = {conversation.getUuid(), String.valueOf(Message.TYPE_PRIVATE), String.valueOf(Message.TYPE_PRIVATE_FILE), conversation.getNextCounterpart().toString()};
-                cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+                cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                     + "=? and " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter() + " and (" + Message.TYPE + "=? or " + Message.TYPE + "=?) and " + Message.COUNTERPART + "=?" , selectionArgs, null, null, Message.TIME_SENT
                     + sorting, String.valueOf(limit));
             } else if (conversation.getNextCounterpart() != null && conversation.hasPermanentCounterpart()) {
                 String[] selectionArgs = {conversation.getUuid(), String.valueOf(Message.ENCRYPTION_OTR), conversation.getNextCounterpart().toString()};
-                cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+                cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                         + "=? and " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter() + " and " + Message.ENCRYPTION + "=? and " + Message.COUNTERPART + "=?" , selectionArgs, null, null, Message.TIME_SENT
                         + sorting, String.valueOf(limit));
             } else {
                 String[] selectionArgs = {conversation.getUuid()};
-                cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+                cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                         + "=? and " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter(), selectionArgs, null, null, Message.TIME_SENT
                         + sorting, String.valueOf(limit));
             }
         } else {
             if (conversation.getNextCounterpart() != null && conversation.hasPermanentCounterpart() && conversation.getMode() == Conversational.MODE_MULTI) {
                 String[] selectionArgs = {conversation.getUuid(), String.valueOf(Message.TYPE_PRIVATE), String.valueOf(Message.TYPE_PRIVATE_FILE), conversation.getNextCounterpart().toString(), Long.toString(timestamp)};
-                cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+                cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                         + "=? and " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter() + " and (" + Message.TYPE + "=? or " + Message.TYPE + "=?) and " + Message.COUNTERPART + "=? and " + Message.TIME_SENT + comparsionOperation, selectionArgs, null, null, Message.TIME_SENT
                         + sorting, String.valueOf(limit));
             } else if (conversation.getNextCounterpart() != null && conversation.hasPermanentCounterpart()) {
                 String[] selectionArgs = {conversation.getUuid(), String.valueOf(Message.ENCRYPTION_OTR), conversation.getNextCounterpart().toString(), Long.toString(timestamp)};
-                cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+                cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                         + "=? and " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter() + " and " + Message.ENCRYPTION + "=? and " + Message.COUNTERPART + "=? and " + Message.TIME_SENT + comparsionOperation, selectionArgs, null, null, Message.TIME_SENT
                         + sorting, String.valueOf(limit));
             } else {
                 String[] selectionArgs = {conversation.getUuid(),
                         Long.toString(timestamp)};
-                cursor = db.query(Message.TABLENAME, null, Message.CONVERSATION
+                cursor = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS, Message.CONVERSATION
                                 + "=? and " + Message.MODERATED + "=0 AND " + Message.RETRACTED + "=0 AND mucDeferredArchivePeer IS NULL" + verifiedRetractionVisibilityFilter() + " and " + Message.TIME_SENT + comparsionOperation, selectionArgs,
                         null, null, Message.TIME_SENT + sorting,
                         String.valueOf(limit));
@@ -2601,87 +2650,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
         cursor.close();
         return list;
-    }
-
-    @Override
-    public Cursor getLegacyMessageSearchCursor(final List<String> term, final String uuid) {
-        final SQLiteDatabase db = this.getReadableDatabase();
-        final StringBuilder SQL = new StringBuilder();
-        final String[] selectionArgs;
-        SQL.append(
-                "SELECT "
-                        + Message.TABLENAME
-                        + ".*,"
-                        + Conversation.TABLENAME
-                        + "."
-                        + Conversation.CONTACTJID
-                        + ","
-                        + Conversation.TABLENAME
-                        + "."
-                        + Conversation.ACCOUNT
-                        + ","
-                        + Conversation.TABLENAME
-                        + "."
-                        + Conversation.MODE
-                        + ","
-                        + Conversation.TABLENAME
- + "."
- + Conversation.NEXT_COUNTERPART
-                        + " FROM "
-                        + Message.TABLENAME
-                        + " JOIN "
-                        + Conversation.TABLENAME
-                        + " ON "
-                        + Message.TABLENAME
-                        + "."
-                        + Message.CONVERSATION
-                        + "="
-                        + Conversation.TABLENAME
-                        + "."
-                        + Conversation.UUID
-                        + " JOIN messages_index ON messages_index.rowid=messages.rowid WHERE "
-                        + Message.ENCRYPTION
-                        + " NOT IN("
-                        + Message.ENCRYPTION_AXOLOTL_NOT_FOR_THIS_DEVICE
-                        + ","
-                        + Message.ENCRYPTION_PGP
-                        + ","
-                        + Message.ENCRYPTION_DECRYPTION_FAILED
-                        + ","
-                        + Message.ENCRYPTION_AXOLOTL_FAILED
-                        + ") AND "
-                        + Message.TYPE
-                        + " IN("
-                        + Message.TYPE_TEXT
-                        + ","
-                        + Message.TYPE_PRIVATE
-                        + ") AND "
-                        + Message.TABLENAME
-                        + "."
-                        + Message.MODERATED
-                        + "=0 AND NOT EXISTS (SELECT 1 FROM "
-                        + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
-                        + " secure_mode WHERE secure_mode."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + "="
-                        + Message.TABLENAME
-                        + "."
-                        + Message.UUID
-                        + " AND secure_mode."
-                        + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                        + "="
-                        + Conversation.TABLENAME
-                        + "."
-                        + Conversation.ACCOUNT
-                        + ") AND messages_index.body MATCH ?");
-        if (uuid == null) {
-            selectionArgs = new String[] {FtsUtils.toMatchString(term)};
-        } else {
-            selectionArgs = new String[] {FtsUtils.toMatchString(term), uuid};
-            SQL.append(" AND " + Conversation.TABLENAME + '.' + Conversation.UUID + "=?");
-        }
-        SQL.append(" ORDER BY " + Message.TIME_SENT + " DESC limit " + Config.MAX_SEARCH_RESULTS);
-        return db.rawQuery(SQL.toString(), selectionArgs);
     }
 
     @Override
@@ -3810,7 +3778,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             // Fail closed when room identity is missing or ambiguous.
             try (final Cursor cursor = db.query(
                     Message.TABLENAME,
-                    null,
+                    RESTORED_MESSAGE_COLUMNS,
                     Message.CONVERSATION + "=? AND "
                             + Message.ROOM_STANZA_ID + "=?",
                     new String[] {
@@ -3990,7 +3958,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final Conversation conversation, final String roomStanzaId) {
         if (conversation == null || roomStanzaId == null || roomStanzaId.isEmpty()) return null;
         try (final Cursor cursor = getReadableDatabase().query(
-                Message.TABLENAME, null,
+                Message.TABLENAME, RESTORED_MESSAGE_COLUMNS,
                 Message.CONVERSATION + "=? AND " + Message.ROOM_STANZA_ID + "=?",
                 new String[]{conversation.getUuid(), roomStanzaId}, null, null, null, "2")) {
             if (!cursor.moveToFirst()) {
@@ -4004,7 +3972,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public List<Message> getMamMucIdentityCandidates(Conversation room, String archiveId, String roomId) {
         final ArrayList<Message> candidates = new ArrayList<>(2);
-        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS,
                 Message.CONVERSATION + "=?1 AND (" + Message.SERVER_MSG_ID + "=?2 OR"
                         + " (nullif(?3,'') IS NOT NULL AND (" + Message.ROOM_STANZA_ID + "=?3 OR ("
                         + Message.ROOM_STANZA_ID + " IS NULL AND " + Message.SERVER_MSG_ID + "=?3))))",
@@ -4021,7 +3989,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public List<Message> getHistoricalMamIdentityCandidates(Conversation room, String archiveId, String roomId) {
         final List<Message> candidates = new ArrayList<>();
-        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS,
                 historicalMamCandidatesSelection(),
                 new String[]{room.getUuid(), archiveId, Strings.nullToEmpty(roomId)}, null, null, null,
                 Integer.toString(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT))) {
@@ -4041,7 +4009,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public List<Message> getMamMucClientIdCandidates(Conversation room, String clientId, Jid sender) {
         final List<Message> candidates = new ArrayList<>();
-        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+        try (final Cursor cursor = getReadableDatabase().query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS,
                 Message.CONVERSATION + "=? AND " + Message.REMOTE_MSG_ID + "=? AND " + Message.COUNTERPART + "=?",
                 new String[] {room.getUuid(), clientId, sender.toString()}, null, null, null, "3")) {
             while (cursor.moveToNext()) candidates.add(Message.fromCursor(cursor, room));
@@ -4072,7 +4040,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     static String historicalClientCandidatesSql() {
-        return "SELECT * FROM " + Message.TABLENAME + " WHERE " + Message.CONVERSATION + "=?1 AND "
+        return SELECT_RESTORED_MESSAGES + " WHERE " + Message.CONVERSATION + "=?1 AND "
                 + HISTORICAL_CLIENT_CANDIDATE + " ORDER BY " + HISTORICAL_ROOM_NOT_DISTINCT + " DESC LIMIT 3";
     }
 
@@ -4227,7 +4195,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final Conversation conversation, final String messageId) {
         final var db = this.getReadableDatabase();
         final String sql =
-                "select * from messages where conversationUuid=? and serverMsgId=? LIMIT 1";
+                SELECT_RESTORED_MESSAGES + " where conversationUuid=? and serverMsgId=? LIMIT 1";
         final String[] args = {conversation.getUuid(), messageId};
         final Cursor cursor = db.rawQuery(sql, args);
         if (cursor == null) {
@@ -4248,7 +4216,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final Conversation conversation, final String messageId) {
         final var db = this.getReadableDatabase();
         final String sql =
-                "select * from messages where conversationUuid=? and (uuid=? OR remoteMsgId=?) AND mucDeferredArchivePeer IS NULL"
+                SELECT_RESTORED_MESSAGES + " where conversationUuid=? and (uuid=? OR remoteMsgId=?) AND mucDeferredArchivePeer IS NULL"
                         + " LIMIT 1";
         final String[] args = {conversation.getUuid(), messageId, messageId};
         final Cursor cursor = db.rawQuery(sql, args);
@@ -4270,7 +4238,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final Conversation conversation, final String remoteMsgId) {
         final var db = this.getReadableDatabase();
         final String sql =
-                "select * from messages where conversationUuid=? and remoteMsgId=? AND mucDeferredArchivePeer IS NULL LIMIT 1";
+                SELECT_RESTORED_MESSAGES + " where conversationUuid=? and remoteMsgId=? AND mucDeferredArchivePeer IS NULL LIMIT 1";
         final String[] args = {conversation.getUuid(), remoteMsgId};
         final Cursor cursor = db.rawQuery(sql, args);
         if (cursor == null) {
@@ -4432,7 +4400,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public List<Account> getAccounts() {
         SQLiteDatabase db = this.getReadableDatabase();
-        return getAccounts(db);
+        return getAccounts(db, false);
     }
 
     @Override
@@ -4453,11 +4421,15 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     private List<Account> getAccounts(SQLiteDatabase db) {
+        return getAccounts(db, true);
+    }
+
+    private List<Account> getAccounts(SQLiteDatabase db, boolean schemaUpgrade) {
         final List<Account> list = new ArrayList<>();
         try (final Cursor cursor =
                 db.query(Account.TABLENAME, null, null, null, null, null, null)) {
             while (cursor != null && cursor.moveToNext()) {
-                list.add(Account.fromCursor(cursor));
+                list.add(Account.fromCursor(cursor, schemaUpgrade));
             }
         }
         return list;
@@ -4472,45 +4444,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final var db = this.getWritableDatabase();
         final String[] args = {account.getUuid()};
         final ContentValues values =
-                AccountSecretPersistencePolicyV1.sanitizeForDatabase(
-                        applicationContext, account.getUuid(), account.getContentValues());
+                AccountSecretPersistencePolicyV1.sanitizeForDatabase(account.getContentValues());
         final int rows =
                 db.update(Account.TABLENAME, values, Account.UUID + "=?", args);
         return rows == 1;
-    }
-
-    @Override
-    public boolean scrubMigratedAccountSecrets(final String accountUuid) {
-        if (accountUuid == null || accountUuid.isBlank()) {
-            return false;
-        }
-        final SQLiteDatabase db = this.getWritableDatabase();
-        final String[] args = {accountUuid};
-        try (final Cursor cursor =
-                db.query(
-                        Account.TABLENAME,
-                        new String[] {Account.KEYS},
-                        Account.UUID + "=?",
-                        args,
-                        null,
-                        null,
-                        null)) {
-            if (!cursor.moveToFirst()) {
-                return false;
-            }
-            final JSONObject keys;
-            try {
-                keys = new JSONObject(cursor.getString(0) == null ? "{}" : cursor.getString(0));
-            } catch (final JSONException e) {
-                return false;
-            }
-            keys.remove(Account.KEY_PRE_AUTH_REGISTRATION_TOKEN);
-            final ContentValues values = new ContentValues();
-            values.putNull(Account.PASSWORD);
-            values.putNull(Account.FAST_TOKEN);
-            values.put(Account.KEYS, keys.toString());
-            return db.update(Account.TABLENAME, values, Account.UUID + "=?", args) == 1;
-        }
     }
 
     @Override
@@ -4543,53 +4480,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 return false;
             }
         }
-    }
-
-    @Override
-    public Map<String, String> getLegacyAccountAuthenticationSecrets(final String accountUuid) {
-        final Map<String, String> result = new HashMap<>();
-        if (accountUuid == null || accountUuid.isBlank()) {
-            return result;
-        }
-        final String[] args = {accountUuid};
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                Account.TABLENAME,
-                                new String[] {Account.PASSWORD, Account.FAST_TOKEN, Account.KEYS},
-                                Account.UUID + "=?",
-                                args,
-                                null,
-                                null,
-                                null)) {
-            if (!cursor.moveToFirst()) {
-                return result;
-            }
-            if (!cursor.isNull(0)) {
-                final String value = cursor.getString(0);
-                if (value != null && !value.isEmpty()) {
-                    result.put(Account.PASSWORD, value);
-                }
-            }
-            if (!cursor.isNull(1)) {
-                final String value = cursor.getString(1);
-                if (value != null && !value.isEmpty()) {
-                    result.put(Account.FAST_TOKEN, value);
-                }
-            }
-            try {
-                final JSONObject keys =
-                        new JSONObject(cursor.getString(2) == null ? "{}" : cursor.getString(2));
-                final String preAuth =
-                        keys.optString(Account.KEY_PRE_AUTH_REGISTRATION_TOKEN, null);
-                if (preAuth != null && !preAuth.isEmpty()) {
-                    result.put(Account.KEY_PRE_AUTH_REGISTRATION_TOKEN, preAuth);
-                }
-            } catch (final JSONException ignored) {
-                // A malformed legacy KEYS object is not permission to guess/rewrite secrets.
-            }
-        }
-        return result;
     }
 
     @Override
@@ -4671,7 +4561,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     /**
-     * A stale resident Message may still hold its pre-migration body after a background promotion.
      * Durable secure classification is authoritative: once any secure mode exists, generic Message
      * updates are never allowed to write body plaintext back into SQLite.
      */
@@ -5032,26 +4921,9 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_ORPHAN_INDEX");
                 }
                 cursor.moveToFirst();
-                final String legacy = cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
-                if (legacy != null) {
-                    serialized = Base64.decode(legacy, Base64.DEFAULT);
-                    ScopedAccountSecretVaultV1.storeOmemoSession(
-                            applicationContext, account.getUuid(), scope, serialized, () -> {
-                                final ContentValues values = new ContentValues();
-                                values.putNull(SQLiteAxolotlStore.KEY);
-                                final int updated = getWritableDatabase().update(
-                                        SQLiteAxolotlStore.SESSION_TABLENAME, values,
-                                        SQLiteAxolotlStore.ACCOUNT + "=? AND "
-                                                + SQLiteAxolotlStore.NAME + "=? AND "
-                                                + SQLiteAxolotlStore.DEVICE_ID + "=?",
-                                        new String[] {account.getUuid(), contact.getName(),
-                                                Integer.toString(contact.getDeviceId())});
-                                if (updated != 1) throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("INDEX_MIGRATION_FAILED");
-                            });
-                } else {
-                    serialized = ScopedAccountSecretVaultV1.readOmemoSession(
-                            applicationContext, account.getUuid(), scope);
-                }
+                rejectLegacyPrivateCryptoRecord(cursor);
+                serialized = ScopedAccountSecretVaultV1.readOmemoSession(
+                        applicationContext, account.getUuid(), scope);
             }
             if (serialized == null) {
                 throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_MISSING_RECORD");
@@ -5230,38 +5102,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 return null;
             }
             cursor.moveToFirst();
-            final String legacy =
-                    cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
-            if (legacy != null) {
-                if (!ScopedAccountSecretVaultV1.isAvailable(applicationContext, account.getUuid())) {
-                    return null;
-                }
-                serialized = Base64.decode(legacy, Base64.DEFAULT);
-                if (!ScopedAccountSecretVaultV1.storeBytes(
-                        applicationContext,
-                        account.getUuid(),
-                        "OMEMO_PREKEY",
-                        scope,
-                        serialized)) {
-                    java.util.Arrays.fill(serialized, (byte) 0);
-                    return null;
-                }
-                final ContentValues values = new ContentValues();
-                values.putNull(SQLiteAxolotlStore.KEY);
-                getWritableDatabase()
-                        .update(
-                                SQLiteAxolotlStore.PREKEY_TABLENAME,
-                                values,
-                                SQLiteAxolotlStore.ACCOUNT + "=? AND " + SQLiteAxolotlStore.ID + "=?",
-                                new String[] {account.getUuid(), Integer.toString(preKeyId)});
-            } else {
-                serialized =
-                        ScopedAccountSecretVaultV1.readBytes(
-                                applicationContext,
-                                account.getUuid(),
-                                "OMEMO_PREKEY",
-                                scope);
-            }
+            rejectLegacyPrivateCryptoRecord(cursor);
+            serialized =
+                    ScopedAccountSecretVaultV1.readBytes(
+                            applicationContext,
+                            account.getUuid(),
+                            "OMEMO_PREKEY",
+                            scope);
         }
         if (serialized == null) {
             return null;
@@ -5351,38 +5198,13 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 return null;
             }
             cursor.moveToFirst();
-            final String legacy =
-                    cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
-            if (legacy != null) {
-                if (!ScopedAccountSecretVaultV1.isAvailable(applicationContext, account.getUuid())) {
-                    return null;
-                }
-                serialized = Base64.decode(legacy, Base64.DEFAULT);
-                if (!ScopedAccountSecretVaultV1.storeBytes(
-                        applicationContext,
-                        account.getUuid(),
-                        "OMEMO_SIGNED_PREKEY",
-                        scope,
-                        serialized)) {
-                    java.util.Arrays.fill(serialized, (byte) 0);
-                    return null;
-                }
-                final ContentValues values = new ContentValues();
-                values.putNull(SQLiteAxolotlStore.KEY);
-                getWritableDatabase()
-                        .update(
-                                SQLiteAxolotlStore.SIGNED_PREKEY_TABLENAME,
-                                values,
-                                SQLiteAxolotlStore.ACCOUNT + "=? AND " + SQLiteAxolotlStore.ID + "=?",
-                                new String[] {account.getUuid(), Integer.toString(signedPreKeyId)});
-            } else {
-                serialized =
-                        ScopedAccountSecretVaultV1.readBytes(
-                                applicationContext,
-                                account.getUuid(),
-                                "OMEMO_SIGNED_PREKEY",
-                                scope);
-            }
+            rejectLegacyPrivateCryptoRecord(cursor);
+            serialized =
+                    ScopedAccountSecretVaultV1.readBytes(
+                            applicationContext,
+                            account.getUuid(),
+                            "OMEMO_SIGNED_PREKEY",
+                            scope);
         }
         if (serialized == null) {
             return null;
@@ -5523,11 +5345,23 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
     private static void diagnosticTransactionBegin(SQLiteDatabase db,int source) {
         final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BEGIN,source);
-        try { db.beginTransaction(); } finally { UiPerformanceDiagnostics.end(span); }
+        try { tracedBeginTransaction(db); } finally { UiPerformanceDiagnostics.end(span); }
     }
     private static void diagnosticTransactionEnd(SQLiteDatabase db,int source) {
         final long span=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_END,source);
-        try { db.endTransaction(); } finally { UiPerformanceDiagnostics.end(span); }
+        try { tracedEndTransaction(db); } finally { UiPerformanceDiagnostics.end(span); }
+    }
+
+    private static void tracedBeginTransaction(SQLiteDatabase db) {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BEGIN)) {
+            db.beginTransaction();
+        }
+    }
+
+    private static void tracedEndTransaction(SQLiteDatabase db) {
+        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_TX_END)) {
+            db.endTransaction();
+        }
     }
 
     private Cursor getIdentityKeyCursor(Account account, String name, boolean own) {
@@ -5591,10 +5425,16 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public IdentityKeyPair loadOwnIdentityKeyPair(Account account) {
         SQLiteDatabase db = getReadableDatabase();
-        return loadOwnIdentityKeyPair(db, account);
+        return loadOwnIdentityKeyPair(db, account, false);
     }
 
-    private IdentityKeyPair loadOwnIdentityKeyPair(SQLiteDatabase db, Account account) {
+    private static void rejectLegacyPrivateCryptoRecord(Cursor cursor) {
+        if (!cursor.isNull(cursor.getColumnIndexOrThrow(SQLiteAxolotlStore.KEY))) {
+            throw new eu.siacs.conversations.storage.secure.OmemoSessionVaultException("READ_LEGACY_PRIVATE_RECORD");
+        }
+    }
+
+    private IdentityKeyPair loadOwnIdentityKeyPair(SQLiteDatabase db, Account account, boolean schemaUpgrade) {
         final String name = account.getJid().asBareJid().toString();
         byte[] serialized = null;
         try (final Cursor cursor = getIdentityKeyCursor(db, account, name, true)) {
@@ -5602,8 +5442,11 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 return null;
             }
             cursor.moveToFirst();
-            final String legacy =
-                    cursor.getString(cursor.getColumnIndex(SQLiteAxolotlStore.KEY));
+            // The v17 schema upgrade still needs its historical reader. Runtime uses Vault only.
+            if (!schemaUpgrade) rejectLegacyPrivateCryptoRecord(cursor);
+            final String legacy = schemaUpgrade
+                    ? cursor.getString(cursor.getColumnIndexOrThrow(SQLiteAxolotlStore.KEY))
+                    : null;
             if (legacy != null) {
                 if (!ScopedAccountSecretVaultV1.isAvailable(applicationContext, account.getUuid())) {
                     return null;
@@ -6154,229 +5997,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         return ok;
     }
 
-    @Override
-    public int migrateLegacyPrivateCryptoStateBatch(Account account, int limit) {
-        if (account == null || limit <= 0) {
-            return 0;
-        }
-        final int bounded = Math.min(limit, 50);
-        int migrated = 0;
-
-        if (migrated < bounded && hasLegacyOwnIdentity(account)) {
-            if (loadOwnIdentityKeyPair(account) != null && !hasLegacyOwnIdentity(account)) {
-                migrated++;
-            }
-        }
-
-        final ArrayList<Integer> signedIds = new ArrayList<>();
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                SQLiteAxolotlStore.SIGNED_PREKEY_TABLENAME,
-                                new String[] {SQLiteAxolotlStore.ID},
-                                SQLiteAxolotlStore.ACCOUNT
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.KEY
-                                        + " IS NOT NULL",
-                                new String[] {account.getUuid()},
-                                null,
-                                null,
-                                SQLiteAxolotlStore.ID + " DESC",
-                                Integer.toString(bounded - migrated))) {
-            while (cursor.moveToNext()) {
-                signedIds.add(cursor.getInt(0));
-            }
-        }
-        for (final int id : signedIds) {
-            if (migrated >= bounded) break;
-            if (loadSignedPreKey(account, id) != null && !hasLegacySignedPreKey(account, id)) {
-                migrated++;
-            }
-        }
-
-        final ArrayList<Integer> preKeyIds = new ArrayList<>();
-        if (migrated < bounded) {
-            try (final Cursor cursor =
-                    getReadableDatabase()
-                            .query(
-                                    SQLiteAxolotlStore.PREKEY_TABLENAME,
-                                    new String[] {SQLiteAxolotlStore.ID},
-                                    SQLiteAxolotlStore.ACCOUNT
-                                            + "=? AND "
-                                            + SQLiteAxolotlStore.KEY
-                                            + " IS NOT NULL",
-                                    new String[] {account.getUuid()},
-                                    null,
-                                    null,
-                                    SQLiteAxolotlStore.ID + " DESC",
-                                    Integer.toString(bounded - migrated))) {
-                while (cursor.moveToNext()) {
-                    preKeyIds.add(cursor.getInt(0));
-                }
-            }
-        }
-        for (final int id : preKeyIds) {
-            if (migrated >= bounded) break;
-            if (loadPreKey(account, id) != null && !hasLegacyPreKey(account, id)) {
-                migrated++;
-            }
-        }
-
-        final ArrayList<SignalProtocolAddress> sessions = new ArrayList<>();
-        if (migrated < bounded) {
-            try (final Cursor cursor =
-                    getReadableDatabase()
-                            .query(
-                                    SQLiteAxolotlStore.SESSION_TABLENAME,
-                                    new String[] {
-                                        SQLiteAxolotlStore.NAME,
-                                        SQLiteAxolotlStore.DEVICE_ID
-                                    },
-                                    SQLiteAxolotlStore.ACCOUNT
-                                            + "=? AND "
-                                            + SQLiteAxolotlStore.KEY
-                                            + " IS NOT NULL",
-                                    new String[] {account.getUuid()},
-                                    null,
-                                    null,
-                                    SQLiteAxolotlStore.NAME + " ASC",
-                                    Integer.toString(bounded - migrated))) {
-                while (cursor.moveToNext()) {
-                    sessions.add(
-                            new SignalProtocolAddress(
-                                    cursor.getString(0),
-                                    cursor.getInt(1)));
-                }
-            }
-        }
-        for (final SignalProtocolAddress address : sessions) {
-            if (migrated >= bounded) break;
-            if (loadSession(account, address) != null && !hasLegacySession(account, address)) {
-                migrated++;
-            }
-        }
-        return migrated;
-    }
-
-    @Override
-    public boolean hasLegacyPrivateCryptoState(Account account) {
-        if (account == null) {
-            return false;
-        }
-        final String[] args = {account.getUuid()};
-        final String[] tables = {
-            SQLiteAxolotlStore.IDENTITIES_TABLENAME,
-            SQLiteAxolotlStore.SIGNED_PREKEY_TABLENAME,
-            SQLiteAxolotlStore.PREKEY_TABLENAME,
-            SQLiteAxolotlStore.SESSION_TABLENAME
-        };
-        for (final String table : tables) {
-            final String selection =
-                    SQLiteAxolotlStore.ACCOUNT
-                            + "=? AND "
-                            + SQLiteAxolotlStore.KEY
-                            + " IS NOT NULL"
-                            + (SQLiteAxolotlStore.IDENTITIES_TABLENAME.equals(table)
-                                    ? " AND " + SQLiteAxolotlStore.OWN + "=1"
-                                    : "");
-            try (final Cursor cursor =
-                    getReadableDatabase()
-                            .query(
-                                    table,
-                                    new String[] {"1"},
-                                    selection,
-                                    args,
-                                    null,
-                                    null,
-                                    null,
-                                    "1")) {
-                if (cursor.moveToFirst()) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    private boolean hasLegacyOwnIdentity(final Account account) {
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                SQLiteAxolotlStore.IDENTITIES_TABLENAME,
-                                new String[] {"1"},
-                                SQLiteAxolotlStore.ACCOUNT
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.OWN
-                                        + "=1 AND "
-                                        + SQLiteAxolotlStore.KEY
-                                        + " IS NOT NULL",
-                                new String[] {account.getUuid()},
-                                null,
-                                null,
-                                null,
-                                "1")) {
-            return cursor.moveToFirst();
-        }
-    }
-
-    private boolean hasLegacySignedPreKey(final Account account, final int id) {
-        return hasLegacyKeyById(SQLiteAxolotlStore.SIGNED_PREKEY_TABLENAME, account, id);
-    }
-
-    private boolean hasLegacyPreKey(final Account account, final int id) {
-        return hasLegacyKeyById(SQLiteAxolotlStore.PREKEY_TABLENAME, account, id);
-    }
-
-    private boolean hasLegacyKeyById(
-            final String table, final Account account, final int id) {
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                table,
-                                new String[] {"1"},
-                                SQLiteAxolotlStore.ACCOUNT
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.ID
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.KEY
-                                        + " IS NOT NULL",
-                                new String[] {account.getUuid(), Integer.toString(id)},
-                                null,
-                                null,
-                                null,
-                                "1")) {
-            return cursor.moveToFirst();
-        }
-    }
-
-    private boolean hasLegacySession(
-            final Account account, final SignalProtocolAddress address) {
-        try (final Cursor cursor =
-                getReadableDatabase()
-                        .query(
-                                SQLiteAxolotlStore.SESSION_TABLENAME,
-                                new String[] {"1"},
-                                SQLiteAxolotlStore.ACCOUNT
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.NAME
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.DEVICE_ID
-                                        + "=? AND "
-                                        + SQLiteAxolotlStore.KEY
-                                        + " IS NOT NULL",
-                                new String[] {
-                                    account.getUuid(),
-                                    address.getName(),
-                                    Integer.toString(address.getDeviceId())
-                                },
-                                null,
-                                null,
-                                null,
-                                "1")) {
-            return cursor.moveToFirst();
-        }
-    }
-
     private boolean retireOmemoVaultState(final Account account) {
         if (account == null
                 || !ScopedAccountSecretVaultV1.isAvailable(
@@ -6680,501 +6300,6 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         try (final Cursor cursor =
                 getReadableDatabase().rawQuery(selection, new String[] {messageUuid, accountUuid})) {
             return cursor.moveToFirst();
-        }
-    }
-
-    @Override
-    public MessagePayloadClassification getMessagePayloadClassification(
-            final String accountUuid, final String messageUuid) {
-        if (accountUuid == null || messageUuid == null) {
-            return MessagePayloadClassification.NOT_APPLICABLE;
-        }
-        final String sql =
-                "SELECT m."
-                        + Message.TYPE
-                        + ",m."
-                        + Message.BODY
-                        + ",s."
-                        + SECURE_MESSAGE_PAYLOAD_MODE
-                        + " FROM "
-                        + Message.TABLENAME
-                        + " m JOIN "
-                        + Conversation.TABLENAME
-                        + " c ON m."
-                        + Message.CONVERSATION
-                        + "=c."
-                        + Conversation.UUID
-                        + " LEFT JOIN "
-                        + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
-                        + " s ON s."
-                        + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                        + "=c."
-                        + Conversation.ACCOUNT
-                        + " AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + "=m."
-                        + Message.UUID
-                        + " WHERE m."
-                        + Message.UUID
-                        + "=? AND c."
-                        + Conversation.ACCOUNT
-                        + "=? LIMIT 1";
-        try (final Cursor cursor =
-                getReadableDatabase().rawQuery(sql, new String[] {messageUuid, accountUuid})) {
-            if (!cursor.moveToFirst()) {
-                return MessagePayloadClassification.NOT_APPLICABLE;
-            }
-            final int type = cursor.getInt(0);
-            final String body = cursor.isNull(1) ? null : cursor.getString(1);
-            final SecureMessagePayloadMode mode =
-                    cursor.isNull(2)
-                            ? null
-                            : SecureMessagePayloadMode.fromPersistedValue(cursor.getString(2));
-            return MessagePayloadClassification.classify(
-                    mode,
-                    type == Message.TYPE_TEXT || type == Message.TYPE_PRIVATE,
-                    body != null && !body.isEmpty());
-        }
-    }
-
-    @Override
-    public long countLegacyPlaintextMessages(final String accountUuid) {
-        if (accountUuid == null) {
-            return 0L;
-        }
-        final String sql =
-                "SELECT COUNT(*) FROM "
-                        + Message.TABLENAME
-                        + " m JOIN "
-                        + Conversation.TABLENAME
-                        + " c ON m."
-                        + Message.CONVERSATION
-                        + "=c."
-                        + Conversation.UUID
-                        + " LEFT JOIN "
-                        + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
-                        + " s ON s."
-                        + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                        + "=c."
-                        + Conversation.ACCOUNT
-                        + " AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + "=m."
-                        + Message.UUID
-                        + " WHERE c."
-                        + Conversation.ACCOUNT
-                        + "=? AND m."
-                        + Message.TYPE
-                        + " IN (?,?) AND m."
-                        + Message.BODY
-                        + " IS NOT NULL AND LENGTH(m."
-                        + Message.BODY
-                        + ")>0 AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + " IS NULL";
-        final String[] args = {
-            accountUuid,
-            Integer.toString(Message.TYPE_TEXT),
-            Integer.toString(Message.TYPE_PRIVATE)
-        };
-        try (final Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : 0L;
-        }
-    }
-
-    @Override
-    public List<LegacyPlaintextMessageRecord> getLegacyPlaintextMessageBatch(
-            final String accountUuid, final long afterRowId, final int limit) {
-        if (accountUuid == null || afterRowId < 0 || limit <= 0) {
-            return Collections.emptyList();
-        }
-        final int boundedLimit = Math.min(limit, MAX_LEGACY_PLAINTEXT_MIGRATION_BATCH);
-        final String sql =
-                "SELECT m.rowid,m."
-                        + Message.UUID
-                        + ",m."
-                        + Message.BODY
-                        + " FROM "
-                        + Message.TABLENAME
-                        + " m JOIN "
-                        + Conversation.TABLENAME
-                        + " c ON m."
-                        + Message.CONVERSATION
-                        + "=c."
-                        + Conversation.UUID
-                        + " LEFT JOIN "
-                        + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
-                        + " s ON s."
-                        + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                        + "=c."
-                        + Conversation.ACCOUNT
-                        + " AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + "=m."
-                        + Message.UUID
-                        + " WHERE c."
-                        + Conversation.ACCOUNT
-                        + "=? AND m.rowid>? AND m."
-                        + Message.TYPE
-                        + " IN (?,?) AND m."
-                        + Message.BODY
-                        + " IS NOT NULL AND LENGTH(m."
-                        + Message.BODY
-                        + ")>0 AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + " IS NULL ORDER BY m.rowid ASC LIMIT ?";
-        final String[] args = {
-            accountUuid,
-            Long.toString(afterRowId),
-            Integer.toString(Message.TYPE_TEXT),
-            Integer.toString(Message.TYPE_PRIVATE),
-            Integer.toString(boundedLimit)
-        };
-        final List<LegacyPlaintextMessageRecord> result = new ArrayList<>(boundedLimit);
-        try (final Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
-            while (cursor.moveToNext()) {
-                result.add(
-                        new LegacyPlaintextMessageRecord(
-                                cursor.getLong(0),
-                                accountUuid,
-                                cursor.getString(1),
-                                cursor.getString(2)));
-            }
-        }
-        return result;
-    }
-
-    @Override
-    public List<LegacyPlaintextMessageRecord> getNewestLegacyPlaintextMessageBatch(
-            final String accountUuid, final int limit) {
-        if (accountUuid == null || limit <= 0) {
-            return Collections.emptyList();
-        }
-        final int boundedLimit = Math.min(limit, MAX_LEGACY_PLAINTEXT_MIGRATION_BATCH);
-        final String sql =
-                "SELECT m.rowid,m."
-                        + Message.UUID
-                        + ",m."
-                        + Message.BODY
-                        + " FROM "
-                        + Message.TABLENAME
-                        + " m JOIN "
-                        + Conversation.TABLENAME
-                        + " c ON m."
-                        + Message.CONVERSATION
-                        + "=c."
-                        + Conversation.UUID
-                        + " LEFT JOIN "
-                        + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
-                        + " s ON s."
-                        + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                        + "=c."
-                        + Conversation.ACCOUNT
-                        + " AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + "=m."
-                        + Message.UUID
-                        + " WHERE c."
-                        + Conversation.ACCOUNT
-                        + "=? AND m."
-                        + Message.TYPE
-                        + " IN (?,?) AND m."
-                        + Message.BODY
-                        + " IS NOT NULL AND LENGTH(m."
-                        + Message.BODY
-                        + ")>0 AND s."
-                        + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                        + " IS NULL ORDER BY m."
-                        + Message.TIME_SENT
-                        + " DESC,m.rowid DESC LIMIT ?";
-        final String[] args = {
-            accountUuid,
-            Integer.toString(Message.TYPE_TEXT),
-            Integer.toString(Message.TYPE_PRIVATE),
-            Integer.toString(boundedLimit)
-        };
-        final List<LegacyPlaintextMessageRecord> result = new ArrayList<>(boundedLimit);
-        try (final Cursor cursor = getReadableDatabase().rawQuery(sql, args)) {
-            while (cursor.moveToNext()) {
-                result.add(
-                        new LegacyPlaintextMessageRecord(
-                                cursor.getLong(0),
-                                accountUuid,
-                                cursor.getString(1),
-                                cursor.getString(2)));
-            }
-        }
-        return result;
-    }
-
-    @Override
-    public synchronized LegacyPlaintextSqliteCleanupResult cleanupMigratedLegacyPlaintextResidue() {
-        final SQLiteDatabase db = getWritableDatabase();
-        final long plaintextBefore = countPlaintextTextBodies(db);
-        if (plaintextBefore != 0L) {
-            return new LegacyPlaintextSqliteCleanupResult(
-                    false,
-                    plaintextBefore,
-                    readPragmaLong(db, "PRAGMA secure_delete") != 0L,
-                    false,
-                    false,
-                    false,
-                    -1,
-                    -1,
-                    readPragmaLong(db, "PRAGMA freelist_count"),
-                    plaintextBefore);
-        }
-
-        final String canaryToken =
-                "neocontforensiccanary" + UUID.randomUUID().toString().replace("-", "");
-        final long canaryRowId = Long.MAX_VALUE - Math.abs(System.nanoTime() % 1_000_000L);
-        boolean canaryObserved = false;
-        boolean canaryAbsent = false;
-        boolean ftsIntegrityVerified = false;
-        boolean secureDeleteEnabled = false;
-        int checkpointBusy = -1;
-        int walFramesRemaining = -1;
-        long freelistAfterVacuum = -1L;
-        long plaintextAfter = -1L;
-
-        try {
-            db.rawQuery("PRAGMA secure_delete=ON", null).close();
-            secureDeleteEnabled = readPragmaLong(db, "PRAGMA secure_delete") != 0L;
-            if (!secureDeleteEnabled) {
-                throw new IllegalStateException("SQLite secure_delete could not be enabled");
-            }
-
-            db.execSQL(
-                    "INSERT INTO messages_index(rowid,uuid,body) VALUES(?,?,?)",
-                    new Object[] {canaryRowId, "forensic-cleanup-canary", canaryToken});
-            canaryObserved = countFtsToken(db, canaryToken) > 0L;
-            if (!canaryObserved) {
-                throw new IllegalStateException("FTS cleanup canary was not indexed");
-            }
-
-            db.execSQL(COPY_PREEXISTING_ENTRIES);
-            canaryAbsent = countFtsToken(db, canaryToken) == 0L;
-            if (!canaryAbsent) {
-                throw new IllegalStateException("FTS cleanup canary survived rebuild");
-            }
-
-            db.execSQL("INSERT INTO messages_index(messages_index) VALUES('integrity-check')");
-            ftsIntegrityVerified = true;
-
-            checkpointWalTruncate(db);
-            db.execSQL("VACUUM");
-            final int[] finalCheckpoint = checkpointWalTruncate(db);
-            checkpointBusy = finalCheckpoint[0];
-            walFramesRemaining = finalCheckpoint[1];
-            freelistAfterVacuum = readPragmaLong(db, "PRAGMA freelist_count");
-            plaintextAfter = countPlaintextTextBodies(db);
-
-            if (countFtsToken(db, canaryToken) != 0L) {
-                throw new IllegalStateException("FTS cleanup canary reappeared");
-            }
-        } finally {
-            // Rebuild is idempotent and also removes a canary if an exception interrupted cleanup
-            // before the normal rebuild point. Never leave synthetic forensic data searchable.
-            try {
-                if (countFtsToken(db, canaryToken) != 0L) {
-                    db.execSQL(COPY_PREEXISTING_ENTRIES);
-                }
-            } catch (final RuntimeException ignored) {
-            }
-        }
-
-        return new LegacyPlaintextSqliteCleanupResult(
-                true,
-                plaintextBefore,
-                secureDeleteEnabled,
-                canaryObserved,
-                canaryAbsent,
-                ftsIntegrityVerified,
-                checkpointBusy,
-                walFramesRemaining,
-                freelistAfterVacuum,
-                plaintextAfter);
-    }
-
-    private long countPlaintextTextBodies(final SQLiteDatabase db) {
-        final String sql =
-                "SELECT COUNT(*) FROM "
-                        + Message.TABLENAME
-                        + " WHERE "
-                        + Message.TYPE
-                        + " IN (?,?) AND "
-                        + Message.BODY
-                        + " IS NOT NULL AND LENGTH("
-                        + Message.BODY
-                        + ")>0";
-        try (final Cursor cursor =
-                db.rawQuery(
-                        sql,
-                        new String[] {
-                            Integer.toString(Message.TYPE_TEXT),
-                            Integer.toString(Message.TYPE_PRIVATE)
-                        })) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : 0L;
-        }
-    }
-
-    private long countFtsToken(final SQLiteDatabase db, final String token) {
-        try (final Cursor cursor =
-                db.rawQuery(
-                        "SELECT COUNT(*) FROM messages_index WHERE messages_index MATCH ?",
-                        new String[] {token})) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : 0L;
-        }
-    }
-
-    private long readPragmaLong(final SQLiteDatabase db, final String pragma) {
-        try (final Cursor cursor = db.rawQuery(pragma, null)) {
-            return cursor.moveToFirst() ? cursor.getLong(0) : -1L;
-        }
-    }
-
-    private int[] checkpointWalTruncate(final SQLiteDatabase db) {
-        try (final Cursor cursor = db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null)) {
-            if (!cursor.moveToFirst() || cursor.getColumnCount() < 3) {
-                throw new IllegalStateException("SQLite WAL checkpoint returned no status");
-            }
-            final int busy = cursor.getInt(0);
-            final int logFrames = cursor.getInt(1);
-            final int checkpointedFrames = cursor.getInt(2);
-            if (busy != 0) {
-                throw new IllegalStateException("SQLite WAL checkpoint remained busy");
-            }
-            return new int[] {busy, logFrames, checkpointedFrames};
-        }
-    }
-
-    @Override
-    public boolean finalizeLegacyPlaintextMigration(
-            final String accountUuid,
-            final String messageUuid,
-            final String expectedBody,
-            final SecureMessagePayloadReference reference) {
-        if (accountUuid == null
-                || messageUuid == null
-                || expectedBody == null
-                || expectedBody.isEmpty()
-                || reference == null
-                || !accountUuid.equals(reference.getAccountUuid())
-                || !messageUuid.equals(reference.getMessageUuid())) {
-            return false;
-        }
-        final SQLiteDatabase db = diagnosticWritable();
-        diagnosticTransactionBegin(db,UiPerformanceDiagnostics.SCS_TEXT);
-        final long bodySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY,UiPerformanceDiagnostics.SCS_TEXT);
-        try {
-            final String sql =
-                    "SELECT m."
-                            + Message.TYPE
-                            + ",m."
-                            + Message.BODY
-                            + ",s."
-                            + SECURE_MESSAGE_PAYLOAD_MODE
-                            + ",r."
-                            + SECURE_MESSAGE_PAYLOAD_CONTENT_ID
-                            + " FROM "
-                            + Message.TABLENAME
-                            + " m JOIN "
-                            + Conversation.TABLENAME
-                            + " c ON m."
-                            + Message.CONVERSATION
-                            + "=c."
-                            + Conversation.UUID
-                            + " LEFT JOIN "
-                            + SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME
-                            + " s ON s."
-                            + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                            + "=c."
-                            + Conversation.ACCOUNT
-                            + " AND s."
-                            + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                            + "=m."
-                            + Message.UUID
-                            + " LEFT JOIN "
-                            + SECURE_MESSAGE_PAYLOAD_REFERENCE_TABLENAME
-                            + " r ON r."
-                            + SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID
-                            + "=c."
-                            + Conversation.ACCOUNT
-                            + " AND r."
-                            + SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID
-                            + "=m."
-                            + Message.UUID
-                            + " WHERE m."
-                            + Message.UUID
-                            + "=? AND c."
-                            + Conversation.ACCOUNT
-                            + "=? LIMIT 1";
-            final int type;
-            final String body;
-            final SecureMessagePayloadMode mode;
-            final String contentId;
-            try (final Cursor cursor =
-                    db.rawQuery(sql, new String[] {messageUuid, accountUuid})) {
-                if (!cursor.moveToFirst()) {
-                    return false;
-                }
-                type = cursor.getInt(0);
-                body = cursor.isNull(1) ? null : cursor.getString(1);
-                mode =
-                        cursor.isNull(2)
-                                ? null
-                                : SecureMessagePayloadMode.fromPersistedValue(cursor.getString(2));
-                contentId = cursor.isNull(3) ? null : cursor.getString(3);
-            }
-            if ((type != Message.TYPE_TEXT && type != Message.TYPE_PRIVATE)
-                    || !reference.getContentId().equals(contentId)
-                    || (mode != null && mode != SecureMessagePayloadMode.PROTECTED)) {
-                return false;
-            }
-            if (mode == SecureMessagePayloadMode.PROTECTED
-                    && (body == null || body.isEmpty())) {
-                db.setTransactionSuccessful();
-                return true;
-            }
-            if (!expectedBody.equals(body)) {
-                return false;
-            }
-
-            if (mode == null) {
-                final ContentValues modeValues = new ContentValues();
-                modeValues.put(SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID, accountUuid);
-                modeValues.put(SECURE_MESSAGE_PAYLOAD_MESSAGE_UUID, messageUuid);
-                modeValues.put(
-                        SECURE_MESSAGE_PAYLOAD_MODE,
-                        SecureMessagePayloadMode.PROTECTED.getPersistedValue());
-                modeValues.put(SECURE_MESSAGE_PAYLOAD_UPDATED_AT, System.currentTimeMillis());
-                if (db.insertWithOnConflict(
-                                SECURE_MESSAGE_PAYLOAD_MODE_TABLENAME,
-                                null,
-                                modeValues,
-                                SQLiteDatabase.CONFLICT_ABORT)
-                        == -1) {
-                    return false;
-                }
-            }
-
-            final ContentValues bodyValues = new ContentValues();
-            bodyValues.put(Message.BODY, "");
-            if (db.update(
-                            Message.TABLENAME,
-                            bodyValues,
-                            Message.UUID + "=?",
-                            new String[] {messageUuid})
-                    != 1) {
-                return false;
-            }
-            // The existing after_message_update trigger removes the legacy plaintext tokens from
-            // messages_index in the same transaction as the body retirement and mode promotion.
-            db.setTransactionSuccessful();
-            return true;
-        } finally {
-            UiPerformanceDiagnostics.end(bodySpan);
-            diagnosticTransactionEnd(db,UiPerformanceDiagnostics.SCS_TEXT);
         }
     }
 
@@ -7750,7 +6875,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
 
     @Override
     public Message getOwnMucReflectionBySmSlot(Conversation room, String smSlot) {
-        try (Cursor cursor = getReadableDatabase().query(Message.TABLENAME, null,
+        try (Cursor cursor = getReadableDatabase().query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS,
                 Message.CONVERSATION + "=? AND " + OWN_REFLECTION_SM_SLOT + "=?",
                 new String[]{room.getUuid(), smSlot}, null, null, null)) {
             return cursor.moveToFirst() ? Message.fromCursor(cursor, room) : null;
@@ -7830,7 +6955,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public DeferredMamArchive findDeferredMamArchive(Conversation room, String archiveUid) {
         try (Cursor cursor = getReadableDatabase().rawQuery(
-                "SELECT * FROM messages WHERE conversationUuid=? AND mucDeferredArchiveUid=?",
+                SELECT_RESTORED_MESSAGES + " WHERE conversationUuid=? AND mucDeferredArchiveUid=?",
                 new String[]{room.getUuid(), archiveUid})) {
             if (!cursor.moveToFirst()) return null;
             return new DeferredMamArchive(Message.fromCursor(cursor, room),

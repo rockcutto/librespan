@@ -1,5 +1,6 @@
 package eu.siacs.conversations.storage.secure
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage
 import android.util.Log
 import android.os.Looper
 import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
@@ -87,10 +88,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
-    @Synchronized
     override fun beginProtectedTextWrite(
         context: SecureMessagePayloadContext,
-    ): SecureMessagePayloadWriteSession {
+    ): SecureMessagePayloadWriteSession = coordinatorMonitor(this) {
         require(databaseBackend.isTextMessageForAccount(context.accountUuid, context.messageUuid)) {
             "Secure protected text payload requires an account-owned text message"
         }
@@ -108,7 +108,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         check((mode == SecureMessagePayloadMode.PENDING) == (previous == null)) {
             "Secure protected text classification conflicts with its relation"
         }
-        return beginWriteInternal(
+        beginWriteInternal(
             context,
             outgoingTextModeTracked = true,
             previousReference = previous,
@@ -435,9 +435,14 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 if (!publication.hasEditIntent) store.delete(handle)
                 throw error
             }
-            if (incomingAcceptance == null && !publication.hasEditIntent && !databaseBackend.createSecureMessagePayloadPublication(publication)) {
-                storeWriter.abort()
-                throw IOException("Unable to persist secure message publication evidence")
+            if (incomingAcceptance == null && !publication.hasEditIntent) {
+                val journaled = persistenceStage(Stage.SCS_JOURNAL_WRITE) {
+                    databaseBackend.createSecureMessagePayloadPublication(publication)
+                }
+                if (!journaled) {
+                    storeWriter.abort()
+                    throw IOException("Unable to persist secure message publication evidence")
+                }
             }
         } catch (error: Exception) {
             activeTypedPublications.remove(publication.publicationId)
@@ -473,11 +478,10 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         return open(context.accountUuid, context.messageUuid)
     }
 
-    @Synchronized
     override fun openProtectedTextPayload(
         context: SecureMessagePayloadContext,
     ): SecureMessagePayloadReadSession =
-        openProtectedTextPayloadInternal(context, scopedStore = null)
+        coordinatorMonitor(this) { openProtectedTextPayloadInternal(context, scopedStore = null) }
 
     @Synchronized
     internal fun beginProtectedTextReadPlan(
@@ -629,7 +633,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             override fun open(
                 context: SecureMessagePayloadContext,
             ): SecureMessagePayloadReadSession =
-                synchronized(this@DatabaseSecureMessagePayloadCoordinator) {
+                coordinatorMonitor(this@DatabaseSecureMessagePayloadCoordinator) {
                     check(!closed) { "Secure message payload read plan is closed" }
                     if (context.accountUuid != accountUuid) {
                         throw IOException("Secure protected text payload is unavailable")
@@ -667,9 +671,8 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         return openInternal(context.accountUuid, context.messageUuid, scopedStore)
     }
 
-    @Synchronized
     override fun open(reference: SecureMessagePayloadReference): SecureContentReadSession =
-        openReferenceInternal(reference, scopedStore = null)
+        coordinatorMonitor(this) { openReferenceInternal(reference, scopedStore = null) }
 
     private fun openReferenceInternal(
         reference: SecureMessagePayloadReference,
@@ -733,12 +736,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
-    @Synchronized
     override fun open(
         accountUuid: String,
         messageUuid: String,
     ): SecureMessagePayloadReadSession =
-        openInternal(accountUuid, messageUuid, scopedStore = null)
+        coordinatorMonitor(this) { openInternal(accountUuid, messageUuid, scopedStore = null) }
 
     private fun openInternal(
         accountUuid: String,
@@ -962,13 +964,17 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         return null
     }
 
-    @Synchronized
-    override fun recoverInterruptedPublications() {
-        databaseBackend.getSecureMessagePayloadPublications().forEach { publication ->
+    override fun recoverInterruptedPublications() = coordinatorMonitor(this) {
+        val publications = persistenceStage(Stage.SCS_RECOVERY_SCAN) {
+            databaseBackend.getSecureMessagePayloadPublications()
+        }
+        publications.forEach { publication ->
             // Typed rows are handled by the startup/unlock worker with strict Store checks.
             if (publication.hasEditIntent) return@forEach
             try {
-                completePublicationRecovery(publication)
+                persistenceStage(Stage.SCS_RECOVER_PUBLICATION) {
+                    completePublicationRecovery(publication)
+                }
             } catch (_: Exception) {
                 databaseBackend.updateSecureMessagePayloadPublication(
                     publication.publicationId,
@@ -1060,37 +1066,38 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         check(databaseBackend.deleteSecureMessagePayloadPublication(publication.publicationId))
     }
 
-    private fun verifyCommittedText(snapshot: SecureContentObject, expected: ByteArray? = null): Boolean {
-        store.open(snapshot.handle).use { session ->
-            val buffer = ByteArray(8192)
-            try {
-                var total = 0
-                var matches = true
-                session.openPlaintextInputStream().use { input ->
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        if (count == 0 || count > MAXIMUM_TEXT_BYTES - total) {
-                            throw IOException("Invalid committed protected payload")
+    private fun verifyCommittedText(snapshot: SecureContentObject, expected: ByteArray? = null): Boolean =
+        persistenceStage(Stage.SCS_VERIFY) {
+            store.open(snapshot.handle).use { session ->
+                val buffer = ByteArray(8192)
+                try {
+                    var total = 0
+                    var matches = true
+                    session.openPlaintextInputStream().use { input ->
+                        while (true) {
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            if (count == 0 || count > MAXIMUM_TEXT_BYTES - total) {
+                                throw IOException("Invalid committed protected payload")
+                            }
+                            if (matches && expected != null && (count > expected.size - total ||
+                                    (0 until count).any { buffer[it] != expected[total + it] })) {
+                                matches = false
+                            }
+                            total += count
                         }
-                        if (matches && expected != null && (count > expected.size - total ||
-                                (0 until count).any { buffer[it] != expected[total + it] })) {
-                            matches = false
-                        }
-                        total += count
                     }
+                    val terminal = session.verifyTerminal()
+                    if (terminal.handle != snapshot.handle || terminal.messageUuid != snapshot.messageUuid ||
+                        terminal.namespace != snapshot.namespace || terminal.state != SecureContentState.COMMITTED) {
+                        throw IOException("Committed protected payload terminal identity changed")
+                    }
+                    expected == null || (matches && expected.size == total)
+                } finally {
+                    buffer.fill(0)
                 }
-                val terminal = session.verifyTerminal()
-                if (terminal.handle != snapshot.handle || terminal.messageUuid != snapshot.messageUuid ||
-                    terminal.namespace != snapshot.namespace || terminal.state != SecureContentState.COMMITTED) {
-                    throw IOException("Committed protected payload terminal identity changed")
-                }
-                return expected == null || (matches && expected.size == total)
-            } finally {
-                buffer.fill(0)
             }
         }
-    }
 
     private fun completePublicationRecovery(
         publication: SecureMessagePayloadPublicationRecord,
@@ -1563,14 +1570,17 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             if (publication.hasEditIntent) {
                 check(Looper.myLooper() != Looper.getMainLooper()) { "Edit publication requires a worker" }
             }
-            val untypedTransaction = if (publication.hasEditIntent) null else storeWriter.finishAndBeginCommit()
+            val untypedTransaction = if (publication.hasEditIntent) null else
+                persistenceStage(Stage.SCS_PREPARE_COMMIT) { storeWriter.finishAndBeginCommit() }
             var transaction = untypedTransaction
             var storeCommitted = false
             var accepted = false
             try {
                 if (publication.hasEditIntent) requireEditAccess(generation)
-                transaction = untypedTransaction ?: storeWriter.finishAndBeginCommit()
-                transaction.commit()
+                val activeTransaction = untypedTransaction ?:
+                    persistenceStage(Stage.SCS_PREPARE_COMMIT) { storeWriter.finishAndBeginCommit() }
+                transaction = activeTransaction
+                persistenceStage(Stage.SCS_STORE_COMMIT) { activeTransaction.commit() }
                 storeCommitted = true
                 check(
                     publication.hasEditIntent || databaseBackend.updateSecureMessagePayloadPublication(

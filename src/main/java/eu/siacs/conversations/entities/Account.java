@@ -175,6 +175,10 @@ public class Account extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public static Account fromCursor(final Cursor cursor) {
+        return fromCursor(cursor, false);
+    }
+
+    public static Account fromCursor(final Cursor cursor, final boolean schemaUpgrade) {
         final Jid jid;
         try {
             final String resource = cursor.getString(cursor.getColumnIndexOrThrow(RESOURCE));
@@ -191,10 +195,10 @@ public class Account extends AbstractEntity implements AvatarService.Avatarable 
                             + cursor.getString(cursor.getColumnIndexOrThrow(SERVER)));
             throw new AssertionError(e);
         }
-        return new Account(
+        final var account = new Account(
                 cursor.getString(cursor.getColumnIndexOrThrow(UUID)),
                 jid,
-                cursor.getString(cursor.getColumnIndexOrThrow(PASSWORD)),
+                schemaUpgrade ? cursor.getString(cursor.getColumnIndexOrThrow(PASSWORD)) : null,
                 cursor.getInt(cursor.getColumnIndexOrThrow(OPTIONS)),
                 cursor.getString(cursor.getColumnIndexOrThrow(ROSTERVERSION)),
                 cursor.getString(cursor.getColumnIndexOrThrow(KEYS)),
@@ -208,7 +212,9 @@ public class Account extends AbstractEntity implements AvatarService.Avatarable 
                 cursor.getString(cursor.getColumnIndexOrThrow(PINNED_MECHANISM)),
                 cursor.getString(cursor.getColumnIndexOrThrow(PINNED_CHANNEL_BINDING)),
                 cursor.getString(cursor.getColumnIndexOrThrow(FAST_MECHANISM)),
-                cursor.getString(cursor.getColumnIndexOrThrow(FAST_TOKEN)));
+                schemaUpgrade ? cursor.getString(cursor.getColumnIndexOrThrow(FAST_TOKEN)) : null);
+        if (!schemaUpgrade) account.clearTransientAuthenticationSecrets();
+        return account;
     }
 
     public boolean httpUploadAvailable(long size) {

@@ -1,5 +1,7 @@
 package eu.siacs.conversations.entities;
 
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics;
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage;
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 
 import static eu.siacs.conversations.entities.Bookmark.printableValue;
@@ -1543,27 +1545,31 @@ public class Conversation extends AbstractEntity
                                       boolean anchorWrite, String anchor, MucRecoveryState expected,
                                       MucRecoveryState requiredOlder, AttributeChange... extra) {
         long wait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_WAIT);
+        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.ATTRIBUTES_WAIT, persistenceLock);
         synchronized (persistenceLock) {
-            UiPerformanceDiagnostics.end(wait);
-            long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_HOLD);
-            try {
-                JSONObject snapshot = attributes;
-                if ((expected != null && !expected.matches(snapshot))
-                        || (requiredOlder != null && !requiredOlder.matches(snapshot))) return false;
-                for (final var change : extra) {
-                    if (change != null && !change.matches(snapshot)) return false;
+            ContentPersistenceDiagnostics.end(diagnosticWait);
+            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.ATTRIBUTES_HOLD, persistenceLock)) {
+                UiPerformanceDiagnostics.end(wait);
+                long hold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.ATTRIBUTES_PERSIST_HOLD);
+                try {
+                    JSONObject snapshot = attributes;
+                    if ((expected != null && !expected.matches(snapshot))
+                            || (requiredOlder != null && !requiredOlder.matches(snapshot))) return false;
+                    for (final var change : extra) {
+                        if (change != null && !change.matches(snapshot)) return false;
+                    }
+                    AttributeWrite write = new AttributeWrite(rowValues(), persistedAttributes, snapshot,
+                            anchorWrite, anchor, expected, requiredOlder, extra);
+                    if (!writer.test(write)) return false;
+                    if (expected == null) persistedAttributes = snapshot;
+                    for (final var change : extra) {
+                        if (change != null) setAttribute(change.key(), change.next());
+                    }
+                    if (anchorWrite) setAttribute(expected == null ? ATTRIBUTE_MUC_RECOVERY_ANCHOR : expected.attribute(), anchor);
+                    return true;
+                } finally {
+                    UiPerformanceDiagnostics.end(hold);
                 }
-                AttributeWrite write = new AttributeWrite(rowValues(), persistedAttributes, snapshot,
-                        anchorWrite, anchor, expected, requiredOlder, extra);
-                if (!writer.test(write)) return false;
-                if (expected == null) persistedAttributes = snapshot;
-                for (final var change : extra) {
-                    if (change != null) setAttribute(change.key(), change.next());
-                }
-                if (anchorWrite) setAttribute(expected == null ? ATTRIBUTE_MUC_RECOVERY_ANCHOR : expected.attribute(), anchor);
-                return true;
-            } finally {
-                UiPerformanceDiagnostics.end(hold);
             }
         }
     }
@@ -1785,8 +1791,8 @@ public class Conversation extends AbstractEntity
         return draft == null ? "" : draft.message;
     }
 
-    public String getLegacyMucPassword() {
-        return getAttribute(ATTRIBUTE_MUC_PASSWORD);
+    public boolean hasLegacyMucPassword() {
+        return !Strings.isNullOrEmpty(getAttribute(ATTRIBUTE_MUC_PASSWORD));
     }
 
     public boolean clearLegacyMucPassword() {

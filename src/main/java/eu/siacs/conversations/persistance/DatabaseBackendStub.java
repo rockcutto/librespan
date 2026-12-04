@@ -1,7 +1,5 @@
 package eu.siacs.conversations.persistance;
 
-import android.database.Cursor;
-
 import net.zetetic.database.sqlcipher.SQLiteDatabase;
 
 import org.whispersystems.libsignal.IdentityKey;
@@ -29,9 +27,6 @@ import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.entities.PresenceTemplate;
 import eu.siacs.conversations.entities.Roster;
 import eu.siacs.conversations.entities.ServiceDiscoveryResult;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextMessageRecord;
-import eu.siacs.conversations.storage.secure.LegacyPlaintextSqliteCleanupResult;
-import eu.siacs.conversations.storage.secure.MessagePayloadClassification;
 import eu.siacs.conversations.storage.secure.SecureContentMetadata;
 import eu.siacs.conversations.storage.secure.SecureContentMetadataRecord;
 import eu.siacs.conversations.storage.secure.SecureContentState;
@@ -161,11 +156,6 @@ public class DatabaseBackendStub implements DatabaseBackend {
 
     @Override
     public ArrayList<Message> getMessages(Conversation conversation, int limit, long timestamp, boolean isForward) {
-        return null;
-    }
-
-    @Override
-    public Cursor getLegacyMessageSearchCursor(List<String> term, String uuid) {
         return null;
     }
 
@@ -335,18 +325,8 @@ public class DatabaseBackendStub implements DatabaseBackend {
     }
 
     @Override
-    public boolean scrubMigratedAccountSecrets(String accountUuid) {
-        return false;
-    }
-
-    @Override
     public boolean areMigratedAccountSecretsScrubbed(String accountUuid) {
         return false;
-    }
-
-    @Override
-    public Map<String, String> getLegacyAccountAuthenticationSecrets(String accountUuid) {
-        return Collections.emptyMap();
     }
 
     @Override
@@ -566,16 +546,6 @@ public class DatabaseBackendStub implements DatabaseBackend {
     }
 
     @Override
-    public int migrateLegacyPrivateCryptoStateBatch(Account account, int limit) {
-        return 0;
-    }
-
-    @Override
-    public boolean hasLegacyPrivateCryptoState(Account account) {
-        return false;
-    }
-
-    @Override
     public void resetOwnAxolotlStateForRestore(Account account) {
 
     }
@@ -596,44 +566,6 @@ public class DatabaseBackendStub implements DatabaseBackend {
     }
     @Override
     public boolean hasMessageForAccount(String accountUuid, String messageUuid) {
-        return false;
-    }
-
-    @Override
-    public MessagePayloadClassification getMessagePayloadClassification(
-            String accountUuid, String messageUuid) {
-        return MessagePayloadClassification.NOT_APPLICABLE;
-    }
-
-    @Override
-    public long countLegacyPlaintextMessages(String accountUuid) {
-        return 0L;
-    }
-
-    @Override
-    public List<LegacyPlaintextMessageRecord> getLegacyPlaintextMessageBatch(
-            String accountUuid, long afterRowId, int limit) {
-        return Collections.emptyList();
-    }
-
-    @Override
-    public List<LegacyPlaintextMessageRecord> getNewestLegacyPlaintextMessageBatch(
-            String accountUuid, int limit) {
-        return Collections.emptyList();
-    }
-
-    @Override
-    public LegacyPlaintextSqliteCleanupResult cleanupMigratedLegacyPlaintextResidue() {
-        return new LegacyPlaintextSqliteCleanupResult(
-                false, 0L, false, false, false, false, -1, -1, -1L, 0L);
-    }
-
-    @Override
-    public boolean finalizeLegacyPlaintextMigration(
-            String accountUuid,
-            String messageUuid,
-            String expectedBody,
-            SecureMessagePayloadReference reference) {
         return false;
     }
 
