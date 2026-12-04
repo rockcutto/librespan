@@ -101,6 +101,15 @@ Historical AnotherIM/Narayana identifiers may remain in compatibility code as pr
 not current branding. Detailed source-lineage and file-level licensing rules are documented in
 [Provenance and Licensing](docs/legal/PROVENANCE_AND_LICENSING.md).
 
+## Translations
+
+Help make LibreSpan available in more languages.
+Translations are managed using [Weblate](https://hosted.weblate.org/projects/librespan/).
+
+[![Translation status](https://hosted.weblate.org/widget/librespan/svg-badge.svg)](https://hosted.weblate.org/projects/librespan/)
+
+Translation contributions are welcome!
+
 ## Support LibreSpan
 
 If LibreSpan is useful to you and you'd like to support its development, you can send a donation in Monero (XMR):
