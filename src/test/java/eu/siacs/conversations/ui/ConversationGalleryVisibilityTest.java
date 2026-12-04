@@ -8,16 +8,17 @@ import static org.junit.Assert.assertTrue;
 import android.app.Application;
 
 import org.junit.After;
+import org.junit.Before;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
-import org.robolectric.util.ReflectionHelpers;
 
 import java.util.ArrayDeque;
 import java.util.Queue;
 
 import eu.siacs.conversations.persistance.DatabaseBackendStub;
+import eu.siacs.conversations.security.cryptolock.PublicationPrivacyTestSupport;
 import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.xmpp.Jid;
 
@@ -35,9 +36,19 @@ public class ConversationGalleryVisibilityTest {
     private int renders;
     private int checks;
 
+    @Before
+    public void start() {
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+    }
+
     @After
     public void stop() {
-        visibility.destroy();
+        try {
+            visibility.destroy();
+        } finally {
+            // Restore through the runtime after removing this test's listeners.
+            PublicationPrivacyTestSupport.restoreIfSuspended();
+        }
     }
 
     @Test
@@ -111,13 +122,8 @@ public class ConversationGalleryVisibilityTest {
         selectChat();
         finishCheck();
         assertTrue(isVisible(chat));
-        try {
-            SecureContentCryptoSessionRuntimeV1.invalidatePresentationForPrivacy();
-            assertFalse(isVisible(chat));
-        } finally {
-            ReflectionHelpers.setStaticField(
-                    SecureContentCryptoSessionRuntimeV1.class, "publicationPrivacySuspended", false);
-        }
+        SecureContentCryptoSessionRuntimeV1.invalidatePresentationForPrivacy();
+        assertFalse(isVisible(chat));
     }
 
     @Test
@@ -211,19 +217,14 @@ public class ConversationGalleryVisibilityTest {
         selectChat();
         finishCheck();
         visibility.detach(chat);
-        try {
-            SecureContentCryptoSessionRuntimeV1.invalidatePresentationForPrivacy();
-            main.remove().run();
-            assertTrue(worker.isEmpty());
-            final Object reopened = new Object();
-            // The generation check must hide the old result even if the chat is reopened
-            // before a new background probe can run.
-            select(reopened, "account", jid);
-            assertFalse(isVisible(reopened));
-        } finally {
-            ReflectionHelpers.setStaticField(
-                    SecureContentCryptoSessionRuntimeV1.class, "publicationPrivacySuspended", false);
-        }
+        SecureContentCryptoSessionRuntimeV1.invalidatePresentationForPrivacy();
+        main.remove().run();
+        assertTrue(worker.isEmpty());
+        final Object reopened = new Object();
+        // The generation check must hide the old result even if the chat is reopened
+        // before a new background probe can run.
+        select(reopened, "account", jid);
+        assertFalse(isVisible(reopened));
     }
 
     @Test

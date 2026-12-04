@@ -23,6 +23,11 @@ import java.nio.ByteBuffer
 import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.UUID
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.function.BooleanSupplier
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics as SearchDiagnostics
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.SearchStage
 
 /**
  * Database-backed coordinator for future protected message payloads.
@@ -1333,31 +1338,86 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         }
     }
 
-    @Synchronized
+    // Process-local scan progress only. Missing coverage in the database remains authoritative.
+    private val searchRepairCursors = ConcurrentHashMap<String, String>()
+
     override fun repairSearchIndexBatch(
         accountUuid: String,
         limit: Int,
+    ): SecureMessageSearchRepairResult =
+        repairSearchIndexBatch(accountUuid, limit, BooleanSupplier { true }, this)
+
+    fun repairSearchIndexBatch(
+        accountUuid: String,
+        limit: Int,
+        admission: BooleanSupplier,
+        publicationGate: Any,
     ): SecureMessageSearchRepairResult {
         require(accountUuid.isNotBlank())
         require(limit in 1..MAXIMUM_SEARCH_REPAIR_BATCH)
         val search = searchCoordinator ?: return SecureMessageSearchRepairResult(0, 0, 0)
-        val candidates = search.findUnindexedProtectedPayloads(accountUuid, limit)
-        var repaired = 0
-        var failed = 0
-        candidates.forEach { reference ->
-            try {
-                indexCommittedPayload(reference)
-                repaired += 1
-            } catch (error: Exception) {
-                failed += 1
-                Log.w(
-                    Config.LOGTAG,
-                    "secure search index repair failed for one message",
-                    error,
-                )
-            }
+        val generation = privacyGeneration()
+        val permitted = BooleanSupplier {
+            !Thread.currentThread().isInterrupted && admission.asBoolean &&
+                SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
         }
-        return SecureMessageSearchRepairResult(candidates.size, repaired, failed)
+        if (!permitted.asBoolean) return SecureMessageSearchRepairResult(0, 0, 0)
+        val candidates = search.findUnindexedProtectedPayloads(
+            accountUuid, limit, searchRepairCursors[accountUuid] ?: "",
+        )
+        SearchDiagnostics.searchCount(SearchStage.REPAIR_SELECTED, candidates.size)
+        var repaired = 0
+        var rejected = 0
+        var failed = 0
+        var attempted = 0
+        val batchStarted = System.nanoTime()
+        for (reference in candidates) {
+            if (!permitted.asBoolean) break
+            // Do not start another message after the slice budget. A single message is never
+            // truncated: its complete token set is either committed or left missing.
+            if (attempted > 0 && System.nanoTime() - batchStarted >= 2_000_000_000L) break
+            try {
+                val conversation = search.repairConversationUuid(reference)
+                    ?: throw IOException("Secure search repair owner unavailable")
+                val tokens = withVerifiedIndexPlaintext(reference, permitted) { bytes ->
+                    search.prepareRepairTerms(reference, decodeIndexPlaintext(bytes), permitted)
+                }
+                // Do not make retraction wait on a potentially large SQL insert. The gate
+                // admits preparation of the write only; the transaction rechecks owner,
+                // exact reference, tombstones, publication and retirement evidence.
+                // Account cleanup still drains this whole batch via the preparation lock.
+                synchronized(publicationGate) { checkSearchRepairAdmission(permitted) }
+                val written = search.publishMissingIndex(reference, conversation, tokens, permitted, generation)
+                if (written && !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                    SearchDiagnostics.searchCount(SearchStage.REPAIR_COMMIT_OBSERVED_REVOKED, 1)
+                }
+                if (written) repaired++ else rejected++
+            } catch (_: CancellationException) {
+                rejected++
+                break
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                rejected++
+                break
+            } catch (_: Exception) {
+                failed++ // No account, message, token, exception message or payload in diagnostics.
+            }
+            attempted++
+            searchRepairCursors[accountUuid] = reference.messageUuid
+        }
+        val stillPermitted = permitted.asBoolean
+        val more = stillPermitted && (attempted < candidates.size || candidates.size == limit)
+        // At end of a sweep, recheck durable debt from the beginning. Earlier failed rows
+        // must not disappear merely because the last cursor page succeeded or was empty.
+        // A cancelled sweep retains its cursor; resume scans on a later availability event.
+        val retry = if (stillPermitted && !more) {
+            searchRepairCursors.remove(accountUuid)
+            search.findUnindexedProtectedPayloads(accountUuid, 1, "").isNotEmpty()
+        } else false
+        SearchDiagnostics.searchCount(SearchStage.REPAIR_WRITTEN, repaired)
+        SearchDiagnostics.searchCount(SearchStage.REPAIR_REJECTED, rejected)
+        SearchDiagnostics.searchCount(SearchStage.REPAIR_FAILED, failed)
+        return SecureMessageSearchRepairResult(candidates.size, repaired, failed, rejected, more, retry)
     }
 
     private fun completeRetirement(retirement: SecureMessagePayloadRetirementRecord) {
@@ -1434,44 +1494,63 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     /** Exceptional recovery path: runtime plaintext is unavailable after process death. */
     private fun indexCommittedPayload(reference: SecureMessagePayloadReference) {
         if (searchCoordinator == null) return
-        val snapshot = store.find(reference.accountUuid, reference.contentId)
-            ?.takeIf {
-                it.state == SecureContentState.COMMITTED &&
-                    it.namespace == reference.namespace &&
-                    it.messageUuid == reference.messageUuid
-            }
-            ?: throw IOException("Secure message payload is unavailable for indexing")
-        val session = store.open(snapshot.handle)
+        withVerifiedIndexPlaintext(reference, null) { bytes -> indexPublishedPlaintext(reference, bytes) }
+    }
+
+    private fun <T> withVerifiedIndexPlaintext(
+        reference: SecureMessagePayloadReference,
+        admission: BooleanSupplier?,
+        consume: (ByteArray) -> T,
+    ): T {
+        checkSearchRepairAdmission(admission)
+        val readStarted = if (admission == null) 0L else SearchDiagnostics.searchStart()
+        var readMeasured = false
         var plaintextBytes: ByteArray? = null
         try {
-            plaintextBytes = session.openPlaintextInputStream().use { input ->
-                val output = WipingByteArrayOutputStream(8 * 1024)
-                val buffer = ByteArray(8 * 1024)
-                try {
-                    var total = 0
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        if (count == 0) continue
-                        if (count > MAXIMUM_TEXT_BYTES - total) {
-                            throw IOException("Secure message payload exceeds text limit")
-                        }
-                        output.write(buffer, 0, count)
-                        total += count
-                    }
-                    output.toByteArray()
-                } finally {
-                    buffer.fill(0)
-                    output.wipe()
+            val snapshot = store.find(reference.accountUuid, reference.contentId)
+                ?.takeIf {
+                    it.state == SecureContentState.COMMITTED &&
+                        it.namespace == reference.namespace &&
+                        it.messageUuid == reference.messageUuid
                 }
+                ?: throw IOException("Secure message payload is unavailable for indexing")
+            checkSearchRepairAdmission(admission)
+            val session = store.open(snapshot.handle)
+            try {
+                plaintextBytes = session.openPlaintextInputStream().use { input ->
+                    val output = WipingByteArrayOutputStream(8 * 1024)
+                    val buffer = ByteArray(8 * 1024)
+                    try {
+                        var total = 0
+                        while (true) {
+                            checkSearchRepairAdmission(admission)
+                            val count = input.read(buffer)
+                            if (count < 0) break
+                            if (count == 0) continue
+                            if (count > MAXIMUM_TEXT_BYTES - total) {
+                                throw IOException("Secure message payload exceeds text limit")
+                            }
+                            output.write(buffer, 0, count)
+                            total += count
+                        }
+                        output.toByteArray()
+                    } finally {
+                        buffer.fill(0)
+                        output.wipe()
+                    }
+                }
+                session.verifyTerminal()
+                checkSearchRepairAdmission(admission)
+            } finally {
+                session.close()
             }
-            val bytes = plaintextBytes
-                ?: throw IOException("Secure message payload plaintext is unavailable")
-            session.verifyTerminal()
-            indexPublishedPlaintext(reference, bytes)
+            SearchDiagnostics.searchEnd(SearchStage.REPAIR_READ_VERIFY, readStarted)
+            readMeasured = true
+            checkSearchRepairAdmission(admission)
+            return consume(plaintextBytes ?: throw IOException("Secure message payload plaintext unavailable"))
         } finally {
+            if (!readMeasured) SearchDiagnostics.searchEnd(SearchStage.REPAIR_READ_VERIFY, readStarted)
             plaintextBytes?.fill(0)
-            session.close()
         }
     }
 
@@ -1481,16 +1560,19 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         plaintextUtf8: ByteArray,
     ) {
         val search = searchCoordinator ?: return
+        search.replaceMessage(reference.accountUuid, reference.messageUuid, decodeIndexPlaintext(plaintextUtf8))
+    }
+
+    private fun decodeIndexPlaintext(plaintextUtf8: ByteArray): String {
         if (plaintextUtf8.size > MAXIMUM_TEXT_BYTES) {
             throw IOException("Secure message payload exceeds text limit")
         }
-        val text = StandardCharsets.UTF_8
+        return StandardCharsets.UTF_8
             .newDecoder()
             .onMalformedInput(CodingErrorAction.REPORT)
             .onUnmappableCharacter(CodingErrorAction.REPORT)
             .decode(ByteBuffer.wrap(plaintextUtf8))
             .toString()
-        search.replaceMessage(reference.accountUuid, reference.messageUuid, text)
     }
 
     private fun promoteOutgoingTextModeIfTracked(

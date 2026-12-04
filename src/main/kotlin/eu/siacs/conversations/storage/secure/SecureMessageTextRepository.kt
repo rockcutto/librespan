@@ -289,14 +289,30 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             SecureTextPayload.logStage(plaintext.size, "store_write", writeStartedAt)
             val commitStartedAt = SystemClock.elapsedRealtime()
             failedStage = Reason.SCS_PUBLICATION_COMMIT
-            persistenceStage(Stage.SCS_PUBLICATION) {
-                session.commitAndPublish(plaintext)
+            val measuredCommit = eu.siacs.conversations.services.ContentPersistenceDiagnostics.searchStart()
+            try {
+                persistenceStage(Stage.SCS_PUBLICATION) {
+                    session.commitAndPublish(plaintext)
+                }
+            } finally {
+                eu.siacs.conversations.services.ContentPersistenceDiagnostics.searchEnd(
+                    eu.siacs.conversations.services.ContentPersistenceDiagnostics.SearchStage.SCS_PUBLISH_TOTAL,
+                    measuredCommit,
+                )
             }
             SecureTextPayload.logStage(plaintext.size, "store_commit", commitStartedAt)
             completed = true
             failedStage = Reason.SCS_PAYLOAD_VERIFY
             message.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
-            return readAndCache(message)
+            val measuredVerify = eu.siacs.conversations.services.ContentPersistenceDiagnostics.searchStart()
+            return try {
+                readAndCache(message)
+            } finally {
+                eu.siacs.conversations.services.ContentPersistenceDiagnostics.searchEnd(
+                    eu.siacs.conversations.services.ContentPersistenceDiagnostics.SearchStage.SCS_VERIFY_TOTAL,
+                    measuredVerify,
+                )
+            }
         } catch (error: Exception) {
             failure?.accept(failedStage)
             val category = if (error is IOException) "io" else "runtime"

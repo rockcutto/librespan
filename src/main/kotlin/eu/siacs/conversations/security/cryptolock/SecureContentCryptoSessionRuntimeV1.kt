@@ -166,36 +166,60 @@ object SecureContentCryptoSessionRuntimeV1 {
     @JvmStatic
     fun invalidatePresentationForPrivacy() {
         synchronized(monitor) {
-            publicationPrivacySuspended = true
+            publicationFence.suspendAdmission()
             invalidatePresentationLocked()
         }
     }
 
-    @Volatile
-    private var publicationPrivacySuspended = false
+    private val publicationFence = PublicationGenerationFence()
+    private val publicationAvailabilityListeners =
+        java.util.concurrent.CopyOnWriteArraySet<Runnable>()
 
-    internal fun onPublicationPrivacyRestored() {
-        synchronized(monitor) {
-            if (publicationPrivacySuspended) {
-                invalidatePresentationLocked()
-                publicationPrivacySuspended = false
+    /** Notification only: listeners may enqueue work, but must not call crypto/privacy or do I/O. */
+    @JvmStatic
+    fun addPublicationAvailabilityListener(listener: Runnable) {
+        publicationAvailabilityListeners.add(listener)
+    }
+
+    @JvmStatic
+    fun removePublicationAvailabilityListener(listener: Runnable) {
+        publicationAvailabilityListeners.remove(listener)
+    }
+
+    private fun notifyPublicationAvailable() {
+        for (listener in publicationAvailabilityListeners) {
+            try {
+                listener.run()
+            } catch (_: RuntimeException) {
+                // A notification must not prevent a completed crypto transition.
             }
         }
     }
 
-    @JvmStatic
-    fun permitsPublicationGeneration(candidate: Long): Boolean =
-        !publicationPrivacySuspended && presentationGeneration == candidate
+    internal fun onPublicationPrivacyRestored() {
+        synchronized(monitor) {
+            if (publicationFence.isSuspended()) {
+                invalidatePresentationLocked()
+                publicationFence.restoreAdmission()
+            }
+        }
+        // Activation and unlock both call this, including when admission was not suspended.
+        notifyPublicationAvailable()
+    }
 
-    @Volatile
-    private var presentationGeneration = 1L
+    @JvmStatic
+    fun permitsPublicationGeneration(candidate: Long): Boolean = publicationFence.permits(candidate)
+
+    /** Memory-only final admission for opaque search tokens. Never takes the crypto monitor. */
+    internal fun tryAdmitSearchIndexCommit(candidate: Long): Boolean =
+        publicationFence.tryAdmitCommit(candidate)
 
     /** Memory-only. Publication workers must never hold the crypto monitor across I/O. */
     @JvmStatic
-    fun presentationGeneration(): Long = presentationGeneration
+    fun presentationGeneration(): Long = publicationFence.generation()
 
     private fun invalidatePresentationLocked() {
-        presentationGeneration++
+        publicationFence.invalidate()
         for (listener in presentationInvalidationListeners) {
             try {
                 listener.run()
@@ -477,7 +501,7 @@ object SecureContentCryptoSessionRuntimeV1 {
     fun suspendForPrivacy(context: Context) {
         initialize(context)
         synchronized(monitor) {
-            publicationPrivacySuspended = true
+            publicationFence.suspendAdmission()
             val previous = state
             retireMasterKeyLocked()
             val record = activeRecordLocked()
@@ -522,8 +546,9 @@ object SecureContentCryptoSessionRuntimeV1 {
             }
             retireMasterKeyLocked()
             activationTransactionId = null
-            publicationPrivacySuspended = false
+            publicationFence.restoreAdmission()
             state = SecureContentCryptoSessionStateV1.INACTIVE
+            notifyPublicationAvailable()
             return true
         }
     }

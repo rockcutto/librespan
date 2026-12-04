@@ -4,7 +4,10 @@ import android.content.ContentValues
 import eu.siacs.conversations.entities.Conversation
 import eu.siacs.conversations.entities.Message
 import eu.siacs.conversations.persistance.DatabaseBackend
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics as SearchDiagnostics
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.SearchStage
 import java.io.IOException
+import java.util.function.BooleanSupplier
 
 data class SecureMessageSearchCandidate(
     val accountUuid: String,
@@ -109,35 +112,91 @@ class DatabaseSecureMessageSearchIndex(
         require(accountUuid.isNotBlank())
         require(conversationUuid.isNotBlank())
         require(messageUuid.isNotBlank())
-        val database = databaseBackend.writableDatabase
-        database.beginTransaction()
+        val started = SearchDiagnostics.searchStart()
         try {
-            database.delete(
-                TABLE,
-                "$ACCOUNT_UUID=? AND $MESSAGE_UUID=?",
-                arrayOf(accountUuid, messageUuid),
-            )
-            tokens.forEach { token ->
-                val values = ContentValues().apply {
-                    put(ACCOUNT_UUID, accountUuid)
-                    put(CONVERSATION_UUID, conversationUuid)
-                    put(MESSAGE_UUID, messageUuid)
-                    put(TOKEN, token)
-                }
-                val rowId =
-                    database.insertWithOnConflict(
-                        TABLE,
-                        null,
-                        values,
-                        net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_IGNORE,
-                    )
-                if (rowId == -1L) {
-                    throw IOException("Unable to persist secure message search token")
-                }
+            val database = databaseBackend.writableDatabase
+            database.beginTransaction()
+            try {
+                database.delete(
+                    TABLE,
+                    "$ACCOUNT_UUID=? AND $MESSAGE_UUID=?",
+                    arrayOf(accountUuid, messageUuid),
+                )
+                insertTokens(database, accountUuid, conversationUuid, messageUuid, tokens, null)
+                database.setTransactionSuccessful()
+            } finally {
+                database.endTransaction()
             }
-            database.setTransactionSuccessful()
         } finally {
-            database.endTransaction()
+            SearchDiagnostics.searchEnd(SearchStage.SQL_SYNC, started)
+        }
+    }
+
+    private fun insertTokens(
+        database: net.zetetic.database.sqlcipher.SQLiteDatabase,
+        accountUuid: String,
+        conversationUuid: String,
+        messageUuid: String,
+        tokens: Set<String>,
+        admission: BooleanSupplier?,
+    ) {
+        tokens.forEach { token ->
+            checkSearchRepairAdmission(admission)
+            val values = ContentValues().apply {
+                put(ACCOUNT_UUID, accountUuid)
+                put(CONVERSATION_UUID, conversationUuid)
+                put(MESSAGE_UUID, messageUuid)
+                put(TOKEN, token)
+            }
+            if (database.insertWithOnConflict(
+                    TABLE, null, values,
+                    net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_IGNORE,
+                ) == -1L
+            ) throw IOException("Unable to persist secure message search token")
+        }
+    }
+
+    /** Insert only for the still-missing, exact durable revision. Never overwrite a sync index. */
+    internal fun publishMissingIndex(
+        reference: SecureMessagePayloadReference,
+        conversationUuid: String,
+        tokens: Set<String>,
+        admission: BooleanSupplier,
+        commitAdmission: BooleanSupplier,
+    ): Boolean {
+        require(tokens.isNotEmpty()) // Codec always emits its coverage marker, even for empty text.
+        require(conversationUuid.isNotBlank())
+        checkSearchRepairAdmission(admission)
+        val started = SearchDiagnostics.searchStart()
+        try {
+            val database = databaseBackend.writableDatabase
+            database.beginTransaction()
+            try {
+                checkSearchRepairAdmission(admission)
+                val eligible = database.rawQuery(
+                    "SELECT 1 " + unindexedProtectedRowsSql() +
+                        " AND reference.message_uuid=? AND reference.content_id=?" +
+                        " AND message.${Message.CONVERSATION}=? LIMIT 1",
+                    unindexedArgs(reference.accountUuid) +
+                        arrayOf(reference.messageUuid, reference.contentId, conversationUuid),
+                ).use { it.moveToFirst() }
+                if (!eligible) return false
+                insertTokens(database, reference.accountUuid, conversationUuid,
+                    reference.messageUuid, tokens, admission)
+                // No plaintext, Store access or HMAC remains. Order the final commit admission
+                // against privacy invalidation without holding the crypto monitor over SQL I/O.
+                checkSearchRepairAdmission(admission)
+                if (!commitAdmission.asBoolean) {
+                    throw java.util.concurrent.CancellationException("Secure search commit admission closed")
+                }
+                database.setTransactionSuccessful()
+                SearchDiagnostics.searchCount(SearchStage.REPAIR_COMMIT_ADMITTED, 1)
+                return true
+            } finally {
+                database.endTransaction()
+            }
+        } finally {
+            SearchDiagnostics.searchEnd(SearchStage.SQL_REPAIR, started)
         }
     }
 
@@ -165,46 +224,74 @@ class DatabaseSecureMessageSearchIndex(
         )
     }
 
+    private fun unindexedArgs(accountUuid: String): Array<String> = arrayOf(
+        accountUuid, SecureMessagePayloadMode.PROTECTED.persistedValue,
+        Message.TYPE_TEXT.toString(), Message.TYPE_PRIVATE.toString(),
+    )
+
+    // Use the identical durable predicates at selection and inside the write transaction.
+    // Retirement removes tokens before the reference, so a reference check alone is insufficient.
+    private fun unindexedProtectedRowsSql(): String =
+        "FROM secure_message_payload_reference reference " +
+            "JOIN secure_message_payload_mode mode " +
+            "ON mode.account_uuid=reference.account_uuid " +
+            "AND mode.message_uuid=reference.message_uuid " +
+            "JOIN ${Message.TABLENAME} message " +
+            "ON message.${Message.UUID}=reference.message_uuid " +
+            "JOIN ${Conversation.TABLENAME} conversation " +
+            "ON conversation.${Conversation.UUID}=message.${Message.CONVERSATION} " +
+            "WHERE reference.account_uuid=? AND mode.mode=? " +
+            "AND conversation.${Conversation.ACCOUNT}=reference.account_uuid " +
+            "AND message.${Message.TYPE} IN (?,?) " +
+            "AND coalesce(message.${Message.DELETED},0)=0 " +
+            "AND coalesce(message.${Message.MODERATED},0)=0 " +
+            "AND coalesce(message.${Message.RETRACTED},0)=0 " +
+            // A verified tombstone can precede the asynchronous row scrub/retirement.
+            "AND NOT EXISTS (SELECT 1 FROM message_retraction vr " +
+            "WHERE vr.account_uuid=reference.account_uuid " +
+            "AND vr.conversation_uuid=message.${Message.CONVERSATION} " +
+            "AND vr.target_message_uuid=reference.message_uuid AND vr.state BETWEEN 1 AND 3) " +
+            "AND NOT EXISTS (SELECT 1 FROM message_moderation vm " +
+            "WHERE vm.account_uuid=reference.account_uuid " +
+            "AND vm.conversation_uuid=message.${Message.CONVERSATION} " +
+            "AND vm.room_stanza_id=message.${Message.ROOM_STANZA_ID}) " +
+            "AND NOT EXISTS (SELECT 1 FROM secure_message_payload_publication publication " +
+            "WHERE publication.account_uuid=reference.account_uuid " +
+            "AND publication.message_uuid=reference.message_uuid) " +
+            "AND NOT EXISTS (SELECT 1 FROM secure_message_payload_retirement retirement " +
+            "WHERE retirement.account_uuid=reference.account_uuid " +
+            "AND retirement.message_uuid=reference.message_uuid) " +
+            "AND NOT EXISTS (SELECT 1 FROM $TABLE search " +
+            "WHERE search.$ACCOUNT_UUID=reference.account_uuid " +
+            "AND search.$MESSAGE_UUID=reference.message_uuid)"
+
+    @JvmOverloads
     fun findUnindexedProtectedPayloads(
         accountUuid: String,
         limit: Int,
+        afterMessageUuid: String? = null,
     ): List<SecureMessagePayloadReference> {
         require(accountUuid.isNotBlank())
         require(limit > 0)
-        val sql =
-            "SELECT reference.message_uuid,reference.content_id " +
-                "FROM secure_message_payload_reference reference " +
-                "JOIN secure_message_payload_mode mode " +
-                "ON mode.account_uuid=reference.account_uuid " +
-                "AND mode.message_uuid=reference.message_uuid " +
-                "JOIN ${Message.TABLENAME} message " +
-                "ON message.${Message.UUID}=reference.message_uuid " +
-                "JOIN ${Conversation.TABLENAME} conversation " +
-                "ON conversation.${Conversation.UUID}=message.${Message.CONVERSATION} " +
-                "WHERE reference.account_uuid=? AND mode.mode=? " +
-                "AND conversation.${Conversation.ACCOUNT}=reference.account_uuid " +
-                "AND message.${Message.TYPE} IN (?,?) " +
-                "AND NOT EXISTS (SELECT 1 FROM $TABLE search " +
-                "WHERE search.$ACCOUNT_UUID=reference.account_uuid " +
-                "AND search.$MESSAGE_UUID=reference.message_uuid) " +
-                "ORDER BY message.${Message.TIME_SENT} DESC,message.${Message.UUID} DESC LIMIT ?"
-        val args =
-            arrayOf(
-                accountUuid,
-                SecureMessagePayloadMode.PROTECTED.persistedValue,
-                Message.TYPE_TEXT.toString(),
-                Message.TYPE_PRIVATE.toString(),
-                limit.toString(),
-            )
+        // The repair worker supplies a cursor (empty for the first page). UUID is only a
+        // local work-order key, not an archive identity or a chronological proof.
+        val base = "SELECT reference.message_uuid,reference.content_id " + unindexedProtectedRowsSql()
+        val sql = if (afterMessageUuid == null) {
+            base + " ORDER BY message.${Message.TIME_SENT} DESC,message.${Message.UUID} DESC LIMIT ?"
+        } else {
+            base + " AND reference.message_uuid>? ORDER BY reference.message_uuid LIMIT ?"
+        }
+        val args = unindexedArgs(accountUuid) +
+            (if (afterMessageUuid == null) arrayOf(limit.toString())
+             else arrayOf(afterMessageUuid, limit.toString()))
         val references = mutableListOf<SecureMessagePayloadReference>()
         databaseBackend.readableDatabase.rawQuery(sql, args).use { cursor ->
             while (cursor.moveToNext()) {
-                references +=
-                    SecureMessagePayloadReference(
-                        accountUuid = accountUuid,
-                        messageUuid = cursor.getString(0),
-                        contentId = cursor.getString(1),
-                    )
+                references += SecureMessagePayloadReference(
+                    accountUuid = accountUuid,
+                    messageUuid = cursor.getString(0),
+                    contentId = cursor.getString(1),
+                )
             }
         }
         return references

@@ -74,6 +74,240 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
     }
 
     @Test
+    fun repairIndexRequiresExactMissingLiveRevisionAndRollsBackOnRevocation() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.MESSAGE_LINKED, SecureMessagePayloadMode.PROTECTED,
+        )
+        val account = room.account.uuid
+        val reference = eu.siacs.conversations.storage.secure.SecureMessagePayloadReference(
+            account, row.uuid, journal.contentId,
+        )
+        val index = eu.siacs.conversations.storage.secure.DatabaseSecureMessageSearchIndex(databaseBackend)
+        val codec = eu.siacs.conversations.storage.secure.SecureMessageSearchIndexCodec { _, input ->
+            java.security.MessageDigest.getInstance("SHA-256").digest(input)
+        }
+        val terms = codec.indexTerms(account, "alpha bravo")
+        val admit = java.util.function.BooleanSupplier { true }
+        val db = databaseBackend.writableDatabase
+        fun count(): Int = db.rawQuery(
+            "SELECT count(*) FROM secure_message_search_v1 WHERE account_uuid=? AND message_uuid=?",
+            arrayOf(account, row.uuid),
+        ).use { assertTrue(it.moveToFirst()); it.getInt(0) }
+        assertTrue(databaseBackend.linkSecureMessagePayloadReference(reference))
+        assertFalse(index.publishMissingIndex(reference, room.uuid, terms, admit, admit)) // active publication
+        assertTrue(databaseBackend.deleteSecureMessagePayloadPublication(journal.publicationId))
+        assertEquals(listOf(reference), index.findUnindexedProtectedPayloads(account, 8, ""))
+        assertFalse(index.publishMissingIndex(reference.copy(contentId = freshId("wrong")), room.uuid, terms, admit, admit))
+        assertFalse(index.publishMissingIndex(reference, freshId("wrong-room"), terms, admit, admit))
+        for (flag in listOf("deleted", "moderated", "retracted")) {
+            db.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(row.uuid))
+            assertTrue(index.findUnindexedProtectedPayloads(account, 8, "").isEmpty())
+            assertFalse(index.publishMissingIndex(reference, room.uuid, terms, admit, admit))
+            db.execSQL("UPDATE messages SET $flag=0 WHERE uuid=?", arrayOf(row.uuid))
+        }
+        val retirement = SecureMessagePayloadRetirementRecord(
+            freshId("retire"), account, row.uuid, reference.contentId, reference.namespace,
+            SecureMessagePayloadRetirementPhase.PREPARED, 1L, 1L,
+        )
+        assertTrue(databaseBackend.createSecureMessagePayloadRetirement(retirement))
+        assertFalse(index.publishMissingIndex(reference, room.uuid, terms, admit, admit))
+        assertTrue(index.findUnindexedProtectedPayloads(account, 8, "").isEmpty())
+        assertTrue(databaseBackend.deleteSecureMessagePayloadRetirement(retirement.retirementId))
+        var checks = 0
+        assertTrue(runCatching {
+            index.publishMissingIndex(reference, room.uuid, terms, java.util.function.BooleanSupplier { ++checks <= 3 }, admit)
+        }.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertEquals(0, count()) // revoked after first token, whole transaction rolled back
+        // Revocation at the final decision rolls back ALL tokens, not only the last insert.
+        var finalAdmissionChecks = 0
+        assertTrue(runCatching {
+            index.publishMissingIndex(reference, room.uuid, terms, admit,
+                java.util.function.BooleanSupplier { finalAdmissionChecks++; false })
+        }.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertEquals(1, finalAdmissionChecks)
+        assertEquals(0, count())
+        // A VERIFIED retraction may be durable before its row flags have been scrubbed.
+        db.execSQL("INSERT INTO message_retraction(account_uuid,conversation_uuid,retraction_request_id," +
+            "target_room_stanza_id,target_message_uuid,sender_full_jid,event_time,state) VALUES(?,?,?,?,?,?,?,?)",
+            arrayOf(account, room.uuid, "verified-test", "test-sid", row.uuid, "room@example/peer", 1, 1))
+        assertFalse(index.publishMissingIndex(reference, room.uuid, terms, admit, admit))
+        assertTrue(index.findUnindexedProtectedPayloads(account, 8, "").isEmpty())
+        db.execSQL("DELETE FROM message_retraction WHERE account_uuid=? AND retraction_request_id=?",
+            arrayOf(account, "verified-test"))
+        val failingToken = terms.last()
+        db.execSQL("CREATE TRIGGER test_search_rollback BEFORE INSERT ON secure_message_search_v1 " +
+            "WHEN NEW.token_digest='$failingToken' BEGIN SELECT RAISE(ABORT,'test rollback'); END")
+        try {
+            assertTrue(runCatching { index.publishMissingIndex(reference, room.uuid, terms, admit, admit) }.isFailure)
+            assertEquals(0, count())
+        } finally {
+            db.execSQL("DROP TRIGGER test_search_rollback")
+        }
+        assertTrue(index.publishMissingIndex(reference, room.uuid, terms, admit, admit))
+        assertEquals(terms.size, count())
+        assertFalse(index.publishMissingIndex(reference, room.uuid, codec.indexTerms(account, "other"), admit, admit))
+        assertEquals(terms.size, count())
+        val replacement = reference.copy(contentId = freshId("replacement"))
+        assertTrue(databaseBackend.replaceSecureMessagePayloadReference(reference, replacement))
+        index.deleteMessage(account, row.uuid)
+        assertFalse(index.publishMissingIndex(reference, room.uuid, terms, admit, admit))
+        assertEquals(0, count())
+        assertEquals(listOf(replacement), index.findUnindexedProtectedPayloads(account, 8, ""))
+    }
+
+    @Test
+    fun repairHmacDoesNotOwnCoordinatorOrPublicationGateAndRejectsRetiredRevision() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.MESSAGE_LINKED, SecureMessagePayloadMode.PROTECTED,
+        )
+        val account = room.account.uuid
+        val reference = eu.siacs.conversations.storage.secure.SecureMessagePayloadReference(
+            account, row.uuid, journal.contentId,
+        )
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        publishStoreObject(store, account, row.uuid, journal.contentId, "alpha bravo".toByteArray())
+        assertTrue(databaseBackend.linkSecureMessagePayloadReference(reference))
+        assertTrue(databaseBackend.deleteSecureMessagePayloadPublication(journal.publicationId))
+        val gate = Any()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val index = eu.siacs.conversations.storage.secure.DatabaseSecureMessageSearchIndex(databaseBackend)
+        lateinit var coordinator: DatabaseSecureMessagePayloadCoordinator
+        val codec = eu.siacs.conversations.storage.secure.SecureMessageSearchIndexCodec { _, input ->
+            assertFalse(Thread.holdsLock(coordinator))
+            assertFalse(Thread.holdsLock(gate))
+            entered.countDown()
+            assertTrue(resume.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            java.security.MessageDigest.getInstance("SHA-256").digest(input)
+        }
+        coordinator = DatabaseSecureMessagePayloadCoordinator(store, databaseBackend,
+            eu.siacs.conversations.storage.secure.SecureMessageSearchCoordinator(codec, index))
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val repair = workers.submit<eu.siacs.conversations.storage.secure.SecureMessageSearchRepairResult> {
+                coordinator.repairSearchIndexBatch(account, 4, java.util.function.BooleanSupplier { true }, gate)
+            }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val retire = workers.submit<Boolean> {
+                synchronized(gate) {
+                    synchronized(coordinator) {
+                        databaseBackend.createSecureMessagePayloadRetirement(SecureMessagePayloadRetirementRecord(
+                            freshId("retire"), account, row.uuid, reference.contentId, reference.namespace,
+                            SecureMessagePayloadRetirementPhase.PREPARED, 1L, 1L,
+                        ))
+                    }
+                }
+            }
+            assertTrue(retire.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            resume.countDown()
+            val result = repair.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(0, result.repaired)
+            assertEquals(1, result.rejected)
+            databaseBackend.writableDatabase.rawQuery(
+                "SELECT count(*) FROM secure_message_search_v1 WHERE account_uuid=? AND message_uuid=?",
+                arrayOf(account, row.uuid),
+            ).use { assertTrue(it.moveToFirst()); assertEquals(0, it.getInt(0)) }
+        } finally {
+            resume.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun delayedRepairCannotReplaceSynchronousNewRevisionAndFailureDebtRemains() {
+        val (room, row, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.MESSAGE_LINKED, SecureMessagePayloadMode.PROTECTED,
+        )
+        val account = room.account.uuid
+        val reference = eu.siacs.conversations.storage.secure.SecureMessagePayloadReference(
+            account, row.uuid, journal.contentId,
+        )
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        publishStoreObject(store, account, row.uuid, reference.contentId, "old text".toByteArray())
+        assertTrue(databaseBackend.linkSecureMessagePayloadReference(reference))
+        assertTrue(databaseBackend.deleteSecureMessagePayloadPublication(journal.publicationId))
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(row.uuid))
+        val index = eu.siacs.conversations.storage.secure.DatabaseSecureMessageSearchIndex(databaseBackend)
+        val gate = Any()
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val blockOnce = java.util.concurrent.atomic.AtomicBoolean(true)
+        val codec = eu.siacs.conversations.storage.secure.SecureMessageSearchIndexCodec { _, input ->
+            if (blockOnce.compareAndSet(true, false)) {
+                entered.countDown()
+                assertTrue(resume.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            }
+            java.security.MessageDigest.getInstance("SHA-256").digest(input)
+        }
+        val search = eu.siacs.conversations.storage.secure.SecureMessageSearchCoordinator(codec, index)
+        val coordinator = DatabaseSecureMessagePayloadCoordinator(store, databaseBackend, search)
+        val workers = java.util.concurrent.Executors.newFixedThreadPool(2)
+        val allow = java.util.function.BooleanSupplier { true }
+        val repository = SecureMessageTextRepository(coordinator, databaseBackend)
+        try {
+            val repair = workers.submit<eu.siacs.conversations.storage.secure.SecureMessageSearchRepairResult> {
+                coordinator.repairSearchIndexBatch(account, 4, allow, gate)
+            }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            // Exercise the real synchronous publication path while the repair HMAC is paused.
+            val replacement = workers.submit<eu.siacs.conversations.storage.secure.SecureMessagePayloadReference> {
+                val other = mamReplay(room, "independent new message").also {
+                    it.serverMsgId = "independent-archive"
+                }
+                repository.publishInitial(other)
+                val target = databaseBackend.getMessagesByLocalUuids(room, listOf(row.uuid)).single()
+                target.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+                target.body = "new text"
+                assertEquals(IncomingMucEditResult.ACCEPTED,
+                    target.prepareIncomingCorrection("edit-client", null, 0, "room/edit-one", false))
+                repository.replaceIncomingMuc(target, reference, "client", null) { true }
+            }.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertFalse(reference.contentId == replacement.contentId)
+            resume.countDown()
+            val stale = repair.get(5, java.util.concurrent.TimeUnit.SECONDS)
+            assertEquals(0, stale.repaired)
+            assertEquals(1, stale.rejected)
+            val actual = mutableSetOf<String>()
+            databaseBackend.writableDatabase.rawQuery(
+                "SELECT token_digest FROM secure_message_search_v1 WHERE account_uuid=? AND message_uuid=?",
+                arrayOf(account, row.uuid),
+            ).use { while (it.moveToNext()) actual += it.getString(0) }
+            assertEquals(codec.indexTerms(account, "new text"), actual)
+            // A failing final page must request backoff; a new coordinator can recover durable debt.
+            index.deleteMessage(account, row.uuid)
+            val failing = DatabaseSecureMessagePayloadCoordinator(store, databaseBackend,
+                eu.siacs.conversations.storage.secure.SecureMessageSearchCoordinator(
+                    eu.siacs.conversations.storage.secure.SecureMessageSearchIndexCodec { _, _ ->
+                        throw IOException("test failure")
+                    }, index))
+            val failed = failing.repairSearchIndexBatch(account, 4, allow, gate)
+            assertEquals(1, failed.failed)
+            assertFalse(failed.more)
+            assertTrue(failed.retry)
+            // A full failing page advances the cursor, but the following empty page
+            // still discovers the missing durable row from the beginning of the sweep.
+            val first = failing.repairSearchIndexBatch(account, 1, allow, gate)
+            assertEquals(1, first.failed)
+            assertTrue(first.more)
+            val empty = failing.repairSearchIndexBatch(account, 1, allow, gate)
+            assertEquals(0, empty.selected)
+            assertFalse(empty.more)
+            assertTrue(empty.retry)
+            databaseBackend.close()
+            databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+            val reopenedIndex = eu.siacs.conversations.storage.secure.DatabaseSecureMessageSearchIndex(databaseBackend)
+            val reopenedStore = RuntimeSecureContentStore(context, registeredRegistry(account))
+            val restarted = DatabaseSecureMessagePayloadCoordinator(reopenedStore, databaseBackend,
+                eu.siacs.conversations.storage.secure.SecureMessageSearchCoordinator(codec, reopenedIndex))
+            assertEquals(1, restarted.repairSearchIndexBatch(account, 4, allow, gate).repaired)
+            assertTrue(reopenedIndex.findUnindexedProtectedPayloads(account, 4, "").isEmpty())
+        } finally {
+            resume.countDown()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
     fun unexpectedStoredTextIsUnavailableOnBothReadPathsAndSurvivesMetadataUpdate() {
         val (room, _, _) = mamOriginal(
             SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,

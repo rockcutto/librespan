@@ -39,6 +39,27 @@ class SecureMessageSearchCoordinator(
         )
     }
 
+    internal fun repairConversationUuid(reference: SecureMessagePayloadReference): String? =
+        index.resolveConversationUuid(reference.accountUuid, reference.messageUuid)
+
+    internal fun prepareRepairTerms(
+        reference: SecureMessagePayloadReference,
+        plaintext: String,
+        admission: java.util.function.BooleanSupplier,
+    ): Set<String> = codec.indexTerms(reference.accountUuid, plaintext, admission)
+
+    internal fun publishMissingIndex(
+        reference: SecureMessagePayloadReference,
+        conversationUuid: String,
+        tokens: Set<String>,
+        admission: java.util.function.BooleanSupplier,
+        generation: Long,
+    ): Boolean = index.publishMissingIndex(reference, conversationUuid, tokens, admission,
+        java.util.function.BooleanSupplier {
+            eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
+                .tryAdmitSearchIndexCommit(generation)
+        })
+
     fun deleteMessage(accountUuid: String, messageUuid: String) {
         index.deleteMessage(accountUuid, messageUuid)
     }
@@ -54,11 +75,13 @@ class SecureMessageSearchCoordinator(
     fun resolveAccountUuid(conversationUuid: String): String? =
         index.resolveAccountUuid(conversationUuid)
 
+    @JvmOverloads
     fun findUnindexedProtectedPayloads(
         accountUuid: String,
         limit: Int,
+        afterMessageUuid: String? = null,
     ): List<SecureMessagePayloadReference> =
-        index.findUnindexedProtectedPayloads(accountUuid, limit)
+        index.findUnindexedProtectedPayloads(accountUuid, limit, afterMessageUuid)
 
     fun searchCandidatePage(
         accountUuid: String,

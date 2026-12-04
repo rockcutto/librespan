@@ -369,12 +369,15 @@ public class XmppConnectionService extends Service {
     @Nullable private volatile SecureMessagePayloadCoordinator secureMessagePayloadCoordinator;
     @Nullable private volatile SecureMessageTextRepository secureMessageTextRepository;
     private final Executor secureTextSendExecutor = Executors.newSingleThreadExecutor();
-    private final Executor secureSearchRepairExecutor = Executors.newSingleThreadExecutor();
+    private final ScheduledExecutorService secureSearchRepairExecutor = Executors.newSingleThreadScheduledExecutor();
     private final Executor secureContentMaintenanceExecutor = Executors.newSingleThreadExecutor();
     private final Set<String> secureContentAccountCleanupInProgress = ConcurrentHashMap.newKeySet();
     private final Object secureSearchRepairLock = new Object();
+    // Account removal drains preparation as well. Retraction never waits for this lock.
+    private final Object secureSearchRepairPreparationLock = new Object();
     private final Object secureContentMediaMutationLock = new Object();
-    private final AtomicBoolean secureSearchRepairScheduled = new AtomicBoolean(false);
+    private final SecureSearchRepairWake secureSearchRepairWake = new SecureSearchRepairWake();
+    private final Runnable secureSearchRepairAvailabilityListener = this::requestSecureSearchRepairAfterUnlock;
     private final AtomicBoolean secureContentRelationBackfillInFlight = new AtomicBoolean(false);
     private final AtomicLong secureSearchRepairLastScheduledAt = new AtomicLong(0L);
     private final AtomicLong secureSearchRepairAccountCursor = new AtomicLong(0L);
@@ -974,9 +977,18 @@ public class XmppConnectionService extends Service {
         void run() throws Exception;
     }
 
+    // Only account cleanup drains the expensive read/HMAC phase. Its account gate is closed first.
+    private void runWithSecureContentAccountMutationsQuiesced(
+            final SecureContentCleanupOperation operation) throws Exception {
+        synchronized (secureSearchRepairPreparationLock) {
+            runWithSecureContentMutationsQuiesced(operation);
+        }
+    }
+
     /**
-     * Drains account-owned secure-text producers and protected search repair before destructive account
-     * cleanup. New mutations are already rejected by the account cleanup gate.
+     * Serializes destructive service mutations with secure-text producers. Background index
+     * repair uses a durable SQL predicate; it holds this gate only for a memory-only check.
+     * Account-wide cleanup additionally drains its preparation lock before deleting tokens.
      */
     private void runWithSecureContentMutationsQuiesced(
             final SecureContentCleanupOperation operation) throws Exception {
@@ -2849,95 +2861,110 @@ public class XmppConnectionService extends Service {
     private void scheduleSecureSearchRepair() {
         if (!Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT
                 || destroyed
-                || restoredFromDatabaseLatch.getCount() != 0
-                || !checkListeners()) {
-            return;
-        }
+                || restoredFromDatabaseLatch.getCount() != 0) return;
         final long now = SystemClock.elapsedRealtime();
         final long restoreCompleted = messageRestoreCompletedAt.get();
-        if (restoreCompleted <= 0L
-                || now - restoreCompleted < SECURE_SEARCH_REPAIR_STARTUP_GRACE_MS) {
-            return;
-        }
+        if (restoreCompleted <= 0L) return;
         final long previous = secureSearchRepairLastScheduledAt.get();
-        if (previous > 0L && now - previous < SECURE_SEARCH_REPAIR_CADENCE_MS) {
-            return;
-        }
-        if (!SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
-                getApplicationContext())) {
-            return;
-        }
-        if (!secureSearchRepairScheduled.compareAndSet(false, true)) {
-            return;
-        }
-        secureSearchRepairLastScheduledAt.set(now);
-        secureSearchRepairExecutor.execute(
-                () -> {
-                    try {
-                        synchronized (secureSearchRepairLock) {
-                            runSecureSearchRepairBatch();
-                        }
-                    } catch (final RuntimeException exception) {
-                        Log.w(
-                                Config.LOGTAG,
-                                "background secure search repair failed",
-                                exception);
-                    } finally {
-                        secureSearchRepairScheduled.set(false);
-                    }
-                });
+        if (previous > 0L && now - previous < SECURE_SEARCH_REPAIR_CADENCE_MS) return;
+        enqueueSecureSearchRepair(
+                Math.max(0L, SECURE_SEARCH_REPAIR_STARTUP_GRACE_MS - (now - restoreCompleted)), 8);
     }
 
-    private void runSecureSearchRepairBatch() {
-        if (destroyed
-                || !checkListeners()
-                || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(
-                        getApplicationContext())) {
-            return;
+    // Called by the crypto runtime after activation/unlock. Memory-only: no crypto or DB call.
+    private void requestSecureSearchRepairAfterUnlock() {
+        if (!Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT || destroyed
+                || restoredFromDatabaseLatch.getCount() != 0) return;
+        final long restored = messageRestoreCompletedAt.get();
+        if (restored <= 0L) return; // startup restore independently schedules the initial scan
+        secureSearchRepairWake.request();
+        enqueueSecureSearchRepair(Math.max(0L, SECURE_SEARCH_REPAIR_STARTUP_GRACE_MS
+                - (SystemClock.elapsedRealtime() - restored)), 8);
+    }
+
+    private enum SearchRepairNext { IDLE, CONTINUE, BACKOFF }
+
+    /** One outstanding timer/worker, no per-message executor tasks or plaintext queue. */
+    private void enqueueSecureSearchRepair(final long delayMs, final int remainingSlices) {
+        if (destroyed || !secureSearchRepairWake.claim()) return;
+        try {
+            secureSearchRepairExecutor.schedule(() -> {
+                secureSearchRepairWake.started();
+                SearchRepairNext next = SearchRepairNext.BACKOFF;
+                boolean wake;
+                try {
+                    next = runSecureSearchRepairBatch();
+                } catch (final RuntimeException unavailable) {
+                    Log.w(Config.LOGTAG, "background secure search repair failed");
+                } finally {
+                    secureSearchRepairLastScheduledAt.set(SystemClock.elapsedRealtime());
+                    wake = secureSearchRepairWake.finished();
+                }
+                if (destroyed) return;
+                if (wake) {
+                    enqueueSecureSearchRepair(750L, 8);
+                } else if (next == SearchRepairNext.CONTINUE && remainingSlices > 1) {
+                    enqueueSecureSearchRepair(750L, remainingSlices - 1);
+                } else if (next != SearchRepairNext.IDLE) {
+                    enqueueSecureSearchRepair(SECURE_SEARCH_REPAIR_CADENCE_MS, 8);
+                }
+            }, delayMs, TimeUnit.MILLISECONDS);
+        } catch (final RejectedExecutionException stopped) {
+            secureSearchRepairWake.reset();
         }
-        final SecureMessagePayloadCoordinator coordinator = getSecureMessagePayloadCoordinator();
-        if (coordinator == null || accounts == null || accounts.isEmpty()) {
-            return;
+    }
+
+    // The autonomous worker must not bypass the existing durable inactivity policy.
+    private boolean secureSearchRepairCryptoAvailable() {
+        return !destroyed && !InactiveDevicePrivacyRuntimeV1.evaluateForService(getApplicationContext())
+                && SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(getApplicationContext());
+    }
+
+    private SearchRepairNext runSecureSearchRepairBatch() {
+        if (!secureSearchRepairCryptoAvailable()) return SearchRepairNext.IDLE;
+        final SecureMessagePayloadCoordinator coordinator;
+        synchronized (secureSearchRepairPreparationLock) {
+            if (destroyed) return SearchRepairNext.IDLE;
+            coordinator = getSecureMessagePayloadCoordinator();
         }
+        if (!(coordinator instanceof DatabaseSecureMessagePayloadCoordinator repairCoordinator)) {
+            return SearchRepairNext.BACKOFF;
+        }
+        if (accounts == null || accounts.isEmpty()) return SearchRepairNext.IDLE;
 
         final List<Account> eligibleAccounts = new ArrayList<>();
         for (final Account account : accounts) {
-            if (account != null
-                    && account.isConnectionEnabled()
+            if (account != null && account.isConnectionEnabled()
                     && isSecureContentAccountAvailableForMutation(account)) {
                 eligibleAccounts.add(account);
             }
         }
-        if (eligibleAccounts.isEmpty()) return;
+        if (eligibleAccounts.isEmpty()) return SearchRepairNext.IDLE;
         final long cursor = secureSearchRepairAccountCursor.getAndIncrement();
         final int start = (int) Math.floorMod(cursor, (long) eligibleAccounts.size());
+        boolean retry = false;
         for (int offset = 0; offset < eligibleAccounts.size(); ++offset) {
-            if (destroyed
-                    || !checkListeners()
-                    || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(getApplicationContext())) {
-                return;
+            if (!secureSearchRepairCryptoAvailable()) return SearchRepairNext.IDLE;
+            final Account account = eligibleAccounts.get((start + offset) % eligibleAccounts.size());
+            // No crypto-monitor or database calls in the per-token admission supplier.
+            final BooleanSupplier admission = () -> !destroyed && account.isConnectionEnabled()
+                    && isSecureContentAccountAvailableForMutation(account);
+            final SecureMessageSearchRepairResult repair;
+            synchronized (secureSearchRepairPreparationLock) {
+                if (!admission.getAsBoolean()) continue;
+                repair = repairCoordinator.repairSearchIndexBatch(
+                        account.getUuid(), 4, admission, secureSearchRepairLock);
             }
-            final Account account =
-                    eligibleAccounts.get((start + offset) % eligibleAccounts.size());
-            if (!isSecureContentAccountAvailableForMutation(account)) {
-                continue;
-            }
-            final SecureMessageSearchRepairResult repair =
-                    coordinator.repairSearchIndexBatch(account.getUuid(), 32);
             if (repair.getSelected() > 0) {
-                Log.d(
-                        Config.LOGTAG,
-                        "secure search repair selected="
-                                + repair.getSelected()
-                                + " repaired="
-                                + repair.getRepaired()
-                                + " failed="
-                                + repair.getFailed());
-                if (repair.getRepaired() > 0) {
-                    return;
-                }
+                Log.d(Config.LOGTAG, "secure search repair selected=" + repair.getSelected()
+                        + " repaired=" + repair.getRepaired() + " rejected=" + repair.getRejected()
+                        + " failed=" + repair.getFailed());
             }
+            // The final cursor page can be empty even when earlier candidates failed.
+            retry |= repair.getRetry() || repair.getFailed() > 0;
+            if (repair.getMore() || repair.getRepaired() > 0) return SearchRepairNext.CONTINUE;
         }
+        return retry ? SearchRepairNext.BACKOFF : SearchRepairNext.IDLE;
     }
 
     private void handleOrbotStartedEvent() {
@@ -3453,6 +3480,7 @@ public class XmppConnectionService extends Service {
     @Override
     public void onCreate() {
         mPushManagementService = new PushManagementService(this);
+        SecureContentCryptoSessionRuntimeV1.addPublicationAvailabilityListener(secureSearchRepairAvailabilityListener);
         final android.app.Application application = getApplication();
         if (application instanceof Conversations) {
             ((Conversations) application).addUiStateListener(mUiStateListener);
@@ -3683,6 +3711,9 @@ public class XmppConnectionService extends Service {
             if (destroyed) return;
             destroyed = true;
         }
+        SecureContentCryptoSessionRuntimeV1.removePublicationAvailabilityListener(secureSearchRepairAvailabilityListener);
+        secureSearchRepairExecutor.shutdownNow();
+        secureSearchRepairWake.reset();
         synchronized (interruptedMucJoins) {
             interruptedMucJoins.clear();
         }
@@ -5428,6 +5459,7 @@ public class XmppConnectionService extends Service {
                             restoredFromDatabaseLatch.countDown();
                             messageRestoreCompletedAt.compareAndSet(
                                     0L, SystemClock.elapsedRealtime());
+                            scheduleSecureSearchRepair();
                             final long diffMessageRestore =
                                     SystemClock.elapsedRealtime() - startMessageRestore;
                             SecureColdStartPerfTrace.stage(
@@ -7205,7 +7237,7 @@ public class XmppConnectionService extends Service {
                         if (findAccountByUuid(accountUuid) != account) {
                             throw new IllegalStateException("Account is no longer available");
                         }
-                        runWithSecureContentMutationsQuiesced(
+                        runWithSecureContentAccountMutationsQuiesced(
                                 () -> {
                                     clearLocalAccountDataUnderCleanupGate(account, false);
                                     if (!retireAndDeleteAccountPersistence(account)) {
@@ -12710,7 +12742,7 @@ public class XmppConnectionService extends Service {
                         if (findAccountByUuid(accountUuid) != account) {
                             throw new IllegalStateException("Account is no longer available");
                         }
-                        runWithSecureContentMutationsQuiesced(
+                        runWithSecureContentAccountMutationsQuiesced(
                                 () -> clearLocalAccountDataUnderCleanupGate(account, true));
                         success = true;
                     } catch (final Exception exception) {

@@ -41,6 +41,56 @@ public final class ContentPersistenceDiagnostics {
 
     private ContentPersistenceDiagnostics() {}
 
+    /** Process-lifetime search timings, separate from the bounded slow-span ring. */
+    public enum SearchStage {
+        TOKENIZE_SYNC, TOKENIZE_REPAIR, HMAC_BATCH_SYNC, HMAC_BATCH_REPAIR,
+        HMAC_WAIT, HMAC_CALL, SQL_SYNC, SQL_REPAIR, REPAIR_READ_VERIFY,
+        SCS_PUBLISH_TOTAL, SCS_VERIFY_TOTAL,
+        REPAIR_SELECTED, REPAIR_WRITTEN, REPAIR_REJECTED, REPAIR_FAILED,
+        REPAIR_COMMIT_ADMITTED, REPAIR_COMMIT_OBSERVED_REVOKED
+    }
+
+    private static final class SearchState {
+        static final java.util.concurrent.atomic.AtomicLongArray counts =
+                new java.util.concurrent.atomic.AtomicLongArray(SearchStage.values().length);
+        static final java.util.concurrent.atomic.AtomicLongArray totals =
+                new java.util.concurrent.atomic.AtomicLongArray(SearchStage.values().length);
+        static final java.util.concurrent.atomic.AtomicLongArray maxima =
+                new java.util.concurrent.atomic.AtomicLongArray(SearchStage.values().length);
+    }
+
+    public static long searchStart() {
+        return BuildConfig.DEBUG ? System.nanoTime() : 0L;
+    }
+
+    public static void searchEnd(SearchStage stage, long start) {
+        if (!BuildConfig.DEBUG || start == 0L) return;
+        final int i = stage.ordinal();
+        final long elapsed = Math.max(0L, System.nanoTime() - start);
+        SearchState.counts.incrementAndGet(i);
+        SearchState.totals.addAndGet(i, elapsed);
+        long previous = SearchState.maxima.get(i);
+        while (elapsed > previous && !SearchState.maxima.compareAndSet(i, previous, elapsed)) {
+            previous = SearchState.maxima.get(i);
+        }
+    }
+
+    public static void searchCount(SearchStage stage, int count) {
+        if (BuildConfig.DEBUG && count > 0) SearchState.counts.addAndGet(stage.ordinal(), count);
+    }
+
+    private static void appendSearchReport(StringBuilder out) {
+        out.append("Secure search cost (process lifetime; non-transactional; ns)\n");
+        for (final SearchStage stage : SearchStage.values()) {
+            final int i = stage.ordinal();
+            final long count = SearchState.counts.get(i);
+            if (count == 0L) continue;
+            out.append(stage.name()).append(" n=").append(count)
+                    .append(" total_ns=").append(SearchState.totals.get(i))
+                    .append(" max_ns=").append(SearchState.maxima.get(i)).append('\n');
+        }
+    }
+
     // No diagnostic state, worker, stack reads or clocks on release paths.
     private static final class State {
         static final AtomicLong ids = new AtomicLong();
@@ -387,6 +437,7 @@ public final class ContentPersistenceDiagnostics {
                 .append(" completed_overwritten=").append(Math.max(0, State.completed.get() - State.history.length()))
                 .append(" critical_overwritten=").append(Math.max(0, State.criticalCompleted.get() - State.critical.length()))
                 .append('\n');
+        appendSearchReport(out);
         pruneCancelledTickets();
         for (final var ticket : snapshot(State.pending)) {
             if (elapsed - ticket.elapsed - ticket.delay < LATE_MS) continue;

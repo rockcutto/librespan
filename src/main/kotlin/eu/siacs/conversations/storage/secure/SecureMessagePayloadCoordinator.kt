@@ -25,10 +25,13 @@ data class SecureMessagePayloadReference(
     }
 }
 
-data class SecureMessageSearchRepairResult(
+data class SecureMessageSearchRepairResult @JvmOverloads constructor(
     val selected: Int,
     val repaired: Int,
     val failed: Int,
+    val rejected: Int = 0,
+    val more: Boolean = false,
+    val retry: Boolean = false,
 )
 
 /**

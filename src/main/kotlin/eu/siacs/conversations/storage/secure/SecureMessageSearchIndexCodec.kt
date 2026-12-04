@@ -1,9 +1,19 @@
 package eu.siacs.conversations.storage.secure
 
 import com.google.common.io.BaseEncoding
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics as SearchDiagnostics
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.SearchStage
 import java.nio.charset.StandardCharsets
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.CancellationException
+import java.util.function.BooleanSupplier
+
+internal fun checkSearchRepairAdmission(admission: BooleanSupplier?) {
+    if (admission != null && (Thread.currentThread().isInterrupted || !admission.asBoolean)) {
+        throw CancellationException("Secure search repair admission closed")
+    }
+}
 
 /**
  * Keyed blind-index codec for protected message text.
@@ -25,23 +35,61 @@ class SecureMessageSearchIndexCodec(
         val token: String,
     )
 
-    fun indexTerms(accountUuid: String, plaintext: String): Set<String> {
+    fun indexTerms(accountUuid: String, plaintext: String): Set<String> =
+        indexTerms(accountUuid, plaintext, null)
+
+    internal fun indexTerms(
+        accountUuid: String,
+        plaintext: String,
+        admission: BooleanSupplier?,
+    ): Set<String> {
+        checkSearchRepairAdmission(admission)
+        val prepareStarted = SearchDiagnostics.searchStart()
         val preimages = linkedSetOf(IndexPreimage(COVERAGE_DOMAIN, COVERAGE_TOKEN))
-        tokenize(plaintext).toCollection(linkedSetOf()).forEach { token ->
-            preimages += IndexPreimage(EXACT_DOMAIN, token)
-            val codePointCount = token.codePointCount(0, token.length)
-            for (prefixLength in PREFIX_CODE_POINT_LENGTHS) {
-                if (prefixLength > codePointCount) break
-                preimages += IndexPreimage(
-                    PREFIX_DOMAIN,
-                    prefix(token, prefixLength),
-                )
+        try {
+            tokenize(plaintext).toCollection(linkedSetOf()).forEach { token ->
+                checkSearchRepairAdmission(admission)
+                preimages += IndexPreimage(EXACT_DOMAIN, token)
+                val codePointCount = token.codePointCount(0, token.length)
+                for (prefixLength in PREFIX_CODE_POINT_LENGTHS) {
+                    if (prefixLength > codePointCount) break
+                    preimages += IndexPreimage(
+                        PREFIX_DOMAIN,
+                        prefix(token, prefixLength),
+                    )
+                }
             }
+        } finally {
+            SearchDiagnostics.searchEnd(
+                if (admission == null) SearchStage.TOKENIZE_SYNC else SearchStage.TOKENIZE_REPAIR,
+                prepareStarted,
+            )
         }
-        return macProvider.withAccountMac(accountUuid) { mac ->
-            preimages.mapTo(linkedSetOf()) { preimage ->
-                digest(mac, preimage.domain, preimage.token)
+        val macStarted = SearchDiagnostics.searchStart()
+        try {
+            if (admission == null) {
+                // Preserve the synchronous publication and query format.
+                return macProvider.withAccountMac(accountUuid) { mac ->
+                    preimages.mapTo(linkedSetOf()) { preimage ->
+                        digest(mac, preimage.domain, preimage.token)
+                    }
+                }
             }
+            // Do not own the account HMAC lock for an entire background message.
+            val mac = SecureMessageSearchMac { input ->
+                macProvider.hmacSha256ForRepair(accountUuid, input, admission)
+            }
+            return preimages.mapTo(linkedSetOf()) { preimage ->
+                checkSearchRepairAdmission(admission)
+                digest(mac, preimage.domain, preimage.token).also {
+                    checkSearchRepairAdmission(admission)
+                }
+            }
+        } finally {
+            SearchDiagnostics.searchEnd(
+                if (admission == null) SearchStage.HMAC_BATCH_SYNC else SearchStage.HMAC_BATCH_REPAIR,
+                macStarted,
+            )
         }
     }
 
@@ -106,9 +154,13 @@ class SecureMessageSearchIndexCodec(
 
     private fun digest(mac: SecureMessageSearchMac, domain: String, token: String): String {
         val input = "$VERSION|$domain|$token".toByteArray(StandardCharsets.UTF_8)
-        val digest = mac.hmacSha256(input)
-        require(digest.size == SHA256_BYTES) { "Secure search HMAC must return SHA-256 output" }
-        return BaseEncoding.base64Url().omitPadding().encode(digest)
+        try {
+            val digest = mac.hmacSha256(input)
+            require(digest.size == SHA256_BYTES) { "Secure search HMAC must return SHA-256 output" }
+            return BaseEncoding.base64Url().omitPadding().encode(digest)
+        } finally {
+            input.fill(0)
+        }
     }
 
     private fun tokenize(plaintext: String): List<String> =
@@ -149,6 +201,15 @@ fun interface SecureMessageSearchMac {
 /** Account-scoped HMAC capability whose raw key is never exposed to the index codec. */
 fun interface SecureMessageSearchMacProvider {
     fun hmacSha256(accountUuid: String, input: ByteArray): ByteArray
+
+    fun hmacSha256ForRepair(
+        accountUuid: String,
+        input: ByteArray,
+        admission: BooleanSupplier,
+    ): ByteArray {
+        checkSearchRepairAdmission(admission)
+        return hmacSha256(accountUuid, input).also { checkSearchRepairAdmission(admission) }
+    }
 
     fun <T> withAccountMac(
         accountUuid: String,

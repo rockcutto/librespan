@@ -91,6 +91,30 @@ class SecureMessageSearchIndexCodecTest {
         assertFalse(codec.matchesQueryGroup("---", listOf("---"), emptyList()))
     }
 
+    @Test
+    fun repairPreservesFullTokenSetAndCoverageMarker() {
+        for (text in listOf("---", "Alpha alpha World", "Привет ＡＢＣ", "foo-bar")) {
+            assertEquals(codec.indexTerms("account-a", text),
+                codec.indexTerms("account-a", text, java.util.function.BooleanSupplier { true }))
+        }
+    }
+
+    @Test
+    fun repairStopsAfterRevocationDuringHmac() {
+        var admitted = true
+        var calls = 0
+        val cancelling = SecureMessageSearchIndexCodec { _, input ->
+            calls++
+            admitted = false
+            hmac(keyA, input)
+        }
+        val result = runCatching {
+            cancelling.indexTerms("account-a", "many distinct words", java.util.function.BooleanSupplier { admitted })
+        }
+        assertTrue(result.exceptionOrNull() is java.util.concurrent.CancellationException)
+        assertEquals(1, calls)
+    }
+
     @Test(expected = IllegalArgumentException::class)
     fun rejectsInvalidHmacOutput() {
         SecureMessageSearchIndexCodec { _, _ -> ByteArray(16) }
