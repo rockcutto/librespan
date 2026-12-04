@@ -147,8 +147,8 @@ android {
     defaultConfig {
         minSdkVersion 24
         targetSdkVersion 34
-        versionCode 27
-        versionName "0.9.4"
+        versionCode 28
+        versionName "0.9.5"
         archivesBaseName += "LibreSpan-$versionName"
         applicationId "com.librespan"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
