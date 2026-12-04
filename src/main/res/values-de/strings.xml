@@ -1034,7 +1034,6 @@
     </plurals>
     <string name="pref_large_font_summary">Schriftgröße der Nachrichten erhöhen</string>
     <string name="pref_large_font">Große Schrift</string>
-
     <!-- LibreSpan localization sync -->
     <string name="accept_video">Einschalten</string>
     <string name="account_connection_info_title">Verbindungsinformationen</string>
@@ -1136,7 +1135,6 @@
     <string name="contact_card_sound_on">Ton</string>
     <string name="contact_card_verify_qr">Gerät per QR-Code verifizieren</string>
     <string name="contact_tag_general">Allgemein</string>
-
     <string name="contact_tag_with_total">%1$s (%2$d)</string>
     <string name="conversation_header_writing">tippt…</string>
     <string name="conversation_menu_archive">Archivieren</string>
@@ -1169,8 +1167,8 @@
     <string name="custom">Benutzerdefiniert</string>
     <string name="custom_background">Benutzerdefinierter Hintergrund</string>
     <string name="custom_background_set">Benutzerdefinierter Hintergrund festgelegt</string>
-<string name="db_encrypt">App-Datenbank verschlüsseln</string>
-<string name="default_color">Standardfarbe</string>
+    <string name="db_encrypt">App-Datenbank verschlüsseln</string>
+    <string name="default_color">Standardfarbe</string>
     <string name="delete_background">Chat-Hintergrund entfernen</string>
     <string name="delete_background_failed">Hintergrundbild konnte nicht entfernt werden</string>
     <string name="delete_background_success">Hintergrundbild entfernt</string>
@@ -1237,7 +1235,6 @@
     <string name="group_card_show_qr">Gruppen-QR-Code</string>
     <string name="group_delete_channel_dialog">Dieser Kanal wird vom Server entfernt. Diese Aktion kann nicht rückgängig gemacht werden.</string>
     <string name="group_delete_group_dialog">Diese Gruppe wird für alle Teilnehmer vom Server entfernt. Diese Aktion kann nicht rückgängig gemacht werden.</string>
-
     <string name="group_invite_failed">Mitglieder konnten nicht hinzugefügt werden</string>
     <string name="group_invites_sent">Einladungen gesendet</string>
     <string name="group_menu_delete_channel">Kanal löschen</string>
@@ -1334,7 +1331,6 @@
     <string name="high_security_title">Erhöhter Schutz</string>
     <string name="high_security_unsupported">Erhöhter Schutz erfordert Android 11 oder neuer sowie eine Geräte-PIN, ein Muster, Passwort oder eine starke biometrische Authentifizierung.</string>
     <string name="high_security_warning_text">Der erhöhte Schutz ändert, wie LibreSpan lokale Daten schützt.\n\n• Nach 24 Stunden ohne authentifizierte Nutzung trennt LibreSpan die Konten und entfernt die aktive Entschlüsselungsmöglichkeit aus dem Arbeitsspeicher.\n• Nach einem Neustart des Geräts oder Prozesses bleiben geschützte Daten und der Netzwerkzugriff gesperrt, bis die Geräteauthentifizierung erfolgt.\n• LibreSpan erstellt eine Wiederherstellungsphrase aus 12 Wörtern. Bewahre sie außerhalb dieses Geräts auf.\n• Wenn sowohl der Gerätezugriff als auch die Wiederherstellungsphrase verloren gehen, können lokale geschützte Daten unwiederbringlich verloren sein.\n\nLibreSpan speichert die Wiederherstellungsphrase nicht.</string>
-
     <string name="high_security_warning_title">Erhöhten Schutz aktivieren?</string>
     <string name="high_security_word_position">Wort Nr. %1$d</string>
     <string name="swap_composer_buttons">Schaltflächen für Anhänge und Mikrofon tauschen</string>
@@ -1439,7 +1435,6 @@
     <string name="omemo_fingerprint_x509">Geräteschlüssel</string>
     <string name="omemo_fingerprint_x509_selected_message">Geräteschlüssel (Nachrichtenursprung)</string>
     <string name="omemo_identity_backup_account_missing">Melde dich bei %s an, bevor du diese Schlüssel wiederherstellst</string>
-
     <string name="omemo_identity_backup_auth_text">Entsperre das Gerät, um auf die Sicherung der Verschlüsselungsschlüssel zuzugreifen</string>
     <string name="omemo_identity_backup_auth_title">Bestätige, dass du es bist</string>
     <string name="omemo_identity_backup_auth_unavailable">Geräteauthentifizierung ist nicht verfügbar</string>
@@ -1540,7 +1535,6 @@
     <string name="resize_and_save">Auswahl skalieren und speichern</string>
     <string name="respond">Antworten</string>
     <string name="restore_warning">Verwende die Wiederherstellungsfunktion nicht, um eine Installation zu klonen und gleichzeitig auf mehreren Geräten zu betreiben. Eine Sicherung sollte nur für Migrationen oder beim Verlust des ursprünglichen Geräts wiederhergestellt werden.</string>
-
     <string name="resume_recording">Fortsetzen</string>
     <string name="retract_message">Nachricht zurückziehen</string>
     <string name="retract_message_alert_title">Möchtest du diese Nachricht wirklich zurückziehen?</string>
@@ -1611,7 +1605,7 @@
     <string name="text_action_select_all">Alles auswählen</string>
     <string name="thumbnails">Miniaturansichten</string>
     <string name="title_activity_calendar">Kalender</string>
-<string name="title_activity_sharewith">Mit Unterhaltung teilen</string>
+    <string name="title_activity_sharewith">Mit Unterhaltung teilen</string>
     <string name="title_activity_start_conversation">Unterhaltung starten</string>
     <string name="title_undo_swipe_out_conversation">Unterhaltung geschlossen</string>
     <string name="toast_message_omemo_fingerprint">Geräteschlüssel in die Zwischenablage kopiert</string>
@@ -1640,7 +1634,6 @@
     <string name="trust_ux_state_inactive">Nicht verwendet</string>
     <string name="trust_ux_state_needs_verification">Verifizierung erforderlich</string>
     <string name="trust_ux_state_new">Neues Gerät</string>
-
     <string name="trust_ux_state_verified">Verifiziert</string>
     <string name="trust_ux_summary_attention">%1$d von %2$d Geräten verifiziert</string>
     <plurals name="trust_ux_summary_changed">
@@ -1695,7 +1688,6 @@
     <string name="whisper" translatable="false">Flüstern</string>
     <string name="width">Breite</string>
     <string name="your_fingerprint">Dein Fingerabdruck</string>
-
     <!-- LibreSpan settings localization -->
     <string name="neocont_settings_account">Konten</string>
     <string name="neocont_settings_account_summary">Kontoeinstellungen und Kontoverwaltung</string>
@@ -1797,7 +1789,6 @@
     <string name="clear_local_account_data_positive">Löschen</string>
     <string name="clear_local_account_data_success">Lokale Daten gelöscht</string>
     <string name="clear_local_account_data_failure">Lokale Daten konnten nicht gelöscht werden</string>
-
     <string name="clear_local_account_data_no_accounts">Keine lokalen Konten</string>
     <string name="neocont_account_color_accessibility">Kontofarbe</string>
     <string name="secure_media_perf_title">Secure-Media-Leistung</string>
@@ -1898,7 +1889,6 @@
     <string name="neocont_high_security_summary">Sperrt nach 24 Stunden ohne Aktivität</string>
     <string name="neocont_security_state_off">Aus</string>
     <string name="neocont_security_state_on">Ein</string>
-
     <string name="neocont_security_state_attention">Aufmerksamkeit erforderlich</string>
     <string name="neocont_high_security_recovery_required">Wiederherstellungsphrase erforderlich</string>
     <string name="neocont_receipts">Zustell- und Lesebestätigungen</string>
@@ -1999,7 +1989,6 @@
     <string name="neocont_my_devices">Geräte</string>
     <string name="neocont_my_devices_summary">Geräte mit Zugriff auf geschützte Unterhaltungen</string>
     <string name="neocont_encryption_migration">Übertragung und Wiederherstellung</string>
-
     <string name="neocont_local_storage_usage">Geschützte Daten</string>
     <string name="neocont_local_storage_usage_summary">Ungefähre Größe geschützter Nachrichten und Medien</string>
     <string name="neocont_storage_calculating">Wird berechnet…</string>
@@ -2007,7 +1996,6 @@
     <string name="neocont_storage_megabytes">%1$d MB</string>
     <string name="neocont_scs_account_usage_summary">Geschützte Nachrichten und Medien</string>
     <string name="neocont_data_management">Datenverwaltung</string>
-
     <string name="attachments_title">Anhänge</string>
     <string name="media_gallery_title">Mediengalerie</string>
     <string name="attachments_media">Medien</string>
@@ -2029,9 +2017,7 @@
     <string name="failed_to_get_log_message">"Systemprotokoll konnte nicht abgerufen werden."</string>
     <string name="main_dialog_text">"Diese App versucht, das Geräteprotokoll zu erfassen. Das erfasste Protokoll wird mit einer App deiner Wahl gesendet. Vor dem Senden kannst du die Daten ansehen und bearbeiten."</string>
     <string name="device_info_fmt">Log-Collector-Version: %1$s\n Gerätemodell: %2$s\n Firmware-Version: %3$s\n Firmware-Versionscode: %4$d\n Build-Nummer: %5$s\n</string>
-
     <string name="neocont_language_german">Deutsch</string>
-
     <string-array name="notification_throttling_periods">
         <item>@string/never</item>
         <item>5 Sek.</item>
@@ -2045,21 +2031,18 @@
         <item>15 Min.</item>
         <item>30 Min.</item>
     </string-array>
-
     <string-array name="text_scale_entries">
         <item>Klein</item>
         <item>Normal</item>
         <item>Groß</item>
         <item>Sehr groß</item>
     </string-array>
-
     <plurals name="profile_devices_count">
         <item quantity="one">%d Gerät</item>
         <item quantity="other">%d Geräte</item>
     </plurals>
     <string name="show_more">Mehr anzeigen</string>
     <string name="show_less">Weniger anzeigen</string>
-
     <string name="call_no_answer">Keine Antwort</string>
     <string name="call_time_with_duration">%1$s · %2$s</string>
     <string name="call_time_range">%1$s–%2$s</string>
@@ -2069,18 +2052,12 @@
         <item quantity="one">%d Anrufversuch</item>
         <item quantity="other">%d Anrufversuche</item>
     </plurals>
-
-
     <string name="call_group_success_with_attempts">%1$s · %2$s · %3$s</string>
     <string name="call_group_success_with_attempts_and_duration">%1$s · %2$s · %3$s · %4$s</string>
-
-
     <string name="call_group_success">%1$s · %2$s</string>
     <string name="call_group_success_with_missed">%1$s · %2$s · %3$s</string>
     <string name="call_group_success_duration">%1$s · %2$s · %3$s</string>
     <string name="call_group_success_duration_with_missed">%1$s · %2$s · %3$s · %4$s</string>
-
-
     <string name="call_group_result_duration">%1$s · %2$s</string>
     <string name="call_group_result_with_missed">%1$s\n%2$s</string>
     <string name="call_group_result_duration_with_missed">%1$s · %2$s\n%3$s</string>
@@ -2088,25 +2065,24 @@
         <item quantity="one">%d verpasst</item>
         <item quantity="other">%d verpasst</item>
     </plurals>
-
     <string name="location_route">Route</string>
     <string name="muc_description">Beschreibung</string>
     <string name="muc_add_description">Beschreibung hinzufügen</string>
-<string name="muc_admin_title">Verwaltung</string>
-<string name="muc_admin_people">Teilnehmer und Rollen</string>
-<string name="muc_admin_people_summary">Moderatoren, Rechte, Entfernen und Sperren</string>
-<string name="muc_admin_permissions">Rechte und Zugriff</string>
-<string name="muc_admin_permissions_summary">Beschreibung, Schreiben, Einladungen und Privatsphäre</string>
-<string name="muc_admin_owner_summary">Eigentümer · vollständige Kontrolle</string>
-<string name="muc_admin_admin_summary">Administrator · Teilnehmer und Rollen verwalten</string>
-<string name="muc_admin_moderator_summary">Moderator · aktuelle Teilnehmer verwalten</string>
-<string name="muc_make_moderator">Zum Moderator machen</string>
-<string name="muc_remove_moderator">Moderatorrolle entfernen</string>
-<string name="muc_allow_writing">Nachrichten erlauben</string>
-<string name="muc_make_read_only">Nur Lesen</string>
-<string name="muc_admin_users_hint">Tippe auf einen Teilnehmer, um Rollen und Moderation zu verwalten.</string>
-<string name="muc_manage_participant">Teilnehmer verwalten</string>
-<string name="muc_ban_confirm_message">%1$s sperren? Diese Person kann dem Raum nicht mehr beitreten, bis die Sperre aufgehoben wird.</string>
+    <string name="muc_admin_title">Verwaltung</string>
+    <string name="muc_admin_people">Teilnehmer und Rollen</string>
+    <string name="muc_admin_people_summary">Moderatoren, Rechte, Entfernen und Sperren</string>
+    <string name="muc_admin_permissions">Rechte und Zugriff</string>
+    <string name="muc_admin_permissions_summary">Beschreibung, Schreiben, Einladungen und Privatsphäre</string>
+    <string name="muc_admin_owner_summary">Eigentümer · vollständige Kontrolle</string>
+    <string name="muc_admin_admin_summary">Administrator · Teilnehmer und Rollen verwalten</string>
+    <string name="muc_admin_moderator_summary">Moderator · aktuelle Teilnehmer verwalten</string>
+    <string name="muc_make_moderator">Zum Moderator machen</string>
+    <string name="muc_remove_moderator">Moderatorrolle entfernen</string>
+    <string name="muc_allow_writing">Nachrichten erlauben</string>
+    <string name="muc_make_read_only">Nur Lesen</string>
+    <string name="muc_admin_users_hint">Tippe auf einen Teilnehmer, um Rollen und Moderation zu verwalten.</string>
+    <string name="muc_manage_participant">Teilnehmer verwalten</string>
+    <string name="muc_ban_confirm_message">%1$s sperren? Diese Person kann dem Raum nicht mehr beitreten, bis die Sperre aufgehoben wird.</string>
     <string name="moderate_delete">Als Moderator löschen</string>
     <string name="network_diagnostics_title">Netzwerkqualität</string>
     <string name="network_diagnostics_pref_summary">Einmalige Prüfung von Netzwerk, DNS und XMPP-Latenz</string>
@@ -2148,7 +2124,6 @@
     <string name="omemo_chat_trust_required">Bestätige den OMEMO-Schlüssel, um Nachrichten zu senden.</string>
     <string name="omemo_chat_fetching_keys">OMEMO-Schlüssel werden geladen…</string>
     <string name="omemo_chat_verify_keys">Schlüssel prüfen</string>
-
     <!-- Full-screen MUC owner permissions; titles and supporting text. -->
     <string name="muc_permissions_intro">Änderungen werden erst mit „Speichern“ an den Server gesendet.</string>
     <string name="muc_permissions_members_summary">Nur Personen mit einer Mitgliedschaft dürfen dem Raum beitreten.</string>
@@ -2202,4 +2177,7 @@
     <string name="ps_delivery_log_hint">Nur Client-Schritte. IQ bestätigt die Verbindung, keine Nachricht. Zum Kopieren lange drücken. Ein fehlendes PUSH_RECEIVED beweist nicht, dass der Server keinen Push gesendet hat. ctx: Doze / interaktiv / Akku-Ausnahme / Hintergrundlimit; 1=ja, 0=nein, ?=unbekannt.</string>
     <string name="ui_perf_extended">Erweiterter Verzögerungsbericht</string>
     <string name="ui_perf_worst">Längste Verzögerungen und Stacks</string>
+    <string name="muc_delete_message">Nachricht löschen</string>
+    <string name="muc_delete_message_title">Nachricht löschen?</string>
+    <string name="muc_delete_message_explanation">Wird in kompatiblen Clients aus dem Raumverlauf entfernt.</string>
 </resources>
