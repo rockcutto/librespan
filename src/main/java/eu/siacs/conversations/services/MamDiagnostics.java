@@ -42,6 +42,8 @@ public final class MamDiagnostics {
         RETRACTION_ID_CONFLICT, RETRACTION_TARGET_CONFLICT, RETRACTION_SENDER_CONFLICT,
         RETRACTION_OCCUPANT_CONFLICT, RETRACTION_CAPACITY, RETRACTION_WRITE, REFLECTION_NOT_DURABLE,
         OMEMO_RESULT_UNAVAILABLE, EDIT_NOT_DURABLE, EDIT_TARGET_UNKNOWN, EDIT_ORDER_UNKNOWN,
+        EDIT_ARCHIVE_TIME_MISSING, EDIT_STORED_ORDER_UNKNOWN, EDIT_ARCHIVE_TIME_TIED,
+        EDIT_DURABLE_REVISION_CHANGED, EDIT_HISTORY_LIMIT, EDIT_EVIDENCE_CONFLICT,
         CALL_RECORD_NOT_DURABLE,
         SCS_STORE_UNRESOLVED, SCS_REPLAY_MISMATCH, SCS_JOURNAL_CLEANUP, SCS_JOURNAL_FINALIZE,
         OMEMO_VAULT, OMEMO_PERSISTENCE
@@ -167,6 +169,10 @@ public final class MamDiagnostics {
         if (!room.changedMamIndicator(state)) return;
         recordRecoveryLine("t_us=" + now() / 1000 + " history_incomplete range=" + missingRange
                 + " unresolved_identity=" + unresolved + " room=" + recoveryTrace(room, false).room());
+    }
+
+    static void correctionRevisionMismatch(Conversation room) {
+        if (BuildConfig.DEBUG) recoveryTrace(room, false).correctionRevisionMismatch();
     }
 
     static void identityRepair(int requested, int seen, int resolved, boolean accepted) {
@@ -324,6 +330,10 @@ public final class MamDiagnostics {
 
         void checkpointRejected() {
             log("event=CHECKPOINT_REJECTED reason=" + Reason.OWNER_CHANGED);
+        }
+
+        void correctionRevisionMismatch() {
+            log("event=EDIT_RESIDENT_REVISION_MISMATCH");
         }
 
         void contentFailure(Reason reason) {

@@ -14,6 +14,7 @@ import eu.siacs.conversations.services.MessageArchiveService
 import eu.siacs.conversations.services.XmppConnectionService
 import eu.siacs.conversations.services.MamDiagnostics.Reason
 import eu.siacs.conversations.storage.secure.DatabaseSecureMessagePayloadCoordinator
+import eu.siacs.conversations.storage.secure.IncomingMucEditResult
 import eu.siacs.conversations.storage.secure.OmemoSessionVaultException
 import eu.siacs.conversations.storage.secure.RuntimeSecureContentStore
 import eu.siacs.conversations.storage.secure.SecureContentAccountRegistry
@@ -723,6 +724,97 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertTrue(durable.containsIncomingCorrection("archive-edit", null))
         assertTrue(durable.containsIncomingCorrection(null, "sm/replayed-edit"))
         assertFalse(durable.containsIncomingCorrection(null, "sm/other-edit"))
+    }
+
+    @Test
+    fun archivedReplayConfirmsLiveEditWithoutReplacingItsScsObject() {
+        val (room, original, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        fun repository() = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        fun head() = databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single().apply {
+            secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+        }
+        publishStoreObject(store, account, original.uuid, journal.contentId, "historical".toByteArray())
+        var repo = repository()
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(original.uuid))
+        assertNull(repo.retryInitialFromMam(mamReplay(room).also { it.remoteMsgId = "client" }, original.uuid))
+        val originalReference = requireNotNull(databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+
+        val live = head()
+        live.body = "live edit"
+        assertEquals(IncomingMucEditResult.ACCEPTED,
+            live.prepareIncomingCorrection("edit-client", null, 0, "room/edit-one", false))
+        val liveReference = repo.replaceIncomingMuc(live, originalReference, "client", null) { true }
+
+        val staleResident = head()
+        assertEquals(IncomingMucEditResult.STORED_ORDER_UNKNOWN,
+            staleResident.prepareIncomingCorrection("edit-client", "z-e1", 10, null, true))
+        assertEquals(IncomingMucEditResult.ARCHIVE_TIME_MISSING,
+            head().prepareIncomingCorrection("edit-client", "z-e1", 0, "room/edit-one", true))
+        val replay = head()
+        assertEquals(IncomingMucEditResult.METADATA_CONFIRMED,
+            replay.prepareIncomingCorrection("rewritten-client", "z-e1", 10, "room/edit-one", true))
+        val competing = head()
+        assertEquals(IncomingMucEditResult.ACCEPTED,
+            competing.prepareIncomingCorrection("competing", null, 0, "room/competing", false))
+        competing.body = "competing edit"
+
+        for (flag in listOf("deleted", "moderated", "retracted")) {
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=1 WHERE uuid=?", arrayOf(original.uuid))
+            assertEquals(IncomingMucEditResult.AMBIGUOUS_TARGET,
+                databaseBackend.verifyIncomingMucEdit(replay, "client", null, liveReference, true) { true })
+            databaseBackend.writableDatabase.execSQL("UPDATE messages SET $flag=0 WHERE uuid=?", arrayOf(original.uuid))
+        }
+        var admissions = 0
+        assertEquals(IncomingMucEditResult.STALE_GENERATION,
+            databaseBackend.verifyIncomingMucEdit(replay, "client", null, liveReference, true) { ++admissions == 1 })
+        assertEquals(2, admissions)
+        assertEquals(0L, head().latestCorrectionArchiveTime())
+        assertEquals(IncomingMucEditResult.ACCEPTED,
+            databaseBackend.verifyIncomingMucEdit(replay, "client", null, liveReference, true) { true })
+        assertEquals(liveReference, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+        assertTrue(databaseBackend.getSecureMessagePayloadPublications(account, original.uuid).isEmpty())
+        assertTrue(databaseBackend.updateMessage(staleResident, false))
+
+        val rejected = runCatching { repo.replaceIncomingMuc(competing, liveReference, "client", null) { true } }
+        assertEquals(IncomingMucEditResult.REVISION_CHANGED,
+            (rejected.exceptionOrNull() as? IncomingMucEditResult.Rejected)?.result)
+        assertEquals(liveReference, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        repo = repository()
+        val confirmed = head()
+        assertEquals(10L, confirmed.latestCorrectionArchiveTime())
+        assertEquals("edit-client", confirmed.editedId)
+        assertEquals(IncomingMucEditResult.ALREADY_APPLIED,
+            confirmed.prepareIncomingCorrection("rewritten-client", "z-e1", 10, "room/edit-one", true))
+        assertEquals(IncomingMucEditResult.EVIDENCE_CONFLICT,
+            confirmed.prepareIncomingCorrection("different", "z-e1", 10, "room/different", true))
+        assertEquals(IncomingMucEditResult.ARCHIVE_TIME_TIED,
+            confirmed.prepareIncomingCorrection("different", "independent", 10, "room/different", true))
+        assertEquals(IncomingMucEditResult.SUPERSEDED,
+            confirmed.prepareIncomingCorrection("older", "older", 9, "room/older", true))
+        assertTrue(repo.hydrate(confirmed))
+        assertEquals("live edit", confirmed.body)
+        assertEquals(IncomingMucEditResult.ACCEPTED,
+            confirmed.prepareIncomingCorrection("newer", "a-e2", 20, "room/edit-two", true))
+        confirmed.body = "archived edit"
+        val latestReference = repo.replaceIncomingMuc(confirmed, liveReference, "client", null) { true }
+        assertFalse(liveReference.contentId == latestReference.contentId)
+        assertEquals(IncomingMucEditResult.REVISION_CHANGED,
+            databaseBackend.verifyIncomingMucEdit(replay, "client", null, liveReference, true) { true })
+        val latest = head()
+        assertEquals(20L, latest.latestCorrectionArchiveTime())
+        assertTrue(repo.hydrate(latest))
+        assertEquals("archived edit", latest.body)
+        assertEquals(IncomingMucEditResult.ALREADY_APPLIED,
+            latest.prepareIncomingCorrection("edit-client", "z-e1", 10, "room/edit-one", true))
     }
 
     @Test

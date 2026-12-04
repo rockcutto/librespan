@@ -4515,6 +4515,17 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
     }
 
+    /** Incoming protected room edits own EDITED through the SCS acceptance transaction. */
+    private void preserveIncomingMucEditHistory(Message message, String uuid, ContentValues values) {
+        if (message.getConversation() instanceof Conversation room && room.getMode() == Conversation.MODE_MULTI
+                && room.getAccount() != null
+                && message.getType() == Message.TYPE_TEXT
+                && (message.getStatus() == Message.STATUS_RECEIVED || message.isCarbon())
+                && getSecureMessagePayloadMode(room.getAccount().getUuid(), uuid) == SecureMessagePayloadMode.PROTECTED) {
+            values.remove(Message.EDITED);
+        }
+    }
+
     @Override
     public boolean updateMessage(final Message message, final boolean includeBody) {
         applyModerationMarker(message);
@@ -4522,6 +4533,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final String[] args = {message.getUuid()};
         final var contentValues = message.getContentValues();
         preserveMucReadFlag(message, contentValues);
+        preserveIncomingMucEditHistory(message, args[0], contentValues);
         contentValues.remove(Message.UUID);
         if (!includeBody && !message.isModerated()) {
             contentValues.remove(Message.BODY);
@@ -4548,6 +4560,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         final String[] args = {uuid};
         final var contentValues = message.getContentValues();
         preserveMucReadFlag(message, contentValues);
+        preserveIncomingMucEditHistory(message, args[0], contentValues);
         removeBodyIfDurablyProtected(message, uuid, contentValues);
         final int rows = db.update(
                 Message.TABLENAME,
@@ -7084,6 +7097,19 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     public IncomingMucEditResult acceptIncomingMucEdit(Message target, String clientId, String occupantId,
             SecureMessagePayloadReference expected, SecureMessagePayloadReference replacement,
             java.util.function.BooleanSupplier admission) {
+        return settleIncomingMucEdit(target, clientId, occupantId, expected, replacement, true, admission);
+    }
+
+    @Override
+    public IncomingMucEditResult verifyIncomingMucEdit(Message target, String clientId, String occupantId,
+            SecureMessagePayloadReference expected, boolean confirmMetadata,
+            java.util.function.BooleanSupplier admission) {
+        return settleIncomingMucEdit(target, clientId, occupantId, expected, null, confirmMetadata, admission);
+    }
+
+    private IncomingMucEditResult settleIncomingMucEdit(Message target, String clientId, String occupantId,
+            SecureMessagePayloadReference expected, SecureMessagePayloadReference replacement, boolean writeMetadata,
+            java.util.function.BooleanSupplier admission) {
         if (!(target.getConversation() instanceof Conversation room) || room.getMode() != Conversation.MODE_MULTI
                 || !expected.getMessageUuid().equals(target.getUuid())
                 || !expected.getAccountUuid().equals(room.getAccount().getUuid())) return IncomingMucEditResult.AMBIGUOUS_TARGET;
@@ -7106,17 +7132,28 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     || !java.util.Objects.equals(current.getTrueCounterpart(), target.getTrueCounterpart())
                     || !java.util.Objects.equals(current.getFingerprint(), target.getFingerprint())
                     || target.isPrivateMessage()) return IncomingMucEditResult.AMBIGUOUS_TARGET;
-            final var all = target.getContentValues();
-            final String revisions = all.getAsString(Message.EDITED);
-            if (revisions == null
-                    || getSecureMessagePayloadMode(expected.getAccountUuid(), target.getUuid()) != SecureMessagePayloadMode.PROTECTED
-                    || !replaceSecureMessagePayloadReference(expected, replacement)) return IncomingMucEditResult.RETRYABLE_FAILURE;
-            final var metadata = new ContentValues();
-            metadata.put(Message.EDITED, revisions);
-            metadata.put(Message.PAYLOADS, all.getAsString(Message.PAYLOADS));
-            metadata.put(Message.ENCRYPTION, target.getEncryption());
-            if (db.update(Message.TABLENAME, metadata, "uuid=? AND conversationUuid=?",
-                    new String[]{target.getUuid(), room.getUuid()}) != 1) return IncomingMucEditResult.RETRYABLE_FAILURE;
+            if (!java.util.Objects.equals(current.getStoredEditHistory(), target.getStoredEditHistory())
+                    || !expected.equals(findSecureMessagePayloadReference(expected.getAccountUuid(), target.getUuid()))) {
+                return IncomingMucEditResult.REVISION_CHANGED;
+            }
+            if (getSecureMessagePayloadMode(expected.getAccountUuid(), target.getUuid()) != SecureMessagePayloadMode.PROTECTED
+                    || (replacement == null && !getSecureMessagePayloadPublications(
+                            expected.getAccountUuid(), target.getUuid()).isEmpty())) {
+                return IncomingMucEditResult.RETRYABLE_FAILURE;
+            }
+            if (replacement != null && !replaceSecureMessagePayloadReference(expected, replacement)) {
+                return IncomingMucEditResult.REVISION_CHANGED;
+            }
+            if (writeMetadata) {
+                final var metadata = new ContentValues();
+                metadata.put(Message.EDITED, target.getEditHistory());
+                if (replacement != null) {
+                    metadata.put(Message.PAYLOADS, target.getContentValues().getAsString(Message.PAYLOADS));
+                    metadata.put(Message.ENCRYPTION, target.getEncryption());
+                }
+                if (db.update(Message.TABLENAME, metadata, "uuid=? AND conversationUuid=?",
+                        new String[]{target.getUuid(), room.getUuid()}) != 1) return IncomingMucEditResult.RETRYABLE_FAILURE;
+            }
             if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
             db.setTransactionSuccessful();
             return IncomingMucEditResult.ACCEPTED;

@@ -389,9 +389,10 @@ final class MamTestHarness {
         }
         @Override public eu.siacs.conversations.storage.secure.IncomingMucEditResult replaceIncomingProtectedMucEdit(
                 Conversation room, Message resident, Message edit, String clientId, long archiveTime, String archiveId,
-                String proof, java.util.function.BooleanSupplier ownsStream) {
+                String proof, boolean verifyArchiveOrder, java.util.function.BooleanSupplier ownsStream, Runnable residentMismatch) {
             if (incomingEditOutcome == null)
-                return super.replaceIncomingProtectedMucEdit(room, resident, edit, clientId, archiveTime, archiveId, proof, ownsStream);
+                return super.replaceIncomingProtectedMucEdit(room, resident, edit, clientId, archiveTime, archiveId,
+                        proof, verifyArchiveOrder, ownsStream, residentMismatch);
             protectedEditCalls++;
             return incomingEditOutcome;
         }

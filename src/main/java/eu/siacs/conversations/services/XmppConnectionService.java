@@ -1255,13 +1255,14 @@ public class XmppConnectionService extends Service {
     /** Null denotes an unprotected target. All protected outcomes are handled by the parser. */
     public IncomingMucEditResult replaceIncomingProtectedMucEdit(Conversation room, Message resident, Message edit,
             String clientId, long archiveTime, String archiveId, String deliveryProof,
-            java.util.function.BooleanSupplier ownsStream) {
+            boolean verifyArchiveOrder, java.util.function.BooleanSupplier ownsStream, Runnable residentMismatch) {
         final String account = room.getAccount().getUuid();
         final String uuid = resident.getUuid();
         try {
             if (databaseBackend.getSecureMessagePayloadMode(account, uuid) == null
                     && databaseBackend.findSecureMessagePayloadReference(account, uuid) == null) {
-                return resident.hasProtectedTextPayload() ? IncomingMucEditResult.RETRYABLE_FAILURE : null;
+                return resident.hasProtectedTextPayload() || (verifyArchiveOrder && isProtectedTextCandidate(resident))
+                        ? IncomingMucEditResult.RETRYABLE_FAILURE : null;
             }
             if (!ownsStream.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
             final var repository = getSecureMessageTextRepository();
@@ -1279,35 +1280,54 @@ public class XmppConnectionService extends Service {
                     final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
                     if (rows.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
                     final Message candidate = rows.get(0);
-                    if (candidate == resident || candidate.isDeleted() || candidate.isModerated() || candidate.isRetracted()
-                            || !Objects.equal(candidate.getCounterpart(), edit.getCounterpart())
-                            || !Objects.equal(candidate.getFingerprint(), resident.getFingerprint())
-                            || !Objects.equal(candidate.getOccupantId(), resident.getOccupantId())
-                            || !Objects.equal(candidate.getTrueCounterpart(), resident.getTrueCounterpart())) {
+                    if (candidate == resident || candidate.isDeleted()
+                            || !java.util.Objects.equals(candidate.getCounterpart(), edit.getCounterpart())) {
                         return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                    }
+                    final String occupantId = room.getMucOptions().acceptedOccupantId(edit.getOccupantId());
+                    if (verifyArchiveOrder) {
+                        if (!ownsArchivedCorrectionTarget(candidate, edit, occupantId)) {
+                            return IncomingMucEditResult.EVIDENCE_CONFLICT;
+                        }
+                    } else if (!java.util.Objects.equals(candidate.getFingerprint(), resident.getFingerprint())
+                            || !java.util.Objects.equals(candidate.getOccupantId(), resident.getOccupantId())
+                            || !java.util.Objects.equals(candidate.getTrueCounterpart(), resident.getTrueCounterpart())) {
+                        return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                    }
+                    if (candidate.isModerated() || candidate.isRetracted()) {
+                        return verifyArchiveOrder && admission.getAsBoolean() && isMamMessagePersisted(candidate)
+                                && admission.getAsBoolean() ? IncomingMucEditResult.SUPERSEDED : IncomingMucEditResult.AMBIGUOUS_TARGET;
+                    }
+                    if (verifyArchiveOrder && (edit.getEncryption() == Message.ENCRYPTION_AXOLOTL_FAILED
+                            || edit.getEncryption() == Message.ENCRYPTION_AXOLOTL_NOT_FOR_THIS_DEVICE)) {
+                        return IncomingMucEditResult.RETRYABLE_FAILURE;
                     }
                     if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
                     repository.recoverIncomingMucEdit(candidate);
                     final var reference = databaseBackend.findSecureMessagePayloadReference(account, uuid);
-                    if (reference == null) return IncomingMucEditResult.RETRYABLE_FAILURE;
+                    if (reference == null || databaseBackend.getSecureMessagePayloadMode(account, uuid)
+                            != SecureMessagePayloadMode.PROTECTED) return IncomingMucEditResult.RETRYABLE_FAILURE;
                     candidate.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                    final boolean alreadyApplied = candidate.containsIncomingCorrection(archiveId, deliveryProof);
+                    final boolean sameResidentHistory = java.util.Objects.equals(candidate.getEditHistory(), resident.getEditHistory());
+                    if (verifyArchiveOrder && !sameResidentHistory) residentMismatch.run();
+
+                    final var decision = candidate.prepareIncomingCorrection(edit.getRemoteMsgId(), archiveId,
+                            archiveTime, deliveryProof, verifyArchiveOrder);
+                    if (!decision.isDurable()) return decision;
                     final eu.siacs.conversations.storage.secure.SecureMessagePayloadReference accepted;
-                    if (alreadyApplied) {
-                        if (!repository.hydrate(candidate)) return IncomingMucEditResult.RETRYABLE_FAILURE;
-                        accepted = reference;
-                    } else {
-                        if (!Objects.equal(candidate.getContentValues().getAsString(Message.EDITED),
-                                resident.getContentValues().getAsString(Message.EDITED))
-                                || !candidate.recordIncomingCorrection(edit.getRemoteMsgId(), archiveId, archiveTime, deliveryProof)) {
-                            return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                        }
+                    if (decision == IncomingMucEditResult.ACCEPTED) {
+                        if (!verifyArchiveOrder && !sameResidentHistory) return IncomingMucEditResult.AMBIGUOUS_TARGET;
                         candidate.setBody(edit.getBody());
                         candidate.setStylingDisabled(edit.isStylingDisabled());
                         candidate.setMessageMarkup(edit.getMessageMarkup());
                         candidate.setEncryption(edit.getEncryption());
-                        accepted = repository.replaceIncomingMuc(candidate, reference, clientId,
-                                room.getMucOptions().acceptedOccupantId(edit.getOccupantId()), admission);
+                        accepted = repository.replaceIncomingMuc(candidate, reference, clientId, occupantId, admission);
+                    } else {
+                        if (!repository.hydrate(candidate)) return IncomingMucEditResult.RETRYABLE_FAILURE;
+                        final var verified = databaseBackend.verifyIncomingMucEdit(candidate, clientId, occupantId,
+                                reference, decision == IncomingMucEditResult.METADATA_CONFIRMED, admission);
+                        if (verified != IncomingMucEditResult.ACCEPTED) return verified;
+                        accepted = reference;
                     }
                     if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
                     synchronized (resident) {
@@ -1318,10 +1338,12 @@ public class XmppConnectionService extends Service {
                             resident.setEncryption(candidate.getEncryption());
                         }
                     }
-                    room.markTimelineChanged();
-                    updateConversationUi();
-                    getNotificationService().updateNotification();
-                    return alreadyApplied ? IncomingMucEditResult.ALREADY_APPLIED : IncomingMucEditResult.ACCEPTED;
+                    if (decision == IncomingMucEditResult.ACCEPTED || !sameResidentHistory) {
+                        room.markTimelineChanged();
+                        updateConversationUi();
+                        getNotificationService().updateNotification();
+                    }
+                    return decision;
                 }
             }
         } catch (IncomingMucEditResult.Rejected rejected) {
@@ -1329,6 +1351,24 @@ public class XmppConnectionService extends Service {
         } catch (IOException | RuntimeException unavailable) {
             return ownsStream.getAsBoolean() ? IncomingMucEditResult.RETRYABLE_FAILURE : IncomingMucEditResult.STALE_GENERATION;
         }
+    }
+
+    private static boolean ownsArchivedCorrectionTarget(Message target, Message edit, String occupantId) {
+        final boolean received = edit.getStatus() == Message.STATUS_RECEIVED;
+        if ((target.getStatus() == Message.STATUS_RECEIVED) != received
+                || (!received && target.isCarbon() != edit.isCarbon())
+                || target.isPrivateMessage() || target.isFileOrImage() || target.treatAsDownloadable()
+                || (target.getFingerprint() != null && !target.getFingerprint().equals(edit.getFingerprint()))) {
+            return false;
+        }
+        final var originalSender = target.getTrueCounterpart();
+        final var editSender = edit.getTrueCounterpart();
+        final var originalOccupant = target.getOccupantId();
+        final boolean hasSenderPair = originalSender != null && editSender != null;
+        final boolean hasOccupantPair = originalOccupant != null && occupantId != null;
+        if (hasSenderPair && !originalSender.asBareJid().equals(editSender.asBareJid())) return false;
+        if (hasOccupantPair && !originalOccupant.equals(occupantId)) return false;
+        return hasSenderPair || hasOccupantPair;
     }
 
     public boolean replaceIncomingProtectedMessage(

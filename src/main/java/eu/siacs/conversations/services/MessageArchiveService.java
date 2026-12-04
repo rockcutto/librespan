@@ -3153,6 +3153,11 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             });
         }
 
+        public void observeCorrectionRevisionMismatch() {
+            if (recovery != null) recovery.trace.correctionRevisionMismatch();
+            else if (boundedResults != null) MamDiagnostics.correctionRevisionMismatch(conversation);
+        }
+
         public synchronized void noteRecoveryFailure(MamDiagnostics.Reason reason) {
             if ((recovery != null || boundedResults != null) && (resultFailure == null
                     || (resultFailure == MamDiagnostics.Reason.RECENT_FILTERED && reason != resultFailure)

@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 
 import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.parser.MessageParser;
+import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
@@ -912,6 +913,47 @@ public class MucHistoricalIdentityRecoveryTest {
         assertNull(h.service.rows.get("archive-11"));
         assertEquals(1, h.service.writes);
         assertNotNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void protectedCorrectionOutcomeControlsTheDurablePageCheckpoint() throws Exception {
+        for (boolean ordered : new boolean[]{true, false}) {
+            final var h = new MamTestHarness();
+            h.service.advertiseOccupantId = true;
+            h.join();
+            h.result(0, 1);
+            h.finishMessages(0, false, 1, 1);
+            assertEquals("archive-1", h.cursor(1, "after"));
+
+            final var target = live(h, 10);
+            target.setOccupantId("correction-occupant");
+            target.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+            assertTrue(target.recordIncomingCorrection("message-11", null, 0, "room/archive-11"));
+
+            h.service.incomingEditOutcome = IncomingMucEditResult.METADATA_CONFIRMED;
+            h.parser.accept(archivedCorrection(h, 1, 11));
+            h.service.incomingEditOutcome = ordered ? IncomingMucEditResult.ACCEPTED
+                    : IncomingMucEditResult.ARCHIVE_TIME_TIED;
+            h.parser.accept(archivedCorrection(h, 1, 12));
+            assertEquals(2, h.service.protectedEditCalls);
+            h.finishMessages(1, false, 11, 12);
+
+            final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+            restarted.join();
+            assertEquals(ordered ? "archive-12" : "archive-1", restarted.cursor(0, "after"));
+            if (!ordered) assertTrue(MamDiagnostics.recoveryReport().contains("reason=EDIT_ARCHIVE_TIME_TIED"));
+        }
+    }
+
+    private static im.conversations.android.xmpp.model.stanza.Message archivedCorrection(
+            MamTestHarness h, int page, int n) {
+        final var archive = h.envelope(h.id(page), n, h.floorTime + n * 1000L);
+        final var original = inner(archive);
+        original.addExtension(new Replace("message-10"));
+        final var occupant = new OccupantId();
+        occupant.setAttribute("id", "correction-occupant");
+        original.addExtension(occupant);
+        return archive;
     }
 
     @Test

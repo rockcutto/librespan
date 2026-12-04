@@ -514,6 +514,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
             SecureMessagePayloadReference expected, SecureMessagePayloadReference replacement,
             java.util.function.BooleanSupplier admission) { return IncomingMucEditResult.RETRYABLE_FAILURE; }
 
+    default IncomingMucEditResult verifyIncomingMucEdit(Message target, String clientId, String occupantId,
+            SecureMessagePayloadReference expected, boolean confirmMetadata,
+            java.util.function.BooleanSupplier admission) { return IncomingMucEditResult.RETRYABLE_FAILURE; }
+
     default boolean prepareFirstArchivedEdit(SecureMessagePayloadPublicationRecord record, FirstArchivedEdit edit) {
         return false;
     }

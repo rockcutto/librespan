@@ -6,6 +6,7 @@ import org.json.JSONObject;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 
 public class Edit {
 
@@ -54,6 +55,26 @@ public class Edit {
         return proof != null && proof.equals(deliveryProof);
     }
 
+    boolean hasArchiveId(String archiveId) {
+        return archiveId != null && archiveId.equals(serverMsgId);
+    }
+
+    boolean conflictsWithArchive(String archiveId, long time, String roomProof) {
+        return (serverMsgId != null && !serverMsgId.equals(archiveId))
+                || (archiveTime > 0 && archiveTime != time)
+                || (roomProof != null && deliveryProof != null && deliveryProof.startsWith("room/")
+                        && !deliveryProof.equals(roomProof));
+    }
+
+    Edit withArchiveEvidence(String archiveId, long time, String roomProof) {
+        return new Edit(editedId, archiveId, time, deliveryProof == null ? roomProof : deliveryProof);
+    }
+
+    boolean hasSameArchiveEvidence(Edit other) {
+        return archiveTime == other.archiveTime && Objects.equals(serverMsgId, other.serverMsgId)
+                && Objects.equals(deliveryProof, other.deliveryProof);
+    }
+
     static boolean wasPreviouslyEditedServerMsgId(List<Edit> edits, String serverMsgId) {
         for (Edit edit : edits) {
             if (edit.serverMsgId != null && edit.serverMsgId.equals(serverMsgId)) {
@@ -76,13 +97,27 @@ public class Edit {
             return list;
         }
         try {
-            final JSONArray jsonArray = new JSONArray(input);
-            for (int i = 0; i < jsonArray.length(); ++i) {
-                list.add(fromJson(jsonArray.getJSONObject(i)));
-            }
+            readJson(input, list);
             return list;
         } catch (JSONException e) {
             return list;
+        }
+    }
+
+    static boolean hasCompleteHistory(String input) {
+        if (input == null) return true;
+        try {
+            readJson(input, new ArrayList<>());
+            return true;
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
+
+    private static void readJson(String input, List<Edit> entries) throws JSONException {
+        final JSONArray jsonArray = new JSONArray(input);
+        for (int i = 0; i < jsonArray.length(); ++i) {
+            entries.add(fromJson(jsonArray.getJSONObject(i)));
         }
     }
 

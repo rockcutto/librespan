@@ -36,6 +36,7 @@ import eu.siacs.conversations.crypto.axolotl.FingerprintStatus;
 import eu.siacs.conversations.http.URL;
 import eu.siacs.conversations.services.AvatarService;
 import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
+import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import eu.siacs.conversations.services.XmppConnectionService;
@@ -173,6 +174,8 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     protected boolean oob = false;
     protected List<Element> payloads = new ArrayList<>();
     protected List<Edit> edits = new ArrayList<>();
+    private static final int EDIT_HISTORY_LIMIT = 128;
+    private String storedEditHistory;
     protected String relativeFilePath;
     protected boolean read = true;
     protected String remoteMsgId = null;
@@ -330,6 +333,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         this.serverMsgId = serverMsgId;
         this.axolotlFingerprint = fingerprint;
         this.read = read;
+        this.storedEditHistory = edited;
         this.edits = Edit.fromJson(edited);
         this.oob = oob;
         this.errorMessage = errorMessage;
@@ -916,15 +920,79 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
 
     public void putEdited(String edited, String serverMsgId, long archiveTime) {
         final Edit edit = new Edit(edited, serverMsgId, archiveTime);
-        if (this.edits.size() < 128 && !this.edits.contains(edit)) {
+        if (this.edits.size() < EDIT_HISTORY_LIMIT && !this.edits.contains(edit)) {
             this.edits.add(edit);
         }
     }
 
     public boolean recordIncomingCorrection(String clientId, String archiveId, long archiveTime, String deliveryProof) {
-        if (edits.size() >= 128) return false;
+        if (edits.size() >= EDIT_HISTORY_LIMIT) return false;
         edits.add(new Edit(clientId, archiveId, archiveTime, deliveryProof));
         return true;
+    }
+
+    /** The raw EDITED value read with this detached row, for the acceptance transaction. */
+    public String getStoredEditHistory() {
+        return storedEditHistory;
+    }
+
+    public synchronized String getEditHistory() {
+        try {
+            return Edit.toJson(edits);
+        } catch (JSONException invalid) {
+            throw new IllegalStateException("Cannot serialize edit history", invalid);
+        }
+    }
+
+    /** Apply a decision to a detached durable row. The caller must commit it under the same ownership checks. */
+    public IncomingMucEditResult prepareIncomingCorrection(String clientId, String archiveId, long archiveTime,
+            String deliveryProof, boolean verifyArchiveOrder) {
+        if (!Edit.hasCompleteHistory(storedEditHistory)) return IncomingMucEditResult.EVIDENCE_CONFLICT;
+        if (!verifyArchiveOrder) {
+            if (containsIncomingCorrection(archiveId, deliveryProof)) return IncomingMucEditResult.ALREADY_APPLIED;
+            return recordIncomingCorrection(clientId, archiveId, archiveTime, deliveryProof)
+                    ? IncomingMucEditResult.ACCEPTED : IncomingMucEditResult.HISTORY_LIMIT;
+        }
+        if (archiveId == null || archiveId.isBlank() || archiveId.length() > 1024) {
+            return IncomingMucEditResult.EVIDENCE_CONFLICT;
+        }
+        if (archiveTime <= 0) return IncomingMucEditResult.ARCHIVE_TIME_MISSING;
+        final String roomProof = deliveryProof != null && deliveryProof.startsWith("room/") ? deliveryProof : null;
+        int matched = -1;
+        for (int i = 0; i < edits.size(); i++) {
+            final Edit revision = edits.get(i);
+            // Old untyped server IDs with no archive time may have come from live stanzas.
+            if (!(revision.getArchiveTime() > 0 && revision.hasArchiveId(archiveId))
+                    && !revision.hasDeliveryProof(roomProof)) continue;
+            if (matched >= 0 || revision.conflictsWithArchive(archiveId, archiveTime, roomProof)) {
+                return IncomingMucEditResult.EVIDENCE_CONFLICT;
+            }
+            matched = i;
+        }
+        if (matched >= 0) {
+            final Edit previous = edits.get(matched);
+            final Edit confirmed = previous.withArchiveEvidence(archiveId, archiveTime, roomProof);
+            if (previous.hasSameArchiveEvidence(confirmed)) return IncomingMucEditResult.ALREADY_APPLIED;
+            for (int i = 0; i < edits.size(); i++) {
+                final long known = edits.get(i).getArchiveTime();
+                if (i == matched || known <= 0) continue;
+                if (known == archiveTime) return IncomingMucEditResult.ARCHIVE_TIME_TIED;
+                if (i < matched ? known > archiveTime : known < archiveTime) {
+                    return IncomingMucEditResult.EVIDENCE_CONFLICT;
+                }
+            }
+            edits.set(matched, confirmed);
+            return IncomingMucEditResult.METADATA_CONFIRMED;
+        }
+        if (edits.size() >= EDIT_HISTORY_LIMIT) return IncomingMucEditResult.HISTORY_LIMIT;
+        if (!edits.isEmpty()) {
+            final long latest = edits.get(edits.size() - 1).getArchiveTime();
+            if (latest <= 0) return IncomingMucEditResult.STORED_ORDER_UNKNOWN;
+            if (latest == archiveTime) return IncomingMucEditResult.ARCHIVE_TIME_TIED;
+            if (latest > archiveTime) return IncomingMucEditResult.SUPERSEDED;
+        }
+        recordIncomingCorrection(clientId, archiveId, archiveTime, roomProof);
+        return IncomingMucEditResult.ACCEPTED;
     }
 
     public boolean containsIncomingCorrection(String archiveId, String deliveryProof) {
@@ -936,7 +1004,7 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
     }
 
     public long latestCorrectionArchiveTime() {
-        return edits.isEmpty() || edits.size() >= 128 ? 0 : edits.get(edits.size() - 1).getArchiveTime();
+        return edits.isEmpty() || edits.size() >= EDIT_HISTORY_LIMIT ? 0 : edits.get(edits.size() - 1).getArchiveTime();
     }
 
     boolean remoteMsgIdMatchInEdit(String id) {
