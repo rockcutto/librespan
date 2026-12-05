@@ -121,6 +121,15 @@ public class MessageRetractionJournalInstrumentationTest {
                 room, request, target, sender, null, 100L);
     }
 
+    private String storedBody(String uuid) {
+        try (Cursor cursor = db.rawQuery(
+                "SELECT body FROM messages WHERE uuid=?",
+                new String[] {uuid})) {
+            assertTrue(cursor.moveToFirst());
+            return cursor.getString(0);
+        }
+    }
+
     @Test
     public void verifiedRetractionMovesToPendingAndScrubsOriginal() {
         final Message original = insertOriginal();
@@ -142,7 +151,7 @@ public class MessageRetractionJournalInstrumentationTest {
 
         assertNotNull(scrubbed);
         assertEquals(original.getUuid(), scrubbed.getUuid());
-        assertEquals("", scrubbed.getBody());
+        assertEquals("", storedBody(original.getUuid()));
         assertTrue(scrubbed.isRetracted());
         assertFalse(scrubbed.isRetractionRetired());
         assertFalse(scrubbed.isModerated());
@@ -160,7 +169,7 @@ public class MessageRetractionJournalInstrumentationTest {
 
     @Test
     public void unverifiedRequestCannotScrubMessage() {
-        insertOriginal();
+        final Message original = insertOriginal();
 
         assertTrue(record(
                 "request-unverified", "room-id-123", BOB));

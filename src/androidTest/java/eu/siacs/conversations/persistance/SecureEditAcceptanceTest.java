@@ -8,7 +8,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.database.Cursor;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.core.app.ApplicationProvider;
 import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import java.io.File;
@@ -33,8 +33,8 @@ public class SecureEditAcceptanceTest {
 
     @Before public void setUp() {
         System.loadLibrary("sqlcipher");
-        // The test APK's private directory is independent of the messenger's history database.
-        Context testApk = InstrumentationRegistry.getInstrumentation().getContext();
+        // Use the target app's private directory with a unique isolated database name.
+        Context testApk = ApplicationProvider.getApplicationContext();
         file = testApk.getDatabasePath("edit-" + UUID.randomUUID());
         isolated = new ContextWrapper(testApk) {
             @Override public File getDatabasePath(String name) { return file; }

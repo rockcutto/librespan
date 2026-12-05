@@ -2508,7 +2508,7 @@ public class Conversation extends AbstractEntity
         if (stored != null && !Objects.equals(expected.clear(), stored.optString("clear", null))) stored = null;
         if (ids.isEmpty()) return stored;
         if (stored == null) stored = new JSONObject().put("clear", expected.clear());
-        return stored.put(namespace, new org.json.JSONArray(ids.stream().sorted().toList()));
+        return stored.put(namespace, new org.json.JSONArray(ids.stream().sorted().collect(Collectors.toList())));
     }
 
     public boolean clearMucRecovery(MucRecoveryState expected, Predicate<AttributeWrite> writer) {
