@@ -177,9 +177,7 @@ public class MessageRetractionJournalInstrumentationTest {
         assertFalse(backend.beginVerifiedMucRetractionRetirement(
                 room, "request-unverified"));
 
-        assertEquals("original content",
-                backend.getMessageWithRoomStanzaId(
-                        room, "room-id-123").getBody());
+        assertEquals("original content", storedBody(original.getUuid()));
     }
 
     @Test
@@ -213,10 +211,7 @@ public class MessageRetractionJournalInstrumentationTest {
         }
 
         // Verification must not delete the original.
-        assertEquals(
-                "original content",
-                backend.getMessageWithRoomStanzaId(
-                        room, "room-id-123").getBody());
+        assertEquals("original content", storedBody(original.getUuid()));
 
         assertFalse(backend.verifyUnverifiedMucRetraction(
                 room, "request-456"));
@@ -305,10 +300,18 @@ public class MessageRetractionJournalInstrumentationTest {
         assertTrue(backend.verifyUnverifiedMucRetraction(room, "request-before-link"));
         assertTrue(backend.hasVerifiedMucRetractionForRoomStanzaId(room, "room-id-123"));
         assertFalse(backend.linkHistoricalMamIdentity(room, candidate, "real-archive-id", "room-id-123"));
+
+        final var verified = backend.getMessageWithRoomStanzaId(room, "room-id-123");
+        assertEquals(before.getUuid(), verified.getUuid());
+        assertFalse(verified.isRetracted());
+        assertEquals("original content", storedBody(before.getUuid()));
+
+        assertTrue(backend.beginVerifiedMucRetractionRetirement(room, "request-before-link"));
+
         final var after = backend.getMessageWithRoomStanzaId(room, "room-id-123");
         assertEquals(before.getUuid(), after.getUuid());
         assertTrue(after.isRetracted());
-        assertEquals("", after.getBody());
+        assertEquals("", storedBody(before.getUuid()));
         assertEquals("room-id-123", after.getServerMsgId());
     }
 }

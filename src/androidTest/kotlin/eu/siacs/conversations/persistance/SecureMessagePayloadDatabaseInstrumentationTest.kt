@@ -1258,7 +1258,7 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
             val remainingPublications =
                 realDb.getSecureMessagePayloadPublications(account, original.uuid)
             val cleanupFailures = rejected.exceptionOrNull()?.suppressed
-                ?.joinToString { "${it.javaClass.simpleName}: ${it.message}" } ?: "none"
+                ?.joinToString("\n") { it.stackTraceToString() } ?: "none"
             assertTrue(
                 "Remaining publications=${remainingPublications.size}; cleanup=$cleanupFailures",
                 remainingPublications.isEmpty(),
@@ -1407,7 +1407,8 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertTrue(databaseBackend.hasActiveMucRoomObservation(room, "room-id"))
         val db = databaseBackend.writableDatabase
         db.execSQL("UPDATE messages SET mucIdentityUnresolved=1 WHERE uuid=?", arrayOf(owner.uuid))
-        val exact = databaseBackend.getMessagesByLocalUuids(room, listOf(owner.uuid)).single()
+        val exact = requireNotNull(databaseBackend.getMessageWithServerMsgId(room, "archive"))
+        assertEquals(owner.uuid, exact.uuid)
         assertFalse(databaseBackend.linkHistoricalMamIdentity(room, exact, "archive", "room-id"))
         val liveReplay = mamReplay(room).also {
             it.roomStanzaId = "room-id"
@@ -1652,12 +1653,15 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertFalse(databaseBackend.createProtectedTextMessage(deferredMessage(), account))
         assertEquals(1, db.update(Conversation.TABLENAME, room.contentValues, "uuid=?", arrayOf(room.uuid)))
 
-        val local = databaseBackend.getMessagesByLocalUuids(room, listOf(peer.uuid)).single()
+        val local = requireNotNull(databaseBackend.getMessageWithServerMsgId(room, "archive"))
+        assertEquals(peer.uuid, local.uuid)
         assertTrue(databaseBackend.linkHistoricalMamIdentity(room, local, "archive", "peer-sid"))
         assertEquals(
             "peer-sid before SQLCipher reopen",
-            "peer-sid",
-            databaseBackend.getMessagesByLocalUuids(room, listOf(peer.uuid)).single().roomStanzaId,
+            peer.uuid,
+            databaseBackend.getMessageWithServerMsgId(room, "archive")?.takeIf {
+                it.roomStanzaId == "peer-sid"
+            }?.uuid,
         )
         val reopenedRoom = replayDeferredArchiveAfterReopen(room, registry, peer.uuid)
 
@@ -1677,7 +1681,8 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertEquals(ref, databaseBackend.findSecureMessagePayloadReference(account, archived.uuid))
         assertEquals(peerRef, databaseBackend.findSecureMessagePayloadReference(account, peer.uuid))
 
-        val original = databaseBackend.getMessagesByLocalUuids(reopenedRoom, listOf(peer.uuid)).single()
+        val original = requireNotNull(databaseBackend.getMessageWithServerMsgId(reopenedRoom, "archive"))
+        assertEquals(peer.uuid, original.uuid)
         assertEquals("peer-sid", original.roomStanzaId)
         assertFalse(databaseBackend.resolveDeferredMamArchive(reopenedRoom, "verified-uid", held, original,
             "archive-sid", "shared-client", null, false) { false })
@@ -1738,8 +1743,10 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         room.account = account
         assertEquals(
             "peer-sid after SQLCipher reopen",
-            "peer-sid",
-            databaseBackend.getMessagesByLocalUuids(room, listOf(peerUuid)).single().roomStanzaId,
+            peerUuid,
+            databaseBackend.getMessageWithServerMsgId(room, "archive")?.takeIf {
+                it.roomStanzaId == "peer-sid"
+            }?.uuid,
         )
         account.setStatus(Account.State.ONLINE)
         val namespace = MessageArchiveService.Version.MAM_2.namespace
@@ -1789,8 +1796,10 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         MessageParser(service, account).accept(envelope)
         assertEquals(
             "peer-sid after deferred archive parser replay",
-            "peer-sid",
-            databaseBackend.getMessagesByLocalUuids(room, listOf(peerUuid)).single().roomStanzaId,
+            peerUuid,
+            databaseBackend.getMessageWithServerMsgId(room, "archive")?.takeIf {
+                it.roomStanzaId == "peer-sid"
+            }?.uuid,
         )
         assertEquals(1, query.actualInThisQuery)
         assertTrue(query.persistence.finishPage())

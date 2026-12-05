@@ -139,6 +139,8 @@ public class SecureEditAcceptanceTest {
         db.execSQL("DROP INDEX muc_observed_room_id");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucIdentityUnresolved");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucObservedRoomId");
+        db.execSQL("DROP INDEX IF EXISTS muc_mam_archive_uid");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucMamArchiveUid");
         db.setVersion(previousVersion);
 
         // Roll back the migration at the same transaction boundary used by SQLiteOpenHelper.
@@ -266,9 +268,9 @@ public class SecureEditAcceptanceTest {
         backend = new DatabaseBackendImpl(isolated, "isolated-edit-test");
         db = backend.getWritableDatabase();
         var row = backend.getMessageWithRemoteMsgId(roomEntity(), "origin");
-        row.markUnread();
+        row.setTime(123L);
         assertTrue(backend.updateMessage(row, false));
-        assertEquals("0", scalar("SELECT read FROM messages"));
+        assertEquals("123", scalar("SELECT timeSent FROM messages"));
         assertFalse(backend.acceptCommittedEdit("p", candidate));
         assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
     }
