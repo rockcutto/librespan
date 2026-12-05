@@ -746,6 +746,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     ContentPersistenceDiagnostics.recordDatabaseConfiguration(walRequested,
                             db.isWriteAheadLoggingEnabled(), "unknown", -1, -1, -1, -1);
                 }
+                try {
+                    ContentPersistenceDiagnostics.recordDatabaseRuntime(
+                            readPragmaLong(db, "PRAGMA busy_timeout"),
+                            readPragmaLong(db, "PRAGMA wal_autocheckpoint"),
+                            readVersion(db, "SELECT sqlite_version()"), readVersion(db, "PRAGMA cipher_version"));
+                } catch (RuntimeException unavailable) {
+                    ContentPersistenceDiagnostics.recordDatabaseRuntime(-1, -1, null, null);
+                }
             }
         }
     }
@@ -767,6 +775,12 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     private static String readJournalMode(SQLiteDatabase db) {
         try (final Cursor cursor = db.rawQuery("PRAGMA journal_mode", null)) {
             return cursor.moveToFirst() ? cursor.getString(0) : "unknown";
+        }
+    }
+
+    private static String readVersion(SQLiteDatabase db, String fixedQuery) {
+        try (final Cursor cursor = db.rawQuery(fixedQuery, null)) {
+            return cursor.moveToFirst() ? cursor.getString(0) : null;
         }
     }
 
@@ -1797,11 +1811,25 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
     }
 
+    private static long priorityInsertMessageRow(SQLiteDatabase db, ContentValues values) {
+        try (var pressure = eu.siacs.conversations.services.SecureSearchRepairPressure.enter();
+             var span = ContentPersistenceDiagnostics.begin(Stage.DB_PRIORITY_WRITE)) {
+            return db.insert(Message.TABLENAME, null, values);
+        }
+    }
+
+    private static int priorityUpdateMessageRow(SQLiteDatabase db, ContentValues values, String selection, String[] args) {
+        try (var pressure = eu.siacs.conversations.services.SecureSearchRepairPressure.enter();
+             var span = ContentPersistenceDiagnostics.begin(Stage.DB_PRIORITY_WRITE)) {
+            return db.update(Message.TABLENAME, values, selection, args);
+        }
+    }
+
     @Override
     public void createMessage(Message message) {
         applyModerationMarker(message);
         SQLiteDatabase db = this.getWritableDatabase();
-        if (db.insert(Message.TABLENAME, null, message.getContentValues()) != -1
+        if (priorityInsertMessageRow(db, message.getContentValues()) != -1
                 && message.isFileOrImage() && !message.isDeleted()) {
             notifyAttachmentsChanged(message.getConversation());
         }
@@ -1826,14 +1854,14 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             final var db = diagnosticWritable();
             if (message.getHistoricalDistinctInsert() == null) {
                 applyModerationMarker(message);
-                return db.insert(Message.TABLENAME, null, message.getContentValues());
+                return priorityInsertMessageRow(db, message.getContentValues());
             }
             tracedBeginTransaction(db);
             try (var transaction = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BODY)) {
                 applyModerationMarker(message);
                 final var values = message.getContentValues();
                 if (!canInsertDistinctHistoricalMessage(db, message, values)) return -1L;
-                final long inserted = db.insert(Message.TABLENAME, null, values);
+                final long inserted = priorityInsertMessageRow(db, values);
                 if (!message.getHistoricalDistinctInsert().admission().getAsBoolean()) return -1L;
                 if (inserted != -1L) db.setTransactionSuccessful();
                 return inserted;
@@ -4583,11 +4611,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         } else {
             removeBodyIfDurablyProtected(message, message.getUuid(), contentValues);
         }
-        final int rows = db.update(
-                Message.TABLENAME,
-                contentValues,
-                fullMessageUpdateSelection(),
-                args);
+        final int rows = priorityUpdateMessageRow(db, contentValues, fullMessageUpdateSelection(), args);
         if (rows == 1
                 && (message.isModerated()
                         || (message.isFileOrImage() && (includeBody || message.isDeleted())))) {
@@ -4605,11 +4629,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         preserveMucReadFlag(message, contentValues);
         preserveIncomingMucEditHistory(message, args[0], contentValues);
         removeBodyIfDurablyProtected(message, uuid, contentValues);
-        final int rows = db.update(
-                Message.TABLENAME,
-                contentValues,
-                fullMessageUpdateSelection(),
-                args);
+        final int rows = priorityUpdateMessageRow(db, contentValues, fullMessageUpdateSelection(), args);
         if (rows == 1 && (message.isFileOrImage() || message.isModerated())) {
             notifyAttachmentsChanged(message.getConversation());
         }
@@ -5409,7 +5429,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     }
 
     private static void tracedBeginTransaction(SQLiteDatabase db) {
-        try (var span = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BEGIN)) {
+        try (var pressure = eu.siacs.conversations.services.SecureSearchRepairPressure.enter();
+             var span = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BEGIN)) {
             db.beginTransaction();
         }
     }

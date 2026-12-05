@@ -141,19 +141,31 @@ class DatabaseSecureMessageSearchIndex(
         tokens: Set<String>,
         admission: BooleanSupplier?,
     ) {
-        tokens.forEach { token ->
+        tokens.forEachIndexed { index, token ->
             checkSearchRepairAdmission(admission)
+            if (admission != null) eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
             val values = ContentValues().apply {
                 put(ACCOUNT_UUID, accountUuid)
                 put(CONVERSATION_UUID, conversationUuid)
                 put(MESSAGE_UUID, messageUuid)
                 put(TOKEN, token)
             }
-            if (database.insertWithOnConflict(
-                    TABLE, null, values,
-                    net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_IGNORE,
-                ) == -1L
-            ) throw IOException("Unable to persist secure message search token")
+            val result = if (admission == null) {
+                database.insertWithOnConflict(TABLE, null, values,
+                    net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_IGNORE)
+            } else {
+                // No token contents, digests or identifiers enter diagnostics.
+                val started = SearchDiagnostics.searchStart()
+                val span = SearchDiagnostics.beginSearchInsert(index + 1, tokens.size)
+                try {
+                    database.insertWithOnConflict(TABLE, null, values,
+                        net.zetetic.database.sqlcipher.SQLiteDatabase.CONFLICT_IGNORE)
+                } finally {
+                    SearchDiagnostics.end(span)
+                    SearchDiagnostics.searchEnd(SearchStage.SQL_REPAIR_TOKEN_INSERT, started)
+                }
+            }
+            if (result == -1L) throw IOException("Unable to persist secure message search token")
         }
     }
 
@@ -168,9 +180,13 @@ class DatabaseSecureMessageSearchIndex(
         require(tokens.isNotEmpty()) // Codec always emits its coverage marker, even for empty text.
         require(conversationUuid.isNotBlank())
         checkSearchRepairAdmission(admission)
+        eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
         val started = SearchDiagnostics.searchStart()
         try {
-            val database = databaseBackend.writableDatabase
+            val database = measuredRepairSql(SearchStage.SQL_REPAIR_DB_ACQUIRE, Stage.SEARCH_REPAIR_DB_ACQUIRE) {
+                databaseBackend.writableDatabase
+            }
+            eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
             measuredRepairSql(SearchStage.SQL_REPAIR_TX_BEGIN, Stage.SEARCH_REPAIR_TX_BEGIN) {
                 // In WAL, keep the single writer transaction atomic while allowing concurrent readers.
                 // Preserve the legacy transaction mode if WAL is disabled or unavailable.
@@ -181,19 +197,23 @@ class DatabaseSecureMessageSearchIndex(
             try {
                 return measuredRepairSql(SearchStage.SQL_REPAIR_TX_BODY, Stage.SEARCH_REPAIR_TX_BODY) {
                     checkSearchRepairAdmission(admission)
-                    val eligible = database.rawQuery(
-                        "SELECT 1 " + unindexedProtectedRowsSql() +
-                            " AND reference.message_uuid=? AND reference.content_id=?" +
-                            " AND message.${Message.CONVERSATION}=? LIMIT 1",
-                        unindexedArgs(reference.accountUuid) +
-                            arrayOf(reference.messageUuid, reference.contentId, conversationUuid),
-                    ).use { it.moveToFirst() }
+                    eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
+                    val eligible = measuredRepairSql(SearchStage.SQL_REPAIR_ELIGIBILITY, Stage.SEARCH_REPAIR_ELIGIBILITY) {
+                        database.rawQuery(
+                            "SELECT 1 " + unindexedProtectedRowsSql() +
+                                " AND reference.message_uuid=? AND reference.content_id=?" +
+                                " AND message.${Message.CONVERSATION}=? LIMIT 1",
+                            unindexedArgs(reference.accountUuid) +
+                                arrayOf(reference.messageUuid, reference.contentId, conversationUuid),
+                        ).use { it.moveToFirst() }
+                    }
                     if (!eligible) return@measuredRepairSql false
                     insertTokens(database, reference.accountUuid, conversationUuid,
                         reference.messageUuid, tokens, admission)
                     // No plaintext, Store access or HMAC remains. Order the final commit admission
                     // against privacy invalidation without holding the crypto monitor over SQL I/O.
                     checkSearchRepairAdmission(admission)
+                    eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
                     if (!commitAdmission.asBoolean) {
                         throw java.util.concurrent.CancellationException("Secure search commit admission closed")
                     }

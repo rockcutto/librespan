@@ -1759,7 +1759,8 @@ public class XmppConnection implements Runnable {
                             + "Not processing message. Thread was interrupted");
             return;
         }
-        try (var trace = ContentPersistenceDiagnostics.begin(ContentPersistenceDiagnostics.Stage.XMPP_INBOUND)) {
+        try (var pressure = eu.siacs.conversations.services.SecureSearchRepairPressure.enter();
+             var trace = ContentPersistenceDiagnostics.begin(ContentPersistenceDiagnostics.Stage.XMPP_INBOUND)) {
             handleOmemoAwareInbound(packet, () -> this.messageListener.accept(packet));
         } catch (InboundPersistenceException unavailable) {
             throw new IOException("MUC message persistence incomplete", unavailable);

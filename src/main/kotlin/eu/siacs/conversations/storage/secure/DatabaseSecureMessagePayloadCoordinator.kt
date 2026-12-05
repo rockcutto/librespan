@@ -1375,6 +1375,10 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
         }
         if (!permitted.asBoolean) return SecureMessageSearchRepairResult(0, 0, 0)
+        if (eu.siacs.conversations.services.SecureSearchRepairPressure.pending()) {
+            SearchDiagnostics.searchCount(SearchStage.REPAIR_PRIORITY_YIELD, 1)
+            return SecureMessageSearchRepairResult(0, 0, 0, retry = true)
+        }
         val candidates = search.findUnindexedProtectedPayloads(
             accountUuid, limit, searchRepairCursors[accountUuid] ?: "",
         )
@@ -1383,6 +1387,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         var rejected = 0
         var failed = 0
         var attempted = 0
+        var yielded = false
         val batchStarted = System.nanoTime()
         for (reference in candidates) {
             if (!permitted.asBoolean) break
@@ -1390,8 +1395,10 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             // truncated: its complete token set is either committed or left missing.
             if (attempted > 0 && System.nanoTime() - batchStarted >= 2_000_000_000L) break
             try {
+                eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
                 val conversation = search.repairConversationUuid(reference)
                     ?: throw IOException("Secure search repair owner unavailable")
+                eu.siacs.conversations.services.SecureSearchRepairPressure.checkYield()
                 val tokens = withVerifiedIndexPlaintext(reference, permitted) { bytes ->
                     search.prepareRepairTerms(reference, decodeIndexPlaintext(bytes), permitted)
                 }
@@ -1405,6 +1412,12 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     SearchDiagnostics.searchCount(SearchStage.REPAIR_COMMIT_OBSERVED_REVOKED, 1)
                 }
                 if (written) repaired++ else rejected++
+            } catch (_: eu.siacs.conversations.services.SecureSearchRepairPressure.Yield) {
+                // Rollback has completed before this exception arrives. Do not advance the
+                // cursor, count a failure, or consume this durable repair obligation.
+                SearchDiagnostics.searchCount(SearchStage.REPAIR_PRIORITY_YIELD, 1)
+                yielded = true
+                break
             } catch (_: CancellationException) {
                 rejected++
                 break
@@ -1419,11 +1432,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             searchRepairCursors[accountUuid] = reference.messageUuid
         }
         val stillPermitted = permitted.asBoolean
-        val more = stillPermitted && (attempted < candidates.size || candidates.size == limit)
+        val more = stillPermitted && !yielded && (attempted < candidates.size || candidates.size == limit)
         // At end of a sweep, recheck durable debt from the beginning. Earlier failed rows
         // must not disappear merely because the last cursor page succeeded or was empty.
         // A cancelled sweep retains its cursor; resume scans on a later availability event.
-        val retry = if (stillPermitted && !more) {
+        val retry = if (yielded) stillPermitted else if (stillPermitted && !more) {
             searchRepairCursors.remove(accountUuid)
             search.findUnindexedProtectedPayloads(accountUuid, 1, "").isNotEmpty()
         } else false

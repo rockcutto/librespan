@@ -30,12 +30,15 @@ public final class ContentPersistenceDiagnostics {
         DB_WRITABLE, DB_READABLE, DB_POST_KEY, DB_CONFIGURE, DB_CREATE, DB_UPGRADE, DB_OPEN,
         DB_TX_BEGIN, DB_TX_BODY, DB_TX_END,
         SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD, SEARCH_REPAIR_TX_BODY, SEARCH_REPAIR_TX_END,
-        MESSAGE_MONITOR_WAIT, MESSAGE_MONITOR_HOLD
+        MESSAGE_MONITOR_WAIT, MESSAGE_MONITOR_HOLD,
+        SEARCH_REPAIR_RUN, SEARCH_REPAIR_DB_ACQUIRE, SEARCH_REPAIR_ELIGIBILITY,
+        SEARCH_REPAIR_TOKEN_INSERT, DB_PRIORITY_WRITE
     }
 
     private static final long SLOW_MS = 1_000;
     private static final long LATE_MS = 500;
     private static final long CRITICAL_MS = 10_000;
+    private static final long HEARTBEAT_GAP_MS = 2_500;
     private static final int MAX_SECTION_CHARS = 96 * 1024;
     private static final int MAX_SAMPLES_PER_TICK = 4;
     private static final int MAX_FRAMES = 7;
@@ -51,7 +54,9 @@ public final class ContentPersistenceDiagnostics {
         REPAIR_SELECTED, REPAIR_WRITTEN, REPAIR_REJECTED, REPAIR_FAILED,
         REPAIR_COMMIT_ADMITTED, REPAIR_COMMIT_OBSERVED_REVOKED,
         INITIAL_DEFERRED, INITIAL_WAKE_FAILED,
-        SQL_REPAIR_TX_BEGIN, SQL_REPAIR_TX_BODY, SQL_REPAIR_TX_END
+        SQL_REPAIR_TX_BEGIN, SQL_REPAIR_TX_BODY, SQL_REPAIR_TX_END,
+        SQL_REPAIR_DB_ACQUIRE, SQL_REPAIR_ELIGIBILITY, SQL_REPAIR_TOKEN_INSERT,
+        REPAIR_PRIORITY_YIELD, REPAIR_PRIORITY_BACKOFF, REPAIR_SLOW_SLICE_BACKOFF
     }
 
     private static final class SearchState {
@@ -87,6 +92,20 @@ public final class ContentPersistenceDiagnostics {
                                          int poolLimit, long foreignKeys, long secureDelete,
                                          long synchronous) {}
 
+    private record DatabaseRuntime(long busyTimeout, long autoCheckpoint, String sqlite, String cipher) {}
+
+    public static void recordDatabaseRuntime(long busyTimeout, long autoCheckpoint, String sqlite, String cipher) {
+        if (!BuildConfig.DEBUG) return;
+        State.databaseRuntime = new DatabaseRuntime(busyTimeout, autoCheckpoint,
+                numericVersion(sqlite), numericVersion(cipher));
+    }
+
+    private static String numericVersion(String value) {
+        if (value == null) return "unknown";
+        final var match = Pattern.compile("^[0-9]{1,3}(?:\\.[0-9]{1,3}){1,3}").matcher(value);
+        return match.find() ? match.group() : "unknown";
+    }
+
     public static void recordDatabaseConfiguration(boolean walRequested, boolean walApi,
             String mode, int poolLimit, long foreignKeys, long secureDelete, long synchronous) {
         if (!BuildConfig.DEBUG) return;
@@ -114,6 +133,13 @@ public final class ContentPersistenceDiagnostics {
                 .append(" foreign_keys=").append(config.foreignKeys)
                 .append(" secure_delete=").append(config.secureDelete)
                 .append(" synchronous=").append(config.synchronous).append('\n');
+        final var runtime = State.databaseRuntime;
+        if (runtime != null) {
+            out.append("SQLCIPHER_RUNTIME scope=on_open_connection_sample")
+                    .append(" busy_timeout_ms=").append(runtime.busyTimeout)
+                    .append(" wal_autocheckpoint_pages=").append(runtime.autoCheckpoint)
+                    .append(" sqlite=").append(runtime.sqlite).append(" cipher=").append(runtime.cipher).append('\n');
+        }
     }
 
     private static void appendSearchReport(StringBuilder out) {
@@ -146,6 +172,15 @@ public final class ContentPersistenceDiagnostics {
         static final AtomicLong sqlTransactions = new AtomicLong();
         static final AtomicReferenceArray<Finished> sqlHistory = new AtomicReferenceArray<>(64);
         static volatile DatabaseConfiguration databaseConfiguration;
+        static volatile DatabaseRuntime databaseRuntime;
+        static volatile Heartbeat heartbeat;
+        static final AtomicLong heartbeatTicks = new AtomicLong();
+        static final AtomicLong heartbeatGapCount = new AtomicLong();
+        static final AtomicReferenceArray<Finished> heartbeatGaps = new AtomicReferenceArray<>(16);
+        static volatile Finished longestAwakeGap;
+        static volatile long maxAwakeGap;
+        static volatile long samplerLastUptime;
+        static volatile long samplerMaxGapUptime;
     }
 
     public static Span begin(Stage stage) {
@@ -163,7 +198,9 @@ public final class ContentPersistenceDiagnostics {
     private static Span begin(Stage stage, Object monitor, long pass, long attempt, Ticket ticket) {
         if (!BuildConfig.DEBUG) return null;
         try {
-            if (Looper.myLooper() == Looper.getMainLooper()) return null;
+            // Only selected SQL writer calls are additionally observed on MAIN. Sampling is on BG.
+            if (Looper.myLooper() == Looper.getMainLooper()
+                    && stage != Stage.DB_PRIORITY_WRITE && stage != Stage.DB_TX_BEGIN) return null;
             final var span = new Span(stage, monitor, pass, attempt, ticket);
             span.slot = register(State.active, span);
             if (span.slot < 0) return null;
@@ -178,6 +215,18 @@ public final class ContentPersistenceDiagnostics {
 
     private static void startSampler() {
         if (!State.samplerStarted.compareAndSet(false, true)) return;
+        // Independent of the stack sampler: no stack reads, SQL, locks, binder or wake lock.
+        // If both workers stop while uptime advances, process suspension/starvation is possible.
+        try {
+            State.heartbeat = readHeartbeat();
+            Executors.newSingleThreadScheduledExecutor(work -> {
+                final var thread = new Thread(work, "content-persistence-heartbeat");
+                thread.setDaemon(true);
+                return thread;
+            }).scheduleWithFixedDelay(ContentPersistenceDiagnostics::heartbeatTick, 1, 1, TimeUnit.SECONDS);
+        } catch (RuntimeException | LinkageError unavailable) {
+            State.drops.incrementAndGet();
+        }
         try {
             Executors.newSingleThreadScheduledExecutor(work -> {
                 final var thread = new Thread(work, "content-persistence-diagnostics");
@@ -187,6 +236,86 @@ public final class ContentPersistenceDiagnostics {
         } catch (RuntimeException | LinkageError unavailable) {
             State.drops.incrementAndGet();
         }
+    }
+
+    private record Heartbeat(long elapsed, long uptime, long processCpu) {}
+    private record RepairProcessState(long elapsed, boolean uiForeground, int importance) {}
+
+    private static long processCpuTime() {
+        try {
+            return android.os.Process.getElapsedCpuTime();
+        } catch (RuntimeException | LinkageError unavailable) {
+            return -1;
+        }
+    }
+
+    private static long cpuDelta(long before, long after) {
+        return before < 0 || after < before ? -1 : after - before;
+    }
+
+    private static Heartbeat readHeartbeat() {
+        return new Heartbeat(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis(), processCpuTime());
+    }
+
+    private static void heartbeatTick() {
+        try {
+            final var previous = State.heartbeat;
+            final var now = readHeartbeat();
+            State.heartbeat = now;
+            State.heartbeatTicks.incrementAndGet();
+            if (previous == null) return;
+            final long elapsed = now.elapsed - previous.elapsed;
+            final long awake = Math.max(0, now.uptime - previous.uptime);
+            if (elapsed < HEARTBEAT_GAP_MS && awake < HEARTBEAT_GAP_MS) return;
+            final long index = State.heartbeatGapCount.getAndIncrement();
+            final var gap = new Finished(index, now.elapsed,
+                    "PROCESS_HEARTBEAT_GAP start_elapsed_ms=" + previous.elapsed
+                            + " end_elapsed_ms=" + now.elapsed + " elapsed_ms=" + elapsed
+                            + " uptime_ms=" + awake + " suspend_est_ms=" + Math.max(0, elapsed - awake)
+                            + " process_cpu_ms=" + cpuDelta(previous.processCpu, now.processCpu));
+            State.heartbeatGaps.set((int) (index % State.heartbeatGaps.length()), gap);
+            if (awake > State.maxAwakeGap) {
+                State.maxAwakeGap = awake;
+                State.longestAwakeGap = gap;
+            }
+        } catch (RuntimeException | LinkageError unavailable) {
+            State.drops.incrementAndGet();
+        }
+    }
+
+    private static RepairProcessState repairProcessState(java.util.function.BooleanSupplier foreground) {
+        try {
+            final var info = new android.app.ActivityManager.RunningAppProcessInfo();
+            android.app.ActivityManager.getMyMemoryState(info);
+            return new RepairProcessState(SystemClock.elapsedRealtime(), foreground.getAsBoolean(), info.importance);
+        } catch (RuntimeException | LinkageError unavailable) {
+            return null;
+        }
+    }
+
+    public static Span beginSearchRepairRun(java.util.function.BooleanSupplier foreground) {
+        if (!BuildConfig.DEBUG) return null;
+        final var span = begin(Stage.SEARCH_REPAIR_RUN);
+        if (span != null) span.repairStart = repairProcessState(foreground);
+        return span;
+    }
+
+    public static void endSearchRepairRun(Span span, java.util.function.BooleanSupplier foreground) {
+        if (span == null) return;
+        try {
+            span.repairEnd = repairProcessState(foreground);
+        } finally {
+            end(span);
+        }
+    }
+
+    public static Span beginSearchInsert(int ordinal, int count) {
+        final var span = begin(Stage.SEARCH_REPAIR_TOKEN_INSERT);
+        if (span != null) {
+            span.tokenOrdinal = ordinal;
+            span.tokenCount = count;
+        }
+        return span;
     }
 
     public static void end(Span span) {
@@ -201,12 +330,19 @@ public final class ContentPersistenceDiagnostics {
         private final long elapsed = SystemClock.elapsedRealtime();
         private final long uptime = SystemClock.uptimeMillis();
         private final long cpu = SystemClock.currentThreadTimeMillis();
+        private final boolean main = Looper.myLooper() == Looper.getMainLooper();
+        private final long processCpu;
+        private final Heartbeat heartbeatAtStart;
         private final Stage stage;
         private final Object monitor;
         private final long pass, attempt;
         private final Ticket ticket;
         private volatile int slot;
         private volatile Sample sample;
+        private volatile Sample firstSample;
+        private volatile int sampleCount;
+        private volatile int tokenOrdinal, tokenCount;
+        private volatile RepairProcessState repairStart, repairEnd;
 
         private Span(Stage stage, Object monitor, long pass, long attempt, Ticket ticket) {
             this.stage = stage;
@@ -214,6 +350,9 @@ public final class ContentPersistenceDiagnostics {
             this.pass = pass != 0 ? pass : parent == null ? 0 : parent.pass;
             this.attempt = attempt != 0 ? attempt : parent == null ? 0 : parent.attempt;
             this.ticket = ticket;
+            final boolean repair = stage == Stage.SEARCH_REPAIR_RUN || stage == Stage.SEARCH_REPAIR_TX_HOLD;
+            this.processCpu = repair ? processCpuTime() : -1;
+            this.heartbeatAtStart = repair ? State.heartbeat : null;
         }
 
         @Override public void close() {
@@ -256,7 +395,7 @@ public final class ContentPersistenceDiagnostics {
             final long uptimeMs = Math.max(0, nowUptime - uptime);
             final var out = new StringBuilder("op=").append(id).append(" stage=").append(stage)
                     .append(" thread=").append(thread).append(" role=").append(role())
-                    .append(" parent=").append(parent == null ? 0 : parent.id)
+                    .append(" main=").append(main).append(" parent=").append(parent == null ? 0 : parent.id)
                     .append(" pass=").append(pass).append(" io=").append(attempt)
                     .append(" start_elapsed_ms=").append(elapsed).append(" start_uptime_ms=").append(uptime)
                     .append(" elapsed_ms=").append(elapsedMs).append(" uptime_ms=").append(uptimeMs)
@@ -265,12 +404,30 @@ public final class ContentPersistenceDiagnostics {
                     .append(" incomplete=").append(incomplete);
             if (ticket != null) ticket.append(out, elapsed, uptime);
             if (monitor != null) out.append(" monitor=").append(Integer.toUnsignedString(System.identityHashCode(monitor)));
+            if (tokenOrdinal > 0) {
+                out.append(" token_ordinal=").append(tokenOrdinal).append(" token_count=").append(tokenCount);
+            }
+            if (processCpu >= 0) {
+                out.append(" process_cpu_ms=").append(cpuDelta(processCpu, processCpuTime()));
+                final var tick = State.heartbeat;
+                if (heartbeatAtStart != null) out.append(" heartbeat_start_elapsed_ms=").append(heartbeatAtStart.elapsed);
+                if (tick != null) out.append(" heartbeat_latest_elapsed_ms=").append(tick.elapsed)
+                        .append(" heartbeat_age_uptime_ms=").append(Math.max(0, nowUptime - tick.uptime));
+            }
+            appendRepairProcessState(out, "start", repairStart);
+            appendRepairProcessState(out, "end", repairEnd);
+            final var first = firstSample;
+            if (first != null) {
+                out.append(" samples=").append(sampleCount).append(" first_sample_elapsed_ms=").append(first.elapsed)
+                        .append(" first_state=").append(first.state).append(" first_site=").append(first.site)
+                        .append(" first_stack=").append(first.stack);
+            }
             final var observed = sample;
             if (observed != null) {
                 out.append(" sample_elapsed_ms=").append(observed.elapsed).append(" state=").append(observed.state)
                         .append(" observed_site=").append(observed.site)
                         .append(" observed_holder_thread=").append(observed.holder);
-                if (observed.site == Site.SQLCIPHER_POOL) {
+                if (observed.site == Site.SQLCIPHER_POOL || observed.site == Site.SQLCIPHER_NATIVE) {
                     // Candidate stages overlap the sample; SQLCipher connection ownership is not proven.
                     out.append(" sql_tx_candidates=").append(observed.sqlCandidates);
                 }
@@ -279,13 +436,23 @@ public final class ContentPersistenceDiagnostics {
             return out.toString();
         }
 
+        private static void appendRepairProcessState(StringBuilder out, String phase, RepairProcessState state) {
+            if (state == null) return;
+            out.append(" process_").append(phase).append("_elapsed_ms=").append(state.elapsed)
+                    .append(" ui_").append(phase).append("_foreground=").append(state.uiForeground)
+                    .append(" process_").append(phase).append("_importance=").append(state.importance);
+        }
+
         private String role() {
+            if (main) return "MAIN_DB_WRITER";
             if (parent != null) return parent.role();
             return switch (stage) {
                 case XMPP_INBOUND, MAM_RESULT -> "XMPP_READER";
                 case MAM_CHECKPOINT -> "DB_WRITER";
-                case SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD, SEARCH_REPAIR_TX_BODY,
-                        SEARCH_REPAIR_TX_END -> "SECURE_SEARCH_REPAIR";
+                case SEARCH_REPAIR_RUN, SEARCH_REPAIR_DB_ACQUIRE, SEARCH_REPAIR_ELIGIBILITY,
+                        SEARCH_REPAIR_TOKEN_INSERT, SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD,
+                        SEARCH_REPAIR_TX_BODY, SEARCH_REPAIR_TX_END -> "SECURE_SEARCH_REPAIR";
+                case DB_PRIORITY_WRITE -> "DB_WRITER";
                 case SERVICE_TIMER, SERVICE_ACCOUNT_STATE, SERVICE_NETWORK_RECOVERY, SERVICE_SM_TIMEOUT,
                         SERVICE_CONNECT_TIMEOUT, SERVICE_VISIBLE_TEXT_RETRY, SERVICE_MUC_PREFLIGHT,
                         SERVICE_OWN_EDIT_RETRY, SERVICE_PUSH_RECONNECT, MAM_DEADLINE, MAM_WRITE_DEADLINE,
@@ -380,7 +547,7 @@ public final class ContentPersistenceDiagnostics {
         }
     }
 
-    private enum Site { JAVA_MONITOR, SQLCIPHER_HELPER, SQLCIPHER_POOL, OTHER }
+    private enum Site { JAVA_MONITOR, SQLCIPHER_HELPER, SQLCIPHER_POOL, SQLCIPHER_NATIVE, OTHER }
 
     private record Sample(long elapsed, Thread.State state, Site site, long holder,
                           String sqlCandidates, String stack) {}
@@ -406,6 +573,11 @@ public final class ContentPersistenceDiagnostics {
 
     private static void sample() {
         try {
+            final long uptime = SystemClock.uptimeMillis();
+            if (State.samplerLastUptime != 0) {
+                State.samplerMaxGapUptime = Math.max(State.samplerMaxGapUptime, uptime - State.samplerLastUptime);
+            }
+            State.samplerLastUptime = uptime;
             pruneCancelledTickets();
             final long now = SystemClock.elapsedRealtime();
             final var spans = snapshot(State.active);
@@ -435,9 +607,12 @@ public final class ContentPersistenceDiagnostics {
                         }
                     }
                 }
-                final String sqlCandidates = site == Site.SQLCIPHER_POOL
+                final String sqlCandidates = site == Site.SQLCIPHER_POOL || site == Site.SQLCIPHER_NATIVE
                         ? sqlTransactionCandidates(spans, span) : "none";
-                span.sample = new Sample(now, state, site, holder, sqlCandidates, symbols(frames));
+                final var observed = new Sample(now, state, site, holder, sqlCandidates, symbols(frames));
+                if (span.firstSample == null) span.firstSample = observed;
+                span.sample = observed;
+                span.sampleCount++;
                 sampled++;
             }
         } catch (RuntimeException | LinkageError unavailable) {
@@ -455,6 +630,8 @@ public final class ContentPersistenceDiagnostics {
         for (final var frame : frames) {
             if ("net.zetetic.database.sqlcipher.SQLiteConnectionPool".equals(frame.getClassName())
                     && frame.getMethodName().equals("waitForConnection")) return Site.SQLCIPHER_POOL;
+            if ("net.zetetic.database.sqlcipher.SQLiteConnection".equals(frame.getClassName())
+                    && frame.getMethodName().startsWith("native")) return Site.SQLCIPHER_NATIVE;
             if ("net.zetetic.database.sqlcipher.SQLiteOpenHelper".equals(frame.getClassName())) {
                 if (frame.getMethodName().equals("getDatabaseLocked")) return Site.SQLCIPHER_HELPER;
                 if (frame.getMethodName().equals("getWritableDatabase")
@@ -508,6 +685,26 @@ public final class ContentPersistenceDiagnostics {
         }
     }
 
+    private static void appendHeartbeatReport(StringBuilder out, long uptime) {
+        final var tick = State.heartbeat;
+        out.append("PROCESS_HEARTBEAT interval_ms=1000 gap_threshold_ms=").append(HEARTBEAT_GAP_MS)
+                .append(" ticks=").append(State.heartbeatTicks.get())
+                .append(" last_elapsed_ms=").append(tick == null ? -1 : tick.elapsed)
+                .append(" current_age_uptime_ms=").append(tick == null ? -1 : Math.max(0, uptime - tick.uptime))
+                .append(" max_awake_gap_ms=").append(State.maxAwakeGap)
+                .append(" sampler_last_uptime_ms=").append(State.samplerLastUptime)
+                .append(" sampler_max_gap_uptime_ms=").append(State.samplerMaxGapUptime)
+                .append(" gaps_overwritten=").append(Math.max(0, State.heartbeatGapCount.get() - State.heartbeatGaps.length()))
+                .append(" freeze_proof=false").append('\n');
+        final var gaps = snapshot(State.heartbeatGaps);
+        gaps.sort(Comparator.comparingLong(Finished::elapsed).reversed());
+        final var worst = State.longestAwakeGap;
+        if (worst != null && gaps.stream().noneMatch(gap -> gap.index == worst.index)) {
+            appendLine(out, worst.line);
+        }
+        for (final var gap : gaps) appendLine(out, gap.line);
+    }
+
     private static String snapshotReport() {
         final long elapsed = SystemClock.elapsedRealtime();
         final long uptime = SystemClock.uptimeMillis();
@@ -519,6 +716,7 @@ public final class ContentPersistenceDiagnostics {
                 .append('\n');
         appendDatabaseConfiguration(out);
         appendSearchReport(out);
+        appendHeartbeatReport(out, uptime);
         pruneCancelledTickets();
         for (final var ticket : snapshot(State.pending)) {
             if (elapsed - ticket.elapsed - ticket.delay < LATE_MS) continue;

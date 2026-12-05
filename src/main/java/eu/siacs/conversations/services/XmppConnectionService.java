@@ -2891,13 +2891,26 @@ public class XmppConnectionService extends Service {
             secureSearchRepairExecutor.schedule(() -> {
                 if (!secureSearchRepairWake.started(SystemClock.elapsedRealtime())) return;
                 SecureSearchRepairWake.Next next = SecureSearchRepairWake.Next.BACKOFF;
+                final var repairTrace = ContentPersistenceDiagnostics.beginSearchRepairRun(this::isUiInForeground);
+                final long started = SystemClock.elapsedRealtime();
                 try {
                     next = runSecureSearchRepairBatch();
+                    // Slow optional work must not immediately start another writer slice.
+                    // This is a cooldown, not a deadline or cancellation of a native call.
+                    if (next != SecureSearchRepairWake.Next.IDLE && SystemClock.elapsedRealtime() - started >= 2_000L) {
+                        ContentPersistenceDiagnostics.searchCount(
+                                ContentPersistenceDiagnostics.SearchStage.REPAIR_SLOW_SLICE_BACKOFF, 1);
+                        next = SecureSearchRepairWake.Next.BACKOFF;
+                    }
                 } catch (final RuntimeException unavailable) {
                     Log.w(Config.LOGTAG, "background secure search repair failed");
                 } finally {
-                    enqueueSecureSearchRepair(secureSearchRepairWake.finished(
-                            next, SystemClock.elapsedRealtime()));
+                    try {
+                        ContentPersistenceDiagnostics.endSearchRepairRun(repairTrace, this::isUiInForeground);
+                    } finally {
+                        enqueueSecureSearchRepair(secureSearchRepairWake.finished(
+                                next, SystemClock.elapsedRealtime()));
+                    }
                 }
             }, delayMs, TimeUnit.MILLISECONDS);
         } catch (final RejectedExecutionException stopped) {
@@ -2925,6 +2938,11 @@ public class XmppConnectionService extends Service {
     }
 
     private SecureSearchRepairWake.Next runSecureSearchRepairBatch() {
+        if (SecureSearchRepairPressure.pending()) {
+            ContentPersistenceDiagnostics.searchCount(
+                    ContentPersistenceDiagnostics.SearchStage.REPAIR_PRIORITY_BACKOFF, 1);
+            return SecureSearchRepairWake.Next.BACKOFF;
+        }
         if (!secureSearchRepairCryptoAvailable()) return SecureSearchRepairWake.Next.IDLE;
         final SecureMessagePayloadCoordinator coordinator;
         synchronized (secureSearchRepairPreparationLock) {
@@ -2947,6 +2965,11 @@ public class XmppConnectionService extends Service {
         final int start = (int) Math.floorMod(cursor, (long) eligibleAccounts.size());
         boolean retry = false;
         for (int offset = 0; offset < eligibleAccounts.size(); ++offset) {
+            if (SecureSearchRepairPressure.pending()) {
+                ContentPersistenceDiagnostics.searchCount(
+                        ContentPersistenceDiagnostics.SearchStage.REPAIR_PRIORITY_BACKOFF, 1);
+                return SecureSearchRepairWake.Next.BACKOFF;
+            }
             if (!secureSearchRepairCryptoAvailable()) return SecureSearchRepairWake.Next.IDLE;
             final Account account = eligibleAccounts.get((start + offset) % eligibleAccounts.size());
             // No crypto-monitor or database calls in the per-token admission supplier.
@@ -2954,8 +2977,10 @@ public class XmppConnectionService extends Service {
             final SecureMessageSearchRepairResult repair;
             synchronized (secureSearchRepairPreparationLock) {
                 if (!admission.getAsBoolean()) continue;
+                // One atomic message per slice. The existing wake state machine retains
+                // durable debt, pacing, account rotation and cooldown ownership.
                 repair = repairCoordinator.repairSearchIndexBatch(
-                        account.getUuid(), 4, admission, secureSearchRepairLock);
+                        account.getUuid(), 1, admission, secureSearchRepairLock);
             }
             if (repair.getSelected() > 0) {
                 Log.d(Config.LOGTAG, "secure search repair selected=" + repair.getSelected()
@@ -2964,6 +2989,7 @@ public class XmppConnectionService extends Service {
             }
             // The final cursor page can be empty even when earlier candidates failed.
             retry |= repair.getRetry() || repair.getFailed() > 0;
+            if (retry && repair.getRepaired() == 0) return SecureSearchRepairWake.Next.BACKOFF;
             if (repair.getMore() || repair.getRepaired() > 0) return SecureSearchRepairWake.Next.CONTINUE;
         }
         return retry ? SecureSearchRepairWake.Next.BACKOFF : SecureSearchRepairWake.Next.IDLE;
@@ -4191,6 +4217,13 @@ public class XmppConnectionService extends Service {
             secureTextSendExecutor.execute(() -> sendMessage(message, resend, delay, forceP2P, holdForMediaTransport));
             return;
         }
+        try (var pressure = SecureSearchRepairPressure.enter()) {
+            sendMessagePrioritized(message, resend, delay, forceP2P, holdForMediaTransport);
+        }
+    }
+
+    private void sendMessagePrioritized(final Message message, final boolean resend,
+            final boolean delay, final boolean forceP2P, final boolean holdForMediaTransport) {
         final Account account = message.getConversation().getAccount();
         if (account.setShowErrorNotification(true)) {
             databaseBackend.updateAccount(account);
@@ -8661,7 +8694,8 @@ public class XmppConnectionService extends Service {
     }
 
     void dispatchMucRecoveryWrite(final Runnable write) {
-        if (!destroyed) mDatabaseWriterExecutor.execute(ContentPersistenceDiagnostics.worker(Stage.MAM_CHECKPOINT, write));
+        if (!destroyed) mDatabaseWriterExecutor.execute(SecureSearchRepairPressure.prioritized(
+                ContentPersistenceDiagnostics.worker(Stage.MAM_CHECKPOINT, write)));
     }
 
     ScheduledFuture<?> scheduleMamRecoveryTask(Runnable task, long delayMillis) {
