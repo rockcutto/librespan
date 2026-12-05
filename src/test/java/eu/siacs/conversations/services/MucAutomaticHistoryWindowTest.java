@@ -190,6 +190,107 @@ public class MucAutomaticHistoryWindowTest {
     }
 
     @Test
+    public void accountUtcFallbackRecoversRetainedHistoryWithoutSkippingDeferredPrefix() throws Exception {
+        final var h = expiredAnchor();
+        final long deviceNow = System.currentTimeMillis();
+        final long serverNow = deviceNow + TimeUnit.DAYS.toMillis(8);
+        h.service.archiveWallTime = () -> deviceNow;
+        h.service.archiveTimeError = true;
+        h.service.accountTimeOffset = TimeUnit.DAYS.toMillis(8);
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(7);
+
+        h.join();
+        assertEquals(java.util.List.of(h.f.room.getJid().getDomain(), h.f.account.getDomain()),
+                h.service.archiveTimeRequests);
+        final long floor = serverNow - eu.siacs.conversations.Config.MAM_MAX_CATCHUP;
+        assertEquals(floor, h.query(0).getStart());
+        assertEquals(serverNow - TimeUnit.DAYS.toMillis(7), h.query(0).getMucRetentionFloor());
+        assertTrue(MamDiagnostics.recoveryReport().contains("source=ACCOUNT_TIME"));
+
+        h.parser.accept(h.envelope(h.id(0), 30, serverNow - 1000));
+        h.finishMessages(0, false, 30, 30);
+        assertEquals("archive-30", h.cursor(1, "after"));
+        assertEquals(floor, h.query(1).getStart());
+        assertNotNull(h.f.room.getMucRecoveryState());
+        h.finish(1, true, null, null);
+        assertTrue(h.service.rows.containsKey("archive-30"));
+        assertNull(h.f.room.getMucRecoveryState());
+        final var deferred = h.f.room.getMucDeferredHistory().get(0);
+        assertEquals(serverNow - TimeUnit.DAYS.toMillis(7), deferred.start());
+        assertEquals(floor, deferred.end());
+    }
+
+    @Test
+    public void accountUtcFallbackDoesNotAdmitExpiredResults() throws Exception {
+        final var h = expiredAnchor();
+        final long now = System.currentTimeMillis();
+        h.service.archiveWallTime = () -> now;
+        h.service.archiveTimeError = true;
+        h.service.accountTimeOffset = 0L;
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(2);
+        h.join();
+        final long floor = h.query(0).getMucRetentionFloor();
+        assertEquals(now - TimeUnit.DAYS.toMillis(2), floor);
+        h.parser.accept(h.envelope(h.id(0), 30, floor - 1));
+        h.finishMessages(0, true, 30, 30);
+        assertTrue(h.service.rows.isEmpty());
+        assertNotNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void accountUtcFallbackAllowsManualPagingButNotAnUnverifiedClearBoundary() throws Exception {
+        final var h = expiredAnchor();
+        final long now = System.currentTimeMillis();
+        h.service.archiveWallTime = () -> now;
+        h.service.archiveTimeError = true;
+        h.service.accountTimeOffset = 0L;
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(7);
+        h.join();
+        h.finish(0, true, null, null);
+
+        final var archive = h.service.getMessageArchiveService();
+        final var manual = archive.queryHistoryPage(h.f.room, now - 1000, false, null);
+        assertNotNull(manual);
+        h.drain();
+        assertEquals(2, h.service.mamRequests.size());
+        assertEquals(now - TimeUnit.DAYS.toMillis(7), manual.getStart());
+        assertEquals(2, h.service.archiveTimeRequests.size());
+        assertEquals(now - TimeUnit.DAYS.toMillis(7),
+                archive.mucExpiryFloor(h.f.room, now - TimeUnit.DAYS.toMillis(6)));
+
+        final var boundary = new java.util.concurrent.atomic.AtomicLong(-1);
+        archive.requestMucClearBoundary(h.f.room, boundary::set);
+        assertEquals(0, boundary.get());
+        assertEquals(h.f.room.getJid().getDomain(), h.service.archiveTimeRequests.get(2));
+        assertEquals(3, h.service.archiveTimeRequests.size());
+    }
+
+    @Test
+    public void accountUtcFallbackRejectsAnUnverifiedSender() throws Exception {
+        final var h = expiredAnchor();
+        final var before = h.f.room.getMucRecoveryState().encoded();
+        h.service.archiveTimeError = true;
+        h.service.accountTimeOffset = 0L;
+        h.service.accountTimeSender = eu.siacs.conversations.xmpp.Jid.of("other.example");
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(7);
+        h.join();
+        assertTrue(h.service.mamRequests.isEmpty());
+        assertEquals(before, h.f.room.getMucRecoveryState().encoded());
+    }
+
+    @Test
+    public void directArchiveUtcRemainsPreferred() throws Exception {
+        final var h = expiredAnchor();
+        final long now = System.currentTimeMillis();
+        h.service.archiveWallTime = () -> now;
+        h.service.accountTimeOffset = TimeUnit.DAYS.toMillis(8);
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(7);
+        h.join();
+        assertEquals(java.util.List.of(h.f.room.getJid().getDomain()), h.service.archiveTimeRequests);
+        assertEquals(now - TimeUnit.DAYS.toMillis(7), h.query(0).getMucRetentionFloor());
+    }
+
+    @Test
     public void noUtcWithRetentionLeavesEvenACursorOwnedRangeUnmodified() throws Exception {
         final var h = new MamTestHarness();
         final var previous = h.f.room.getMucRecoveryState();

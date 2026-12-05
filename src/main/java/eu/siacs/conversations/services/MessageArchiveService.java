@@ -75,19 +75,32 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     private ArchiveClock cachedArchiveClock(Conversation room) {
+        return cachedArchiveClock(room, room.getJid().getDomain());
+    }
+
+    private ArchiveClock cachedArchiveClock(Conversation room, Jid service) {
         final var connection = room.getAccount().getXmppConnection();
         if (connection == null) return null;
         synchronized (archiveClocks) {
             final var services = archiveClocks.get(connection);
-            final var sample = services == null ? null : services.get(room.getJid().getDomain());
+            final var sample = services == null ? null : services.get(service);
             if (sample == null || connection.getConnectionAttemptGeneration() != sample.generation()
                     || SystemClock.elapsedRealtime() - sample.elapsed() > ARCHIVE_CLOCK_TTL_MS) return null;
             return sample;
         }
     }
 
-    private boolean hasTrustedArchiveClock(Conversation room) {
+    // Retention uses UTC, not an assertion about the ordering of a remote archive.
+    // Keep samples keyed by their actual responder; never cache home UTC as room UTC.
+    private ArchiveClock cachedPolicyClock(Conversation room) {
         final var clock = cachedArchiveClock(room);
+        if (clock != null && clock.utc() != 0) return clock;
+        return mXmppConnectionService.getAutomaticMessageDeletionSeconds() > 0
+                ? cachedArchiveClock(room, room.getAccount().getDomain()) : clock;
+    }
+
+    private boolean hasTrustedPolicyClock(Conversation room) {
+        final var clock = cachedPolicyClock(room);
         return clock != null && clock.utc() != 0;
     }
 
@@ -100,18 +113,18 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         boolean known() { return floor >= 0; }
     }
 
-    private long verifiedArchiveNow(Conversation room) {
-        final var clock = cachedArchiveClock(room);
+    private long verifiedPolicyNow(Conversation room) {
+        final var clock = cachedPolicyClock(room);
         return clock == null ? 0 : clock.now(SystemClock.elapsedRealtime());
     }
 
     public long verifiedMucRetentionFloor(Conversation room) {
         return MucRetention.from(mXmppConnectionService.getAutomaticMessageDeletionSeconds(),
-                verifiedArchiveNow(room)).floor();
+                verifiedPolicyNow(room)).floor();
     }
 
     long mucExpiryFloor(Conversation room, long legacyCutoff) {
-        final var clock = lastVerifiedArchiveClock(room);
+        final var clock = lastVerifiedPolicyClock(room);
         final long serverCutoff = MucRetention.from(mXmppConnectionService.getAutomaticMessageDeletionSeconds(),
                 clock == null ? 0 : clock.now(SystemClock.elapsedRealtime())).floor();
         // Existing live rows can have device timestamps with no durable provenance.
@@ -119,23 +132,29 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         return Math.min(serverCutoff, legacyCutoff);
     }
 
-    private ArchiveClock lastVerifiedArchiveClock(Conversation room) {
+    private ArchiveClock lastVerifiedPolicyClock(Conversation room) {
+        final var current = cachedPolicyClock(room);
+        if (current != null && current.utc() != 0) return current;
+        final boolean retention = mXmppConnectionService.getAutomaticMessageDeletionSeconds() > 0;
         synchronized (archiveClocks) {
             final var services = verifiedArchiveClocks.get(room.getAccount());
-            return services == null ? null : services.get(room.getJid().getDomain());
+            if (services == null) return null;
+            final var archive = services.get(room.getJid().getDomain());
+            return archive != null || !retention ? archive
+                    : services.get(room.getAccount().getDomain());
         }
     }
 
     long currentUnresolvedFloor(Conversation room) {
-        final long now = lastVerifiedArchiveNow(room);
+        final long now = lastVerifiedPolicyNow(room);
         final long retention = MucRetention.from(mXmppConnectionService.getAutomaticMessageDeletionSeconds(), now).floor();
         // Keep unresolved rows eligible for the indicator until a time policy can be evaluated.
         return Math.max(Math.max(room.getLastClearHistory().getTimestamp(), retention),
                 now == 0 ? 0 : mucAutomaticCutoff(now));
     }
 
-    private long lastVerifiedArchiveNow(Conversation room) {
-        final var clock = lastVerifiedArchiveClock(room);
+    private long lastVerifiedPolicyNow(Conversation room) {
+        final var clock = lastVerifiedPolicyClock(room);
         return clock == null ? 0 : clock.now(SystemClock.elapsedRealtime());
     }
 
@@ -144,7 +163,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final var state = room.getMucManualPageState();
         if (state.encoded() == null) return room.hasMessagesLeftOnServer();
         final long seconds = mXmppConnectionService.getAutomaticMessageDeletionSeconds();
-        final var retention = MucRetention.from(seconds, lastVerifiedArchiveNow(room));
+        final var retention = MucRetention.from(seconds, lastVerifiedPolicyNow(room));
         final var saved = room.readMucManualPage(state, Version.get(room.getAccount(), room).namespace, seconds);
         // A changed scope must be allowed to start manual paging again.
         return saved == null || !saved.exhausted() || !retention.known()
@@ -161,19 +180,50 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         resolveArchiveClock(room, true, clock -> callback.accept(clock.utc() == 0 ? 0 : clock.utc() + 1));
     }
 
-    private void resolveArchiveClock(Conversation room, Consumer<ArchiveClock> callback) {
-        resolveArchiveClock(room, false, callback);
+    private void resolvePolicyClock(Conversation room, Consumer<ArchiveClock> callback) {
+        final var account = room.getAccount();
+        final var connection = account.getXmppConnection();
+        final long generation = connection == null ? -1 : connection.getConnectionAttemptGeneration();
+        final var archive = room.getJid().getDomain();
+        final var home = account.getDomain();
+        resolveArchiveClock(room, false, archive, clock -> {
+            if (clock.utc() != 0 || mXmppConnectionService.getAutomaticMessageDeletionSeconds() <= 0
+                    || home.equals(archive) || connection == null || room.hasUnresolvedMucClear()
+                    || room.getAccount() != account || account.getXmppConnection() != connection
+                    || connection.getConnectionAttemptGeneration() != generation
+                    || clock.generation() != generation) {
+                callback.accept(clock);
+                return;
+            }
+            // Some MUC components implement MAM but not Entity Time. The authenticated
+            // account server can supply policy UTC, without supplying archive coverage.
+            // Neither this fallback nor its cache can satisfy requestMucClearBoundary.
+            resolveArchiveClock(room, false, home, homeClock -> {
+                if (room.getAccount() != account || account.getXmppConnection() != connection
+                        || connection.getConnectionAttemptGeneration() != generation
+                        || homeClock.generation() != generation) {
+                    callback.accept(new ArchiveClock(0, 0, generation, "OWNER_CHANGED"));
+                    return;
+                }
+                callback.accept(new ArchiveClock(homeClock.utc(), homeClock.elapsed(), generation,
+                        homeClock.utc() == 0 ? "ACCOUNT_TIME_" + homeClock.source() : "ACCOUNT_TIME"));
+            });
+        });
     }
 
     private void resolveArchiveClock(Conversation room, boolean fresh, Consumer<ArchiveClock> callback) {
-        final var cached = fresh ? null : cachedArchiveClock(room);
+        resolveArchiveClock(room, fresh, room.getJid().getDomain(), callback);
+    }
+
+    private void resolveArchiveClock(Conversation room, boolean fresh, Jid service,
+            Consumer<ArchiveClock> callback) {
+        final var cached = fresh ? null : cachedArchiveClock(room, service);
         if (cached != null) {
             callback.accept(cached);
             return;
         }
         final var account = room.getAccount();
         final var connection = account.getXmppConnection();
-        final var service = room.getJid().getDomain();
         if (connection == null) {
             callback.accept(new ArchiveClock(0, 0, 0, "NO_TRANSPORT"));
             return;
@@ -505,7 +555,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final long membership = options.getJoinAttempt().getMembershipGeneration();
         final long transport = connection.getConnectionAttemptGeneration();
         final long privacy = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
-        resolveArchiveClock(room, clock -> {
+        resolvePolicyClock(room, clock -> {
             final var current = marker.isReconnectGap() ? room.getMucReconnectGap() : room.getMucRecoveryState();
             if (mXmppConnectionService.isShuttingDown() || room.getAccount() != account
                     || account.getXmppConnection() != connection || connection.getConnectionAttemptGeneration() != transport
@@ -522,7 +572,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     }
 
     boolean canRecoverOlderRange(Conversation room, MucRecoveryState marker) {
-        if (hasTrustedArchiveClock(room)) return true;
+        if (hasTrustedPolicyClock(room)) return true;
         if (mXmppConnectionService.getAutomaticMessageDeletionSeconds() > 0) return false;
         final long floor = marker.lastClear().getTimestamp();
         final String namespace = Version.get(room.getAccount(), room).namespace;
@@ -1023,7 +1073,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         if (seconds == 0) {
             applyMucRetention(query, MucRetention.from(0, 0), ready);
         } else {
-            resolveArchiveClock(query.conversation, clock -> mXmppConnectionService.dispatchMucJoinCatchup(
+            resolvePolicyClock(query.conversation, clock -> mXmppConnectionService.dispatchMucJoinCatchup(
                     () -> applyMucRetention(query, MucRetention.from(seconds,
                             clock.now(SystemClock.elapsedRealtime())), ready)));
         }

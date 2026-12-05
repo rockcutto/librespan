@@ -487,8 +487,12 @@ public class MucJoinReliabilityTest {
             return true;
         }
         Long archiveTimeOffset = 0L;
+        Long accountTimeOffset;
+        boolean archiveTimeError;
         java.util.function.LongSupplier archiveWallTime = System::currentTimeMillis;
         Jid archiveTimeSender;
+        Jid accountTimeSender;
+        final List<Jid> archiveTimeRequests = new ArrayList<>();
 
         @Override void sendMamArchiveTimeIq(Account account, Iq iq, Consumer<Iq> callback, long seconds) {
             sendIqPacket(account, iq, callback, seconds);
@@ -496,13 +500,20 @@ public class MucJoinReliabilityTest {
 
         @Override public void sendIqPacket(Account account, Iq iq, Consumer<Iq> callback, Long timeout) {
             if (iq.hasChild("time", MessageArchiveService.ENTITY_TIME)) {
-                if (archiveTimeOffset == null) {
+                archiveTimeRequests.add(iq.getTo());
+                final boolean home = account.getDomain().equals(iq.getTo())
+                        && !room.getJid().getDomain().equals(iq.getTo());
+                final Long offset = home ? accountTimeOffset : archiveTimeOffset;
+                final Jid sender = home ? accountTimeSender : archiveTimeSender;
+                if (!home && archiveTimeError) {
+                    callback.accept(new Iq(Iq.Type.ERROR));
+                } else if (offset == null) {
                     callback.accept(Iq.TIMEOUT);
                 } else {
                     final var response = new Iq(Iq.Type.RESULT);
-                    response.setFrom(archiveTimeSender == null ? iq.getTo() : archiveTimeSender);
+                    response.setFrom(sender == null ? iq.getTo() : sender);
                     response.addChild("time", MessageArchiveService.ENTITY_TIME).addChild("utc")
-                            .setContent(java.time.Instant.ofEpochMilli(archiveWallTime.getAsLong() + archiveTimeOffset).toString());
+                            .setContent(java.time.Instant.ofEpochMilli(archiveWallTime.getAsLong() + offset).toString());
                     callback.accept(response);
                 }
                 return;
