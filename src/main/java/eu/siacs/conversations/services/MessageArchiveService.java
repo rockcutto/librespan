@@ -447,7 +447,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     private static final long RECOVERY_IDLE_MS =
             java.util.concurrent.TimeUnit.SECONDS.toMillis(Config.CONNECT_DISCO_TIMEOUT);
     private static final long RECOVERY_NETWORK_MAX_MS = 90_000;
-    private static final long RECOVERY_LOCAL_MAX_MS = 120_000;
+    private static final long RECOVERY_LOCAL_STALL_MS = 120_000;
     private static final int RECOVERY_RETRY_LIMIT = 2;
     private static final int GAP_CURSOR_LOOKUP_MAX_PAGES = 8;
 
@@ -1195,19 +1195,18 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     query.diagnosticReason = MamDiagnostics.Reason.TIMEOUT;
                     finishTerminalQuery(query, false);
                 } else if (p.getType() == Iq.Type.RESULT && fin != null) {
-                    final boolean running;
-                    synchronized (this.queries) {
-                        running = this.queries.contains(query);
-                    }
-                    if (running) {
-                        processFin(query, fin);
-                    } else {
-                        query.diagnostics.event(MamDiagnostics.Event.STALE);
-                        if (!query.identityRepair) {
-                            Log.d(Config.LOGTAG, account.getJid().asBareJid()
-                                    + ": ignoring MAM iq result because query had been killed");
+                    XmppConnection.afterPendingScsWrites(() -> {
+                        if (mXmppConnectionService.isShuttingDown()) return;
+                        if (isQueryActive(query)) {
+                            processFin(query, fin);
+                        } else {
+                            query.diagnostics.event(MamDiagnostics.Event.STALE);
+                            if (!query.identityRepair) {
+                                Log.d(Config.LOGTAG, account.getJid().asBareJid()
+                                        + ": ignoring MAM iq result because query had been killed");
+                            }
                         }
-                    }
+                    });
                 } else if (p.getType() == Iq.Type.RESULT && query.isLegacy()) {
                     // A recovery page already owns its deadline, including legacy fin.
                     if (query.recovery != null) {
@@ -1362,8 +1361,9 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         final MamRecoveryActivity.Deadline deadline;
         synchronized (page) {
             if (page.recoveryFin.get()) return;
-            deadline = page.recoveryActivity.deadline(SystemClock.elapsedRealtime(),
-                    RECOVERY_IDLE_MS, RECOVERY_NETWORK_MAX_MS, RECOVERY_LOCAL_MAX_MS);
+            deadline = page.recoveryActivity.deadline(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis(),
+                    page.recovery.connection.getLastScsInboundProgressUptime(),
+                    RECOVERY_IDLE_MS, RECOVERY_NETWORK_MAX_MS, RECOVERY_LOCAL_STALL_MS);
             if (transportEnded || deadline.remainingMillis() <= 0) {
                 if (!page.recoveryFin.compareAndSet(false, true)) return;
             }
@@ -3123,7 +3123,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             synchronized (this) {
                 if (recoveryFin.get()) return null;
                 final var result = persistence.beginResult();
-                if (result != null) recoveryActivity.start(SystemClock.elapsedRealtime());
+                if (result != null) recoveryActivity.start(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis());
                 return result;
             }
         }
@@ -3135,7 +3135,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         public void recoveryResultFinished() {
             if (recovery == null) return;
             synchronized (this) {
-                recoveryActivity.end(SystemClock.elapsedRealtime());
+                recoveryActivity.end(SystemClock.elapsedRealtime(), SystemClock.uptimeMillis());
             }
         }
 

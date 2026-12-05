@@ -49,6 +49,11 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     private val mediaCoordinator = SecureMessageMediaCoordinator(store)
 
+    internal fun <T> withPublicationKeyScope(accountUuid: String, work: () -> T): T {
+        val runtime = store as? RuntimeSecureContentStore
+        return if (runtime == null) work() else runtime.withPublicationKeyScope(accountUuid, work)
+    }
+
     @Synchronized
     override fun beginWrite(context: SecureMessagePayloadContext): SecureMessagePayloadWriteSession =
         beginWriteInternal(
@@ -96,7 +101,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     override fun beginProtectedTextWrite(
         context: SecureMessagePayloadContext,
-    ): SecureMessagePayloadWriteSession = coordinatorMonitor(this) {
+    ): SecureMessagePayloadWriteSession {
         require(databaseBackend.isTextMessageForAccount(context.accountUuid, context.messageUuid)) {
             "Secure protected text payload requires an account-owned text message"
         }
@@ -114,7 +119,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         check((mode == SecureMessagePayloadMode.PENDING) == (previous == null)) {
             "Secure protected text classification conflicts with its relation"
         }
-        beginWriteInternal(
+        return beginWriteInternal(
             context,
             outgoingTextModeTracked = true,
             previousReference = previous,
@@ -151,7 +156,6 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         )
     }
 
-    @Synchronized
     internal fun recoverIncomingEdit(context: SecureMessagePayloadContext) {
         for (journal in databaseBackend.getSecureMessagePayloadPublications(context.accountUuid, context.messageUuid)) {
             if (journal.publicationId.startsWith("incoming-muc/")) completePublicationRecovery(journal)
@@ -183,9 +187,9 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     private fun privacyGeneration() = SecureContentCryptoSessionRuntimeV1.presentationGeneration()
 
-    private fun requireEditAccess(generation: Long) {
+    private fun requirePublicationAccess(generation: Long) {
         if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
-            throw IOException("Protected edit access was revoked")
+            throw IOException("Protected content access was revoked")
         }
     }
 
@@ -207,7 +211,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
 
     internal fun beginOwnRevision(base: OwnEditOpening.Base): SecureMessagePayloadWriteSession {
         requireLocalWorker()
-        requireEditAccess(base.generation())
+        requirePublicationAccess(base.generation())
         val prev = base.previous()
         return beginWriteInternal(SecureMessagePayloadContext(prev.accountUuid, prev.messageUuid),
             true, prev, generation = base.generation()) { publication ->
@@ -282,7 +286,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         room: Conversation, ref: SecureMessagePayloadReference, generation: Long, pendingOnly: Boolean,
     ): String? {
         requireLocalWorker()
-        requireEditAccess(generation)
+        requirePublicationAccess(generation)
         val author = OwnEditOpening.authorKey(room.account)
         val bare = room.jid.asBareJid().toString()
         val wire = if (pendingOnly) databaseBackend.pendingLocalEditWireId(ref, room.uuid, bare, author)
@@ -294,7 +298,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 val count = session.openPlaintextInputStream().use { input ->
                     var read = 0
                     while (read < bytes.size) {
-                        requireEditAccess(generation)
+                        requirePublicationAccess(generation)
                         val next = input.read(bytes, read, bytes.size - read)
                         if (next < 0) break
                         if (next == 0) throw IOException("Protected edit read did not progress")
@@ -307,7 +311,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 if (verified.accountUuid != ref.accountUuid || verified.messageUuid != ref.messageUuid ||
                     verified.contentId != ref.contentId || verified.namespace != ref.namespace ||
                     verified.state != SecureContentState.COMMITTED) return null
-                requireEditAccess(generation)
+                requirePublicationAccess(generation)
                 StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
                     .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes, 0, count)).toString()
             } finally {
@@ -322,7 +326,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                               generation: Long, submit: java.util.function.BooleanSupplier): Boolean {
         requireLocalWorker()
         val ready = synchronized(editFinalizationLock) {
-            requireEditAccess(generation)
+            requirePublicationAccess(generation)
             prepareOwnTransmission(room, ref, packet)
         }
         return ready && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation) &&
@@ -425,12 +429,12 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         val storeWriter: SecureContentWriteSession
         try {
             if (publication.hasEditIntent) {
-                requireEditAccess(generation)
+                requirePublicationAccess(generation)
                 val prepared = prepareLocal?.invoke(publication)
                     ?: databaseBackend.prepareFirstArchivedEdit(publication, requireNotNull(edit))
                 if (!prepared) throw IOException("Unable to persist secure edit evidence")
             }
-            if (publication.hasEditIntent) requireEditAccess(generation)
+            requirePublicationAccess(generation)
             if (incomingAcceptance != null && !databaseBackend.createSecureMessagePayloadPublication(publication)) {
                 throw IOException("Unable to prepare incoming correction")
             }
@@ -487,9 +491,8 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     override fun openProtectedTextPayload(
         context: SecureMessagePayloadContext,
     ): SecureMessagePayloadReadSession =
-        coordinatorMonitor(this) { openProtectedTextPayloadInternal(context, scopedStore = null) }
+        openProtectedTextPayloadInternal(context, scopedStore = null)
 
-    @Synchronized
     internal fun beginProtectedTextReadPlan(
         accountUuid: String,
         messageUuids: Collection<String>,
@@ -632,14 +635,14 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             private var closed = false
 
             override fun referenceFor(messageUuid: String): SecureMessagePayloadReference? =
-                synchronized(this@DatabaseSecureMessagePayloadCoordinator) {
+                synchronized(this) {
                     if (closed) null else referencesByMessage[messageUuid]
                 }
 
             override fun open(
                 context: SecureMessagePayloadContext,
             ): SecureMessagePayloadReadSession =
-                coordinatorMonitor(this@DatabaseSecureMessagePayloadCoordinator) {
+                synchronized(this) {
                     check(!closed) { "Secure message payload read plan is closed" }
                     if (context.accountUuid != accountUuid) {
                         throw IOException("Secure protected text payload is unavailable")
@@ -651,7 +654,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 }
 
             override fun close() {
-                synchronized(this@DatabaseSecureMessagePayloadCoordinator) {
+                synchronized(this) {
                     if (!closed) {
                         scopedStore?.close()
                         referencesByMessage.clear()
@@ -678,7 +681,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
     }
 
     override fun open(reference: SecureMessagePayloadReference): SecureContentReadSession =
-        coordinatorMonitor(this) { openReferenceInternal(reference, scopedStore = null) }
+        openReferenceInternal(reference, scopedStore = null)
 
     private fun openReferenceInternal(
         reference: SecureMessagePayloadReference,
@@ -746,7 +749,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         accountUuid: String,
         messageUuid: String,
     ): SecureMessagePayloadReadSession =
-        coordinatorMonitor(this) { openInternal(accountUuid, messageUuid, scopedStore = null) }
+        openInternal(accountUuid, messageUuid, scopedStore = null)
 
     private fun openInternal(
         accountUuid: String,
@@ -878,11 +881,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         return repaired
     }
 
-    /**
-     * Runs under the same monitor as publication recovery and retirement. A journal stays
-     * authoritative until the original object has been verified or its absence proved.
-     */
-    @Synchronized
+    /** The repository holds the message publication lock while resolving this journal. */
     internal fun recoverMamOriginal(
         replay: Message,
         journal: SecureMessagePayloadPublicationRecord,
@@ -1117,7 +1116,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             discardIncomingCandidate(publication)
             return
         }
-        if (publication.hasEditIntent) requireEditAccess(generation)
+        if (publication.hasEditIntent) requirePublicationAccess(generation)
         check(
             databaseBackend.hasMessageForAccount(
                 publication.accountUuid,
@@ -1165,7 +1164,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     verifyCommittedText(old)
                 }
                 verifyCommittedText(objectSnapshot)
-                requireEditAccess(generation)
+                requirePublicationAccess(generation)
                 databaseBackend.acceptCommittedEdit(publication.publicationId, newReference) {
                     SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
                 }
@@ -1187,7 +1186,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                 ),
             )
         }
-        if (publication.hasEditIntent) requireEditAccess(generation)
+        if (publication.hasEditIntent) requirePublicationAccess(generation)
         val deferred = shouldDeferInitialSearchIndex(publication, trackedText = true) &&
             databaseBackend.getSecureMessagePayloadMode(publication.accountUuid, publication.messageUuid)
                 .let { it == SecureMessagePayloadMode.PENDING || it == SecureMessagePayloadMode.PROTECTED } &&
@@ -1667,18 +1666,18 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             check(!terminal) { "Secure message payload writer is terminal" }
             if (publication.hasEditIntent) {
                 check(Looper.myLooper() != Looper.getMainLooper()) { "Edit publication requires a worker" }
-                requireEditAccess(generation)
+                requirePublicationAccess(generation)
             }
             val stream = storeWriter.openPlaintextOutputStream()
             if (!publication.hasEditIntent) return stream
             return object : java.io.FilterOutputStream(stream) {
                 override fun write(value: Int) {
-                    requireEditAccess(generation)
+                    requirePublicationAccess(generation)
                     out.write(value)
                 }
 
                 override fun write(bytes: ByteArray, offset: Int, length: Int) {
-                    requireEditAccess(generation)
+                    requirePublicationAccess(generation)
                     out.write(bytes, offset, length)
                 }
             }
@@ -1698,13 +1697,14 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             if (publication.hasEditIntent) {
                 check(Looper.myLooper() != Looper.getMainLooper()) { "Edit publication requires a worker" }
             }
+            requirePublicationAccess(generation)
             val untypedTransaction = if (publication.hasEditIntent) null else
                 persistenceStage(Stage.SCS_PREPARE_COMMIT) { storeWriter.finishAndBeginCommit() }
             var transaction = untypedTransaction
             var storeCommitted = false
             var accepted = false
             try {
-                if (publication.hasEditIntent) requireEditAccess(generation)
+                requirePublicationAccess(generation)
                 val activeTransaction = untypedTransaction ?:
                     persistenceStage(Stage.SCS_PREPARE_COMMIT) { storeWriter.finishAndBeginCommit() }
                 transaction = activeTransaction
@@ -1729,6 +1729,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
                     terminal = true
                     return reference
                 }
+                requirePublicationAccess(generation)
                 val linked = if (incomingAcceptance != null) {
                     incomingAcceptance.invoke(reference)
                 } else if (previousReference == null) {

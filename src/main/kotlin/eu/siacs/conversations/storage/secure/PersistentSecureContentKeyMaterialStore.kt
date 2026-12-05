@@ -32,9 +32,9 @@ import java.security.SecureRandom
  * SharedPreferences contains only opaque protected envelopes and non-secret lifecycle facts. It is
  * never used as Tink's default keyset storage and exposes no keys or records through this API.
  */
-class PersistentSecureContentKeyMaterialStore private constructor(
+class PersistentSecureContentKeyMaterialStore internal constructor(
     context: Context,
-    private val rootAead: AndroidKeystoreSecureContentRootAead,
+    private val rootAead: Aead,
 ) : SecureContentKeyMaterialStore {
     constructor(context: Context) : this(
         context = context,
@@ -46,6 +46,22 @@ class PersistentSecureContentKeyMaterialStore private constructor(
     )
     private val migrationJournalAead = ActivationJournalAeadV1()
     private val migrationRandom = SecureRandom()
+    private val publicationKeyScope = ThreadLocal<PublicationKeyScope>()
+
+    private data class PublicationKeyScope(val accountUuid: String, var key: ScsAccountKey? = null)
+
+    /** Reuse the authenticated account envelope only for this synchronous publication. */
+    internal fun <T> withPublicationKeyScope(accountUuid: String, work: () -> T): T {
+        val previous = publicationKeyScope.get()
+        if (previous?.accountUuid == accountUuid) return work()
+        publicationKeyScope.set(PublicationKeyScope(accountUuid))
+        return try {
+            work()
+        } finally {
+            publicationKeyScope.get()?.key = null
+            if (previous == null) publicationKeyScope.remove() else publicationKeyScope.set(previous)
+        }
+    }
     @Volatile
     private var accountMigrationDiagnosticCode: String? = null
 
@@ -105,7 +121,6 @@ class PersistentSecureContentKeyMaterialStore private constructor(
         StreamingAeadConfig.register()
     }
 
-    @Synchronized
     override fun beginWrite(
         context: SecureContentCryptoContext,
     ): SecureContentKeyMaterialResult<SecureContentKeyMaterialWriteSession> {
@@ -127,7 +142,7 @@ class PersistentSecureContentKeyMaterialStore private constructor(
         }
 
         return try {
-            val accountAead = accountAead(context.accountUuid, createIfMissing = true)
+            val account = resolveScsAccountKey(context.accountUuid, createIfMissing = true)
                 ?: return SecureContentKeyMaterialResult.Failure(
                     SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
                 )
@@ -136,10 +151,16 @@ class PersistentSecureContentKeyMaterialStore private constructor(
             )
             val protectedEnvelope = TinkProtoKeysetFormat.serializeEncryptedKeyset(
                 contentKeyset,
-                accountAead,
+                account.aead,
                 SecureContentAssociatedData.forContext(context),
             )
-            if (!writeRecord(recordKey, STATE_CANDIDATE, protectedEnvelope)) {
+            val written = synchronized(this) {
+                !hierarchyTransitionBlocksWrites() &&
+                    !preferences.contains(stateKey(recordKey)) &&
+                    scsAccountSnapshot(context.accountUuid) == account.snapshot &&
+                    writeRecord(recordKey, STATE_CANDIDATE, protectedEnvelope)
+            }
+            if (!written) {
                 return SecureContentKeyMaterialResult.Failure(
                     SecureContentKeyMaterialFailure.PREPARATION_FAILED,
                 )
@@ -159,32 +180,19 @@ class PersistentSecureContentKeyMaterialStore private constructor(
         }
     }
 
-    @Synchronized
     override fun resolveForRead(
         context: SecureContentCryptoContext,
     ): SecureContentKeyMaterialResult<SecureContentKeyMaterialHandle> =
-        resolveForReadInternal(context, accountAeadOverride = null)
+        resolveForReadInternal(context, scopedAccount = null)
 
     /**
      * Creates one bounded read scope. The account AEAD is unwrapped at most once and the primitive
      * remains reachable only through this scope until [ContentReadScope.close].
      */
-    @Synchronized
     internal fun beginReadScope(accountUuid: String): ContentReadScope {
-        val operationEpoch =
-            try {
-                cryptoEpochForOperation()
-            } catch (_: Exception) {
-                null
-            }
-        val accountAead =
-            try {
-                accountAead(accountUuid, createIfMissing = false)
-            } catch (_: Exception) {
-                null
-            }
+        val accountKey = runCatching { resolveScsAccountKey(accountUuid, createIfMissing = false) }.getOrNull()
         SecureColdStartPerfTrace.increment("content_key_account_aead_resolves", 1)
-        return ContentReadScope(accountUuid, accountAead, operationEpoch)
+        return ContentReadScope(accountUuid, accountKey)
     }
 
     internal fun cryptoEpochForOperation(): Long? =
@@ -208,10 +216,9 @@ class PersistentSecureContentKeyMaterialStore private constructor(
             AccountHierarchyAuthority.CORRUPT -> false
         }
 
-    @Synchronized
     private fun resolveForReadInternal(
         context: SecureContentCryptoContext,
-        accountAeadOverride: Aead?,
+        scopedAccount: ScsAccountKey?,
     ): SecureContentKeyMaterialResult<SecureContentKeyMaterialHandle> {
         if (context.cryptoVersion != CRYPTO_VERSION) {
             return SecureContentKeyMaterialResult.Failure(
@@ -220,20 +227,41 @@ class PersistentSecureContentKeyMaterialStore private constructor(
         }
 
         val recordKey = contentRecordKey(context)
-        return when (preferences.getString(stateKey(recordKey), null)) {
-            STATE_INVALIDATED -> SecureContentKeyMaterialResult.Failure(
-                SecureContentKeyMaterialFailure.MATERIAL_INVALIDATED,
+        val (state, envelope) = synchronized(this) {
+            preferences.getString(stateKey(recordKey), null) to preferences.getString(payloadKey(recordKey), null)
+        }
+        val failure = when (state) {
+            STATE_INVALIDATED -> SecureContentKeyMaterialFailure.MATERIAL_INVALIDATED
+            STATE_CANDIDATE, STATE_READY_TO_COMMIT, STATE_FAILED, STATE_ABORTED ->
+                SecureContentKeyMaterialFailure.RECOVERY_IN_DOUBT
+            STATE_ACTIVE -> null
+            else -> SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE
+        }
+        if (failure != null) return SecureContentKeyMaterialResult.Failure(failure)
+        if (envelope == null) return SecureContentKeyMaterialResult.Failure(
+            SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
+        )
+
+        return try {
+            val account = scopedAccount ?: resolveScsAccountKey(context.accountUuid, createIfMissing = false)
+                ?: return SecureContentKeyMaterialResult.Failure(SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE)
+            val keyset = TinkProtoKeysetFormat.parseEncryptedKeyset(
+                Base64.decode(envelope, Base64.NO_WRAP),
+                account.aead,
+                SecureContentAssociatedData.forContext(context),
             )
-            STATE_CANDIDATE,
-            STATE_READY_TO_COMMIT,
-            STATE_FAILED,
-            STATE_ABORTED -> SecureContentKeyMaterialResult.Failure(
-                SecureContentKeyMaterialFailure.RECOVERY_IN_DOUBT,
-            )
-            STATE_ACTIVE -> loadContentHandle(context, recordKey, accountAeadOverride)
-            else -> SecureContentKeyMaterialResult.Failure(
-                SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
-            )
+            synchronized(this) {
+                if (scsAccountSnapshot(context.accountUuid) != account.snapshot ||
+                    preferences.getString(stateKey(recordKey), null) != STATE_ACTIVE ||
+                    preferences.getString(payloadKey(recordKey), null) != envelope
+                ) {
+                    SecureContentKeyMaterialResult.Failure(SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE)
+                } else {
+                    SecureContentKeyMaterialResult.Success(RuntimeHandle(context, keyset))
+                }
+            }
+        } catch (_: Exception) {
+            SecureContentKeyMaterialResult.Failure(SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE)
         }
     }
 
@@ -281,12 +309,11 @@ class PersistentSecureContentKeyMaterialStore private constructor(
      * Creation is deliberately explicit: metadata reads and recovery must not manufacture account
      * material from an untrusted routing value.
      */
-    @Synchronized
     internal fun metadataAeadForWrite(accountUuid: String): Aead {
         if (hierarchyTransitionBlocksWrites()) {
             throw GeneralSecurityException("account material migration is in progress")
         }
-        return accountAead(accountUuid, createIfMissing = true)
+        return resolveScsAccountKey(accountUuid, createIfMissing = true)?.aead
             ?: throw GeneralSecurityException("account material unavailable")
     }
 
@@ -295,9 +322,8 @@ class PersistentSecureContentKeyMaterialStore private constructor(
      *
      * A missing account envelope is unavailable. It must not create a new account key record.
      */
-    @Synchronized
     internal fun metadataAeadForRead(accountUuid: String): Aead? =
-        accountAead(accountUuid, createIfMissing = false)
+        resolveScsAccountKey(accountUuid, createIfMissing = false)?.aead
 
     /** Store-private commit activation. Only the matching write transaction may invoke this. */
     @Synchronized
@@ -330,33 +356,89 @@ class PersistentSecureContentKeyMaterialStore private constructor(
     internal fun stateFor(context: SecureContentCryptoContext): SecureContentKeyMaterialState? =
         preferences.getString(stateKey(contentRecordKey(context)), null)?.let(::toState)
 
-    private fun loadContentHandle(
-        context: SecureContentCryptoContext,
-        recordKey: String,
-        accountAeadOverride: Aead? = null,
-    ): SecureContentKeyMaterialResult<SecureContentKeyMaterialHandle> {
-        return try {
-            val protectedEnvelope = readPayload(recordKey)
-                ?: return SecureContentKeyMaterialResult.Failure(
-                    SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
-                )
-            val accountAead =
-                accountAeadOverride
-                    ?: accountAead(context.accountUuid, createIfMissing = false)
-                    ?: return SecureContentKeyMaterialResult.Failure(
-                        SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
-                    )
-            val keyset = TinkProtoKeysetFormat.parseEncryptedKeyset(
-                protectedEnvelope,
-                accountAead,
-                SecureContentAssociatedData.forContext(context),
-            )
-            SecureContentKeyMaterialResult.Success(RuntimeHandle(context, keyset))
-        } catch (_: Exception) {
-            SecureContentKeyMaterialResult.Failure(
-                SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
-            )
+    /** Snapshot only opaque evidence while holding the key-store monitor. */
+    internal data class ScsAccountSnapshot(
+        val authority: AccountHierarchyAuthority,
+        val epoch: Long?,
+        val privacyGeneration: Long,
+        val state: String?,
+        val envelope: String?,
+    )
+
+    internal data class ScsAccountKey(val snapshot: ScsAccountSnapshot, val aead: Aead)
+
+    private fun scsAccountSnapshot(accountUuid: String): ScsAccountSnapshot = synchronized(this) {
+        val key = accountRecordKey(accountUuid)
+        ScsAccountSnapshot(
+            hierarchyAuthority(),
+            cryptoEpochForOperation(),
+            SecureContentCryptoSessionRuntimeV1.presentationGeneration(),
+            preferences.getString(stateKey(key), null),
+            preferences.getString(payloadKey(key), null),
+        )
+    }
+
+    private fun resolveScsAccountKey(accountUuid: String, createIfMissing: Boolean): ScsAccountKey? {
+        val snapshot = scsAccountSnapshot(accountUuid)
+        val scope = publicationKeyScope.get()?.takeIf { it.accountUuid == accountUuid }
+        scope?.key?.takeIf { it.snapshot == snapshot }?.let { return it }
+        if (scope != null) scope.key = null
+        val key = openScsAccountKey(accountUuid, createIfMissing, snapshot)
+        if (scope != null) scope.key = key
+        return key
+    }
+
+    private fun openScsAccountKey(
+        accountUuid: String,
+        createIfMissing: Boolean,
+        snapshot: ScsAccountSnapshot,
+    ): ScsAccountKey? {
+        if (snapshot.state == null && snapshot.envelope == null && createIfMissing) {
+            val keyset = KeysetHandle.generateNew(AeadKeyTemplates.AES256_GCM)
+            val encrypted = withScsAccountWrapper(accountUuid, snapshot) { wrapper, aad ->
+                TinkProtoKeysetFormat.serializeEncryptedKeyset(keyset, wrapper, aad)
+            } ?: return null
+            val created = synchronized(this) {
+                if (hierarchyTransitionBlocksWrites()) return null
+                if (scsAccountSnapshot(accountUuid) != snapshot) return@synchronized null
+                val key = accountRecordKey(accountUuid)
+                if (!writeRecord(key, STATE_ACTIVE, encrypted)) {
+                    // SharedPreferences mutates memory before the disk result is returned.
+                    preferences.edit().remove(stateKey(key)).remove(payloadKey(key)).commit()
+                    throw GeneralSecurityException("account material persistence failed")
+                }
+                scsAccountSnapshot(accountUuid)
+            }
+            // Concurrent creation has one durable winner. Open its envelope outside the monitor.
+            if (created == null) return resolveScsAccountKey(accountUuid, createIfMissing = false)
+            val aead = keyset.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+            return if (scsAccountSnapshot(accountUuid) == created) ScsAccountKey(created, aead) else null
         }
+        val envelope = snapshot.envelope ?: return null
+        if (snapshot.state != STATE_ACTIVE) return null
+        val encrypted = Base64.decode(envelope, Base64.NO_WRAP)
+        val keyset = withScsAccountWrapper(accountUuid, snapshot) { wrapper, aad ->
+            TinkProtoKeysetFormat.parseEncryptedKeyset(encrypted, wrapper, aad)
+        } ?: return null
+        val aead = keyset.getPrimitive(RegistryConfiguration.get(), Aead::class.java)
+        if (scsAccountSnapshot(accountUuid) != snapshot) return null
+        return ScsAccountKey(snapshot, aead)
+    }
+
+    private fun <T> withScsAccountWrapper(
+        accountUuid: String,
+        snapshot: ScsAccountSnapshot,
+        operation: (Aead, ByteArray) -> T,
+    ): T? = when (snapshot.authority) {
+        AccountHierarchyAuthority.ROOT_V1 ->
+            operation(rootAead, SecureContentAssociatedData.forAccountMaterial(accountUuid))
+        AccountHierarchyAuthority.GATED_V1 ->
+            SecureContentCryptoSessionRuntimeV1.withActiveMasterKey {
+                AppMasterKeyAccountAeadV1.fromMasterKey(it, accountUuid)
+            }?.use {
+                operation(it, SecureContentAssociatedData.forGatedAccountMaterial(accountUuid))
+            }
+        else -> null
     }
 
     private fun accountAead(
@@ -1355,37 +1437,21 @@ class PersistentSecureContentKeyMaterialStore private constructor(
 
     internal inner class ContentReadScope(
         private val accountUuid: String,
-        accountAead: Aead?,
-        private val cryptoEpoch: Long?,
+        private var accountKey: ScsAccountKey?,
     ) : AutoCloseable {
-        private var accountAead: Aead? = accountAead
-        private var closed = false
-
-        fun resolveForRead(
-            context: SecureContentCryptoContext,
-        ): SecureContentKeyMaterialResult<SecureContentKeyMaterialHandle> =
-            synchronized(this@PersistentSecureContentKeyMaterialStore) {
-                if (closed ||
-                    context.accountUuid != accountUuid ||
-                    !isCryptoEpochValid(cryptoEpoch)
-                ) {
-                    return@synchronized SecureContentKeyMaterialResult.Failure(
-                        SecureContentKeyMaterialFailure.CONTEXT_MISMATCH,
-                    )
-                }
-                val scopedAead =
-                    accountAead
-                        ?: return@synchronized SecureContentKeyMaterialResult.Failure(
-                            SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE,
-                        )
-                resolveForReadInternal(context, scopedAead)
+        @Synchronized
+        fun resolveForRead(context: SecureContentCryptoContext): SecureContentKeyMaterialResult<SecureContentKeyMaterialHandle> {
+            if (context.accountUuid != accountUuid) {
+                return SecureContentKeyMaterialResult.Failure(SecureContentKeyMaterialFailure.CONTEXT_MISMATCH)
             }
+            val scoped = accountKey
+                ?: return SecureContentKeyMaterialResult.Failure(SecureContentKeyMaterialFailure.MATERIAL_UNAVAILABLE)
+            return resolveForReadInternal(context, scoped)
+        }
 
+        @Synchronized
         override fun close() {
-            synchronized(this@PersistentSecureContentKeyMaterialStore) {
-                accountAead = null
-                closed = true
-            }
+            accountKey = null
         }
     }
 
@@ -1449,7 +1515,7 @@ class PersistentSecureContentKeyMaterialStore private constructor(
         else -> null
     }
 
-    private enum class AccountHierarchyAuthority {
+    internal enum class AccountHierarchyAuthority {
         ROOT_V1,
         GATED_V1,
         DEACTIVATING_ROOT_V1,

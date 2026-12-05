@@ -38,6 +38,7 @@ class RuntimeSecureContentStore private constructor(
     private val metadataStore = AccountProtectedSecureContentMetadataStore(context, keyMaterialStore)
     private val recoveryStore = AccountProtectedSecureContentRecoveryStore(context, keyMaterialStore)
     private val runtimeCreatedAtMillis = System.currentTimeMillis()
+    private val objectLocks = SecureContentKeyedLocks<Pair<String, String>>()
     private var loadedCryptoEpoch: Long? = null
     private var rootEpochPrepared = false
 
@@ -80,63 +81,70 @@ class RuntimeSecureContentStore private constructor(
         return epoch
     }
 
-    @Synchronized
+    internal fun <T> withPublicationKeyScope(accountUuid: String, work: () -> T): T =
+        keyMaterialStore.withPublicationKeyScope(accountUuid, work)
+
     override fun allocate(metadata: SecureContentMetadata): SecureContentHandle {
-        ensureCryptoReady()
-        requireRegisteredAccount(metadata.accountUuid)
-        require(metadata.state == SecureContentState.ALLOCATED) {
-            "Secure content allocation must start in ALLOCATED"
+        val epoch = ensureCryptoReady()
+        return objectLocks.acquire(metadata.accountUuid to metadata.contentId).use {
+            requireRegisteredAccount(metadata.accountUuid)
+            check(keyMaterialStore.isCryptoEpochValid(epoch)) { "Secure content crypto session is locked" }
+            require(metadata.state == SecureContentState.ALLOCATED) {
+                "Secure content allocation must start in ALLOCATED"
+            }
+            require(metadata.cryptoVersion == null || metadata.cryptoVersion == CRYPTO_VERSION) {
+                "Unsupported crypto version"
+            }
+            check(metadataStore.find(metadata.accountUuid, metadata.contentId) == null) {
+                "Secure content identity is already allocated"
+            }
+            val record = metadataStore.create(
+                metadata.copy(cryptoVersion = CRYPTO_VERSION),
+                storageLocator = null,
+            )
+            SecureContentHandle(record.accountUuid, record.contentId, record.metadata.mimeType)
         }
-        require(metadata.cryptoVersion == null || metadata.cryptoVersion == CRYPTO_VERSION) {
-            "Unsupported crypto version"
-        }
-        check(metadataStore.find(metadata.accountUuid, metadata.contentId) == null) {
-            "Secure content identity is already allocated"
-        }
-        val record = metadataStore.create(
-            metadata.copy(cryptoVersion = CRYPTO_VERSION),
-            storageLocator = null,
-        )
-        return SecureContentHandle(record.accountUuid, record.contentId, record.metadata.mimeType)
     }
 
-    @Synchronized
     override fun beginWrite(handle: SecureContentHandle): SecureContentWriteSession {
         val cryptoEpoch = ensureCryptoReady()
-        requireRegisteredAccount(handle.accountUuid)
-        val record = requireRecord(handle)
-        check(record.metadata.state == SecureContentState.ALLOCATED) {
-            "Secure content is not allocated for writing"
-        }
-        check(metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.WRITING)) {
-            "Unable to transition secure content to WRITING"
-        }
-        val context = contextFor(record.metadata)
-        val keySession = keyMaterialStore.beginWrite(context).orThrow("Unable to allocate key material")
-        try {
-            val blobSession = blobStore.put().orThrow("Unable to allocate protected storage")
+        return objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+            requireRegisteredAccount(handle.accountUuid)
+            check(keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) { "Secure content crypto session is locked" }
+            val record = requireRecord(handle)
+            check(record.metadata.state == SecureContentState.ALLOCATED) {
+                "Secure content is not allocated for writing"
+            }
+            check(metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.WRITING)) {
+                "Unable to transition secure content to WRITING"
+            }
+            val context = contextFor(record.metadata)
+            val keySession = keyMaterialStore.beginWrite(context).orThrow("Unable to allocate key material")
             try {
-                val writer = cryptoEngine.beginWrite(
-                    context,
-                    keySession.writerHandle,
-                    blobSession.protectedSink,
-                ).orThrow("Unable to start protected write")
-                return WriteSession(
-                    handle,
-                    context,
-                    keySession,
-                    blobSession,
-                    writer,
-                    cryptoEpoch,
-                )
+                val blobSession = blobStore.put().orThrow("Unable to allocate protected storage")
+                try {
+                    val writer = cryptoEngine.beginWrite(
+                        context,
+                        keySession.writerHandle,
+                        blobSession.protectedSink,
+                    ).orThrow("Unable to start protected write")
+                    WriteSession(
+                        handle,
+                        context,
+                        keySession,
+                        blobSession,
+                        writer,
+                        cryptoEpoch,
+                    )
+                } catch (error: Exception) {
+                    blobSession.abort()
+                    throw error
+                }
             } catch (error: Exception) {
-                blobSession.abort()
+                keySession.abort()
+                metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.FAILED)
                 throw error
             }
-        } catch (error: Exception) {
-            keySession.abort()
-            metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.FAILED)
-            throw error
         }
     }
 
@@ -151,14 +159,15 @@ class RuntimeSecureContentStore private constructor(
     }
 
     /** A null result proves absence after checking both authenticated metadata and the journal. */
-    @Synchronized
     internal fun findForPublicationRecovery(accountUuid: String, contentId: String): SecureContentObject? {
         ensureCryptoReady()
-        requireRegisteredAccount(accountUuid)
-        if (recoveryStore.hasUnresolvedObject(accountUuid, contentId)) {
-            throw IOException("Protected content transaction is unresolved")
+        return objectLocks.acquire(accountUuid to contentId).use {
+            requireRegisteredAccount(accountUuid)
+            if (recoveryStore.hasUnresolvedObject(accountUuid, contentId)) {
+                throw IOException("Protected content transaction is unresolved")
+            }
+            metadataStore.findForRecovery(accountUuid, contentId)?.let { SecureContentObject(it.metadata) }
         }
-        return metadataStore.findForRecovery(accountUuid, contentId)?.let { SecureContentObject(it.metadata) }
     }
 
     override fun findByMessage(
@@ -259,35 +268,36 @@ class RuntimeSecureContentStore private constructor(
         )
     }
 
-    @Synchronized
     override fun delete(accountUuid: String, contentId: String) {
         try {
             ensureCryptoReady()
         } catch (_: Exception) {
             return
         }
-        if (!isRegisteredAccount(accountUuid)) return
-        val record = metadataStore.find(accountUuid, contentId) ?: return
-        val context = contextFor(record.metadata)
-        var recovery = recoveryStore.create(
-            SecureContentRecoveryOperation.DELETE,
-            context,
-            record.storageLocator,
-        )
-        keyMaterialStore.invalidate(context)
-            .orThrow("Unable to invalidate secure content key material")
-        recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.KEY_INVALIDATED)
-        record.storageLocator?.let {
-            val reference = blobStore.reference(it)
-            blobStore.discardStaged(reference)
-            blobStore.delete(reference).orThrow("Unable to retire protected bytes")
+        objectLocks.acquire(accountUuid to contentId).use {
+            if (!isRegisteredAccount(accountUuid)) return@use
+            val record = metadataStore.find(accountUuid, contentId) ?: return@use
+            val context = contextFor(record.metadata)
+            var recovery = recoveryStore.create(
+                SecureContentRecoveryOperation.DELETE,
+                context,
+                record.storageLocator,
+            )
+            keyMaterialStore.invalidate(context)
+                .orThrow("Unable to invalidate secure content key material")
+            recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.KEY_INVALIDATED)
+            record.storageLocator?.let {
+                val reference = blobStore.reference(it)
+                blobStore.discardStaged(reference)
+                blobStore.delete(reference).orThrow("Unable to retire protected bytes")
+            }
+            recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.BLOB_RETIRED)
+            check(metadataStore.deleteMetadata(accountUuid, contentId)) {
+                "Unable to retire secure content metadata"
+            }
+            recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.METADATA_RETIRED)
+            check(recoveryStore.remove(recovery)) { "Unable to retire secure content recovery record" }
         }
-        recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.BLOB_RETIRED)
-        check(metadataStore.deleteMetadata(accountUuid, contentId)) {
-            "Unable to retire secure content metadata"
-        }
-        recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.METADATA_RETIRED)
-        check(recoveryStore.remove(recovery)) { "Unable to retire secure content recovery record" }
     }
 
     /**
@@ -430,7 +440,7 @@ class RuntimeSecureContentStore private constructor(
         private var closed = false
 
         override fun find(contentId: String): SecureContentObject? =
-            synchronized(this@RuntimeSecureContentStore) {
+            synchronized(this@ScopedRead) {
                 check(!closed) { "Secure content read scope is closed" }
                 if (!keyMaterialStore.isCryptoEpochValid(cryptoEpoch)
                     || !isRegisteredAccount(accountUuid)
@@ -441,7 +451,7 @@ class RuntimeSecureContentStore private constructor(
             }
 
         override fun open(contentId: String): SecureContentReadSession =
-            synchronized(this@RuntimeSecureContentStore) {
+            synchronized(this@ScopedRead) {
                 check(!closed) { "Secure content read scope is closed" }
                 openInternal(
                     accountUuid,
@@ -452,7 +462,7 @@ class RuntimeSecureContentStore private constructor(
             }
 
         override fun close() {
-            synchronized(this@RuntimeSecureContentStore) {
+            synchronized(this@ScopedRead) {
                 if (!closed) {
                     metadataReadScope.close()
                     keyReadScope.close()
@@ -529,7 +539,7 @@ class RuntimeSecureContentStore private constructor(
             if (state == SecureContentReadState.FAILED) {
                 throw IOException("Secure content verification failed")
             }
-            val objectSnapshot = synchronized(this@RuntimeSecureContentStore) {
+            val objectSnapshot = objectLocks.acquire(handle.accountUuid to handle.contentId).use {
                 if (!keyMaterialStore.isCryptoEpochValid(cryptoEpoch) ||
                     !isRegisteredAccount(handle.accountUuid) ||
                     recoveryStore.hasUnresolved(context) ||
@@ -537,8 +547,10 @@ class RuntimeSecureContentStore private constructor(
                 ) {
                     null
                 } else {
-                    find(handle.accountUuid, handle.contentId)
-                        ?.takeIf { it.state == SecureContentState.COMMITTED }
+                    metadataStore.find(handle.accountUuid, handle.contentId)
+                        ?.takeIf { it.metadata.state == SecureContentState.COMMITTED &&
+                            keyMaterialStore.isCryptoEpochValid(cryptoEpoch) }
+                        ?.let { SecureContentObject(it.metadata) }
                 }
             } ?: run {
                 state = SecureContentReadState.FAILED
@@ -605,63 +617,69 @@ class RuntimeSecureContentStore private constructor(
             }
         }
 
-        override fun finishAndBeginCommit(): SecureContentCommitTransaction {
-            check(state == SecureContentState.WRITING) { "Secure content writer is not active" }
-            check(keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) {
-                "Secure content crypto session is locked"
+        override fun finishAndBeginCommit(): SecureContentCommitTransaction =
+            objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+                check(state == SecureContentState.WRITING) { "Secure content writer is not active" }
+                check(keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) {
+                    "Secure content crypto session is locked"
+                }
+                check(requireRecord(handle).metadata.state == SecureContentState.WRITING) {
+                    "Secure content is no longer owned by this writer"
+                }
+                val cryptoCandidate = cryptoWriter.finish().orThrow("Unable to finalize protected write")
+                val blobCandidate = blobSession.prepareCommit().orThrow("Unable to prepare protected bytes")
+                val keyCandidate = keySession.prepareCommit().orThrow("Unable to prepare key material")
+                beginCommit(
+                    SecureContentCommitPayload(
+                        cryptoCandidate = cryptoCandidate,
+                        blobCandidate = blobCandidate,
+                        keyMaterialCandidate = keyCandidate,
+                    ),
+                )
             }
-            val cryptoCandidate = cryptoWriter.finish().orThrow("Unable to finalize protected write")
-            val blobCandidate = blobSession.prepareCommit().orThrow("Unable to prepare protected bytes")
-            val keyCandidate = keySession.prepareCommit().orThrow("Unable to prepare key material")
-            return beginCommit(
-                SecureContentCommitPayload(
-                    cryptoCandidate = cryptoCandidate,
-                    blobCandidate = blobCandidate,
-                    keyMaterialCandidate = keyCandidate,
-                ),
-            )
-        }
 
-        override fun beginCommit(payload: SecureContentCommitPayload): SecureContentCommitTransaction {
-            check(state == SecureContentState.WRITING) { "Secure content writer is not active" }
-            check(keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) {
-                "Secure content crypto session is locked"
+        override fun beginCommit(payload: SecureContentCommitPayload): SecureContentCommitTransaction =
+            objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+                check(state == SecureContentState.WRITING) { "Secure content writer is not active" }
+                check(keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) {
+                    "Secure content crypto session is locked"
+                }
+                check(requireRecord(handle).metadata.state == SecureContentState.WRITING) {
+                    "Secure content is no longer owned by this writer"
+                }
+                check(payload.context == context) { "Secure content candidates do not match this write" }
+                val reference = blobStore.referenceFor(payload.blobCandidate)
+                    ?: throw IllegalArgumentException("Secure content blob candidate is not recognized")
+                val locator = blobStore.identifier(reference)
+                    ?: throw IllegalArgumentException("Secure content blob reference is not recognized")
+                val recovery = recoveryStore.create(
+                    SecureContentRecoveryOperation.COMMIT,
+                    context,
+                    locator,
+                )
+                check(metadataStore.prepareCommit(handle.accountUuid, handle.contentId, locator)) {
+                    "Unable to persist ready-to-commit secure content metadata"
+                }
+                state = SecureContentState.READY_TO_COMMIT
+                CommitTransaction(
+                    handle,
+                    context,
+                    payload,
+                    reference,
+                    recovery,
+                    cryptoEpoch,
+                )
             }
-            check(payload.context == context) { "Secure content candidates do not match this write" }
-            val reference = blobStore.referenceFor(payload.blobCandidate)
-                ?: throw IllegalArgumentException("Secure content blob candidate is not recognized")
-            val locator = blobStore.identifier(reference)
-                ?: throw IllegalArgumentException("Secure content blob reference is not recognized")
-            val recovery = recoveryStore.create(
-                SecureContentRecoveryOperation.COMMIT,
-                context,
-                locator,
-            )
-            check(metadataStore.updateStorageLocator(handle.accountUuid, handle.contentId, locator)) {
-                "Unable to prepare secure content metadata"
-            }
-            check(metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.READY_TO_COMMIT)) {
-                "Unable to transition secure content to READY_TO_COMMIT"
-            }
-            state = SecureContentState.READY_TO_COMMIT
-            return CommitTransaction(
-                handle,
-                context,
-                payload,
-                reference,
-                recovery,
-                cryptoEpoch,
-            )
-        }
 
-        override fun abort() {
-            if (state == SecureContentState.COMMITTED || state == SecureContentState.ABORTED) return
-            cryptoWriter.abort()
-            blobSession.abort()
-            keySession.abort()
-            metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.ABORTED)
-            state = SecureContentState.ABORTED
-        }
+        override fun abort() =
+            objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+                if (state == SecureContentState.COMMITTED || state == SecureContentState.ABORTED) return@use
+                cryptoWriter.abort()
+                blobSession.abort()
+                keySession.abort()
+                metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.ABORTED)
+                state = SecureContentState.ABORTED
+            }
     }
 
     private inner class CommitTransaction(
@@ -675,60 +693,67 @@ class RuntimeSecureContentStore private constructor(
         override var state: SecureContentState = SecureContentState.READY_TO_COMMIT
             private set
 
-        override fun commit(): SecureContentObject {
-            check(state == SecureContentState.READY_TO_COMMIT) {
-                "Secure content commit transaction is not active"
+        override fun commit(): SecureContentObject =
+            objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+                check(state == SecureContentState.READY_TO_COMMIT) {
+                    "Secure content commit transaction is not active"
+                }
+                if (!keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) {
+                    abort()
+                    throw IOException("Secure content crypto session is locked")
+                }
+                if (!isRegisteredAccount(handle.accountUuid)) {
+                    abort()
+                    throw IOException("Secure content account is unavailable")
+                }
+                try {
+                    check(requireRecord(handle).metadata.state == SecureContentState.READY_TO_COMMIT) {
+                        "Secure content is no longer owned by this transaction"
+                    }
+                    blobStore.commit(payload.blobCandidate).orThrow("Unable to commit protected bytes")
+                    recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.BLOB_COMMITTED)
+                    keyMaterialStore.activate(payload.keyMaterialCandidate)
+                        .orThrow("Unable to activate key material")
+                    recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.KEY_ACTIVATED)
+                    check(metadataStore.updateState(
+                        handle.accountUuid,
+                        handle.contentId,
+                        SecureContentState.COMMITTED,
+                    )) {
+                        "Unable to publish secure content metadata"
+                    }
+                    recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.METADATA_COMMITTED)
+                    check(recoveryStore.remove(recovery)) { "Unable to retire secure content recovery record" }
+                    state = SecureContentState.COMMITTED
+                    metadataStore.find(handle.accountUuid, handle.contentId)
+                        ?.takeIf { keyMaterialStore.isCryptoEpochValid(cryptoEpoch) }
+                        ?.let { SecureContentObject(it.metadata) }
+                        ?: throw IllegalStateException("Committed secure content is unavailable")
+                } catch (error: Exception) {
+                    keyMaterialStore.invalidate(context)
+                    metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.FAILED)
+                    state = SecureContentState.FAILED
+                    throw error
+                }
             }
-            if (!keyMaterialStore.isCryptoEpochValid(cryptoEpoch)) {
-                abort()
-                throw IOException("Secure content crypto session is locked")
-            }
-            if (!isRegisteredAccount(handle.accountUuid)) {
-                abort()
-                throw IOException("Secure content account is unavailable")
-            }
-            try {
-                blobStore.commit(payload.blobCandidate).orThrow("Unable to commit protected bytes")
-                recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.BLOB_COMMITTED)
-                keyMaterialStore.activate(payload.keyMaterialCandidate)
-                    .orThrow("Unable to activate key material")
-                recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.KEY_ACTIVATED)
-                check(metadataStore.updateState(
+
+        override fun abort() =
+            objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+                if (state != SecureContentState.READY_TO_COMMIT) return@use
+                val keyInvalidated = keyMaterialStore.invalidate(context).isSuccess()
+                val blobRetired = retireForRecovery(reference)
+                val metadataAborted = metadataStore.updateState(
                     handle.accountUuid,
                     handle.contentId,
-                    SecureContentState.COMMITTED,
-                )) {
-                    "Unable to publish secure content metadata"
+                    SecureContentState.ABORTED,
+                )
+                if (keyInvalidated && blobRetired && metadataAborted) {
+                    recoveryStore.remove(recovery)
+                    state = SecureContentState.ABORTED
+                } else {
+                    state = SecureContentState.FAILED
                 }
-                recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.METADATA_COMMITTED)
-                check(recoveryStore.remove(recovery)) { "Unable to retire secure content recovery record" }
-                state = SecureContentState.COMMITTED
-                return find(handle.accountUuid, handle.contentId)
-                    ?: throw IllegalStateException("Committed secure content is unavailable")
-            } catch (error: Exception) {
-                keyMaterialStore.invalidate(context)
-                metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.FAILED)
-                state = SecureContentState.FAILED
-                throw error
             }
-        }
-
-        override fun abort() {
-            if (state != SecureContentState.READY_TO_COMMIT) return
-            val keyInvalidated = keyMaterialStore.invalidate(context).isSuccess()
-            val blobRetired = retireForRecovery(reference)
-            val metadataAborted = metadataStore.updateState(
-                handle.accountUuid,
-                handle.contentId,
-                SecureContentState.ABORTED,
-            )
-            if (keyInvalidated && blobRetired && metadataAborted) {
-                recoveryStore.remove(recovery)
-                state = SecureContentState.ABORTED
-            } else {
-                state = SecureContentState.FAILED
-            }
-        }
     }
 
     private fun <T> SecureContentCryptoResult<T>.orThrow(message: String): T = when (this) {

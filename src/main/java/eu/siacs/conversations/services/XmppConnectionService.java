@@ -997,13 +997,9 @@ public class XmppConnectionService extends Service {
                 }
                 return;
             }
-            final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-            synchronized (repository) {
-                ContentPersistenceDiagnostics.end(diagnosticWait);
-                try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                    synchronized (secureContentMediaMutationLock) {
-                        operation.run();
-                    }
+            try (var publication = repository.lockMutationsForCleanup()) {
+                synchronized (secureContentMediaMutationLock) {
+                    operation.run();
                 }
             }
         }
@@ -1037,21 +1033,17 @@ public class XmppConnectionService extends Service {
             failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
             return false;
         }
-        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-        synchronized (repository) {
-            ContentPersistenceDiagnostics.end(diagnosticWait);
-            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                if (!isSecureContentAccountAvailableForMutation(message)) {
-                    failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
-                    return false;
-                }
-                try {
-                    repository.publishInitial(message, failure);
-                    return true;
-                } catch (IOException | RuntimeException e) {
-                    Log.w(Config.LOGTAG, "unable to publish incoming protected text", e);
-                    return false;
-                }
+        try (var publication = repository.lockPublication(message.getConversation().getAccount().getUuid(), message.getUuid())) {
+            if (!isSecureContentAccountAvailableForMutation(message)) {
+                failure.accept(MamDiagnostics.Reason.SCS_UNAVAILABLE);
+                return false;
+            }
+            try {
+                repository.publishInitial(message, failure);
+                return true;
+            } catch (IOException | RuntimeException e) {
+                Log.w(Config.LOGTAG, "unable to publish incoming protected text", e);
+                return false;
             }
         }
     }
@@ -1111,23 +1103,19 @@ public class XmppConnectionService extends Service {
         if (!admission.getAsBoolean() || !mamSecureStorageAvailable()) return false;
         final var repository = getSecureMessageTextRepository();
         if (repository == null) return false;
-        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-        synchronized (repository) {
-            ContentPersistenceDiagnostics.end(diagnosticWait);
-            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                try {
-                    databaseBackend.loadSecureMessagePayloadModes(stored.getConversation().getAccount().getUuid(), List.of(stored));
-                    if (stored.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED) {
-                        return repository.hydrate(stored) && admission.getAsBoolean();
-                    }
-                    return retry && repository.retryInitialFromMam(replay, stored.getUuid(), null, admission) == null
-                            && admission.getAsBoolean();
-                } catch (IOException | RuntimeException unavailable) {
-                    return false;
-                } finally {
-                    repository.invalidate(stored.getConversation().getAccount().getUuid(), stored.getUuid());
-                    stored.clearVerifiedProtectedBody();
+        try (var publication = repository.lockPublication(stored.getConversation().getAccount().getUuid(), stored.getUuid())) {
+            try {
+                databaseBackend.loadSecureMessagePayloadModes(stored.getConversation().getAccount().getUuid(), List.of(stored));
+                if (stored.getSecureMessagePayloadMode() == SecureMessagePayloadMode.PROTECTED) {
+                    return repository.hydrate(stored) && admission.getAsBoolean();
                 }
+                return retry && repository.retryInitialFromMam(replay, stored.getUuid(), null, admission) == null
+                        && admission.getAsBoolean();
+            } catch (IOException | RuntimeException unavailable) {
+                return false;
+            } finally {
+                repository.invalidate(stored.getConversation().getAccount().getUuid(), stored.getUuid());
+                stored.clearVerifiedProtectedBody();
             }
         }
     }
@@ -1182,35 +1170,31 @@ public class XmppConnectionService extends Service {
         }
         final SecureMessageTextRepository repository = getSecureMessageTextRepository();
         if (repository == null) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
-        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-        synchronized (repository) {
-            ContentPersistenceDiagnostics.end(diagnosticWait);
-            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                if (!isSecureContentAccountAvailableForMutation(replay)) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
-                final var failure = repository.retryInitialFromMam(replay, duplicate.getUuid(), smSlot, ownsStream);
-                if (failure != null) return failure;
-                final Message resident = room.findMessageWithUuid(replay.getUuid());
-                if (resident == null) {
-                    final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(replay.getUuid()));
-                    if (rows == null || rows.size() != 1) return MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE;
-                    final Message persisted = rows.get(0);
-                    if (persisted.isRetracted() || persisted.isModerated() || persisted.isDeleted()) return null;
-                    if (!persisted.isRead()) replay.markUnread();
-                    restoreReplyForMessage(room, replay);
-                    room.addMucCatchupMessage(replay);
-                } else if (!resident.isDeleted() && !resident.isRetracted() && !resident.isModerated()) {
-                    // The retry already verified the durable payload. A transient presentation
-                    // failure cannot revoke that proof or keep the recovery cursor on this page.
-                    resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                    try {
-                        repository.hydrate(resident);
-                    } catch (IOException | RuntimeException unavailable) {
-                        resident.clearVerifiedProtectedBody();
-                    }
-                    markTimelineChanged(resident);
+        try (var publication = repository.lockPublication(replay.getConversation().getAccount().getUuid(), duplicate.getUuid())) {
+            if (!isSecureContentAccountAvailableForMutation(replay)) return MamDiagnostics.Reason.SCS_UNAVAILABLE;
+            final var failure = repository.retryInitialFromMam(replay, duplicate.getUuid(), smSlot, ownsStream);
+            if (failure != null) return failure;
+            final Message resident = room.findMessageWithUuid(replay.getUuid());
+            if (resident == null) {
+                final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(replay.getUuid()));
+                if (rows == null || rows.size() != 1) return MamDiagnostics.Reason.DUPLICATE_NOT_DURABLE;
+                final Message persisted = rows.get(0);
+                if (persisted.isRetracted() || persisted.isModerated() || persisted.isDeleted()) return null;
+                if (!persisted.isRead()) replay.markUnread();
+                restoreReplyForMessage(room, replay);
+                room.addMucCatchupMessage(replay);
+            } else if (!resident.isDeleted() && !resident.isRetracted() && !resident.isModerated()) {
+                // The retry already verified the durable payload. A transient presentation
+                // failure cannot revoke that proof or keep the recovery cursor on this page.
+                resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                try {
+                    repository.hydrate(resident);
+                } catch (IOException | RuntimeException unavailable) {
+                    resident.clearVerifiedProtectedBody();
                 }
-                return null;
+                markTimelineChanged(resident);
             }
+            return null;
         }
     }
 
@@ -1282,80 +1266,76 @@ public class XmppConnectionService extends Service {
             final java.util.function.BooleanSupplier admission = () -> ownsStream.getAsBoolean()
                     && isSecureContentAccountAvailableForMutation(edit)
                     && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation);
-            final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-            synchronized (repository) {
-                ContentPersistenceDiagnostics.end(diagnosticWait);
-                try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                    final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
-                    if (rows.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                    final Message candidate = rows.get(0);
-                    if (candidate == resident || candidate.isDeleted()
-                            || !java.util.Objects.equals(candidate.getCounterpart(), edit.getCounterpart())) {
-                        return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                    }
-                    final String occupantId = room.getMucOptions().acceptedOccupantId(edit.getOccupantId());
-                    if (verifyArchiveOrder) {
-                        if (!ownsArchivedCorrectionTarget(candidate, edit, occupantId)) {
-                            return IncomingMucEditResult.EVIDENCE_CONFLICT;
-                        }
-                    } else if (!java.util.Objects.equals(candidate.getFingerprint(), resident.getFingerprint())
-                            || !java.util.Objects.equals(candidate.getOccupantId(), resident.getOccupantId())
-                            || !java.util.Objects.equals(candidate.getTrueCounterpart(), resident.getTrueCounterpart())) {
-                        return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                    }
-                    if (candidate.isModerated() || candidate.isRetracted()) {
-                        return verifyArchiveOrder && admission.getAsBoolean() && isMamMessagePersisted(candidate)
-                                && admission.getAsBoolean() ? IncomingMucEditResult.SUPERSEDED : IncomingMucEditResult.AMBIGUOUS_TARGET;
-                    }
-                    if (verifyArchiveOrder && (edit.getEncryption() == Message.ENCRYPTION_AXOLOTL_FAILED
-                            || edit.getEncryption() == Message.ENCRYPTION_AXOLOTL_NOT_FOR_THIS_DEVICE)) {
-                        return IncomingMucEditResult.RETRYABLE_FAILURE;
-                    }
-                    if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
-                    repository.recoverIncomingMucEdit(candidate);
-                    final var reference = databaseBackend.findSecureMessagePayloadReference(account, uuid);
-                    if (reference == null || databaseBackend.getSecureMessagePayloadMode(account, uuid)
-                            != SecureMessagePayloadMode.PROTECTED) return IncomingMucEditResult.RETRYABLE_FAILURE;
-                    candidate.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                    final boolean sameResidentHistory = java.util.Objects.equals(candidate.getEditHistory(), resident.getEditHistory());
-                    if (verifyArchiveOrder && !sameResidentHistory) residentMismatch.run();
-
-                    final var decision = candidate.prepareIncomingCorrection(edit.getRemoteMsgId(), archiveId,
-                            archiveTime, deliveryProof, verifyArchiveOrder);
-                    if (!decision.isDurable()) return decision;
-                    final eu.siacs.conversations.storage.secure.SecureMessagePayloadReference accepted;
-                    if (decision == IncomingMucEditResult.ACCEPTED) {
-                        if (!verifyArchiveOrder && !sameResidentHistory) return IncomingMucEditResult.AMBIGUOUS_TARGET;
-                        candidate.setBody(edit.getBody());
-                        candidate.setStylingDisabled(edit.isStylingDisabled());
-                        candidate.setMessageMarkup(edit.getMessageMarkup());
-                        candidate.setEncryption(edit.getEncryption());
-                        accepted = repository.replaceIncomingMuc(candidate, reference, clientId, occupantId, admission);
-                    } else {
-                        if (!repository.hydrate(candidate)) return IncomingMucEditResult.RETRYABLE_FAILURE;
-                        final var verified = databaseBackend.verifyIncomingMucEdit(candidate, clientId, occupantId,
-                                reference, decision == IncomingMucEditResult.METADATA_CONFIRMED, admission);
-                        if (verified != IncomingMucEditResult.ACCEPTED) return verified;
-                        accepted = reference;
-                    }
-                    if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
-                    synchronized (resident) {
-                        try (var hold = ContentPersistenceDiagnostics.begin(Stage.MESSAGE_MONITOR_HOLD, resident)) {
-                            resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                            if (resident.adoptManagedEditPresentation(candidate, candidate.getBody(), accepted, generation)) {
-                                resident.setStylingDisabled(candidate.isStylingDisabled());
-                                resident.setMessageMarkup(candidate.getMessageMarkup());
-                                resident.setEncryption(candidate.getEncryption());
-                            }
-                        }
-                    }
-                    if (decision == IncomingMucEditResult.ACCEPTED || !sameResidentHistory) {
-                        room.markTimelineChanged();
-                        updateConversationUi();
-                        getNotificationService().updateNotification();
-                    }
-                    return decision;
+            try (var publication = repository.lockPublication(room.getAccount().getUuid(), uuid)) {
+                final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
+                if (rows.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                final Message candidate = rows.get(0);
+                if (candidate == resident || candidate.isDeleted()
+                        || !java.util.Objects.equals(candidate.getCounterpart(), edit.getCounterpart())) {
+                    return IncomingMucEditResult.AMBIGUOUS_TARGET;
                 }
+                final String occupantId = room.getMucOptions().acceptedOccupantId(edit.getOccupantId());
+                if (verifyArchiveOrder) {
+                    if (!ownsArchivedCorrectionTarget(candidate, edit, occupantId)) {
+                        return IncomingMucEditResult.EVIDENCE_CONFLICT;
+                    }
+                } else if (!java.util.Objects.equals(candidate.getFingerprint(), resident.getFingerprint())
+                        || !java.util.Objects.equals(candidate.getOccupantId(), resident.getOccupantId())
+                        || !java.util.Objects.equals(candidate.getTrueCounterpart(), resident.getTrueCounterpart())) {
+                    return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                }
+                if (candidate.isModerated() || candidate.isRetracted()) {
+                    return verifyArchiveOrder && admission.getAsBoolean() && isMamMessagePersisted(candidate)
+                            && admission.getAsBoolean() ? IncomingMucEditResult.SUPERSEDED : IncomingMucEditResult.AMBIGUOUS_TARGET;
+                }
+                if (verifyArchiveOrder && (edit.getEncryption() == Message.ENCRYPTION_AXOLOTL_FAILED
+                        || edit.getEncryption() == Message.ENCRYPTION_AXOLOTL_NOT_FOR_THIS_DEVICE)) {
+                    return IncomingMucEditResult.RETRYABLE_FAILURE;
+                }
+                if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
+                repository.recoverIncomingMucEdit(candidate);
+                final var reference = databaseBackend.findSecureMessagePayloadReference(account, uuid);
+                if (reference == null || databaseBackend.getSecureMessagePayloadMode(account, uuid)
+                        != SecureMessagePayloadMode.PROTECTED) return IncomingMucEditResult.RETRYABLE_FAILURE;
+                candidate.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                final boolean sameResidentHistory = java.util.Objects.equals(candidate.getEditHistory(), resident.getEditHistory());
+                if (verifyArchiveOrder && !sameResidentHistory) residentMismatch.run();
+
+                final var decision = candidate.prepareIncomingCorrection(edit.getRemoteMsgId(), archiveId,
+                        archiveTime, deliveryProof, verifyArchiveOrder);
+                if (!decision.isDurable()) return decision;
+                final eu.siacs.conversations.storage.secure.SecureMessagePayloadReference accepted;
+                if (decision == IncomingMucEditResult.ACCEPTED) {
+                    if (!verifyArchiveOrder && !sameResidentHistory) return IncomingMucEditResult.AMBIGUOUS_TARGET;
+                    candidate.setBody(edit.getBody());
+                    candidate.setStylingDisabled(edit.isStylingDisabled());
+                    candidate.setMessageMarkup(edit.getMessageMarkup());
+                    candidate.setEncryption(edit.getEncryption());
+                    accepted = repository.replaceIncomingMuc(candidate, reference, clientId, occupantId, admission);
+                } else {
+                    if (!repository.hydrate(candidate)) return IncomingMucEditResult.RETRYABLE_FAILURE;
+                    final var verified = databaseBackend.verifyIncomingMucEdit(candidate, clientId, occupantId,
+                            reference, decision == IncomingMucEditResult.METADATA_CONFIRMED, admission);
+                    if (verified != IncomingMucEditResult.ACCEPTED) return verified;
+                    accepted = reference;
+                }
+                if (!admission.getAsBoolean()) return IncomingMucEditResult.STALE_GENERATION;
+                synchronized (resident) {
+                    try (var hold = ContentPersistenceDiagnostics.begin(Stage.MESSAGE_MONITOR_HOLD, resident)) {
+                        resident.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                        if (resident.adoptManagedEditPresentation(candidate, candidate.getBody(), accepted, generation)) {
+                            resident.setStylingDisabled(candidate.isStylingDisabled());
+                            resident.setMessageMarkup(candidate.getMessageMarkup());
+                            resident.setEncryption(candidate.getEncryption());
+                        }
+                    }
+                }
+                if (decision == IncomingMucEditResult.ACCEPTED || !sameResidentHistory) {
+                    room.markTimelineChanged();
+                    updateConversationUi();
+                    getNotificationService().updateNotification();
+                }
+                return decision;
             }
         } catch (IncomingMucEditResult.Rejected rejected) {
             return rejected.result;
@@ -1391,24 +1371,20 @@ public class XmppConnectionService extends Service {
         if (repository == null || !message.hasProtectedTextPayload()) {
             return false;
         }
-        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-        synchronized (repository) {
-            ContentPersistenceDiagnostics.end(diagnosticWait);
-            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                if (!isSecureContentAccountAvailableForMutation(message)) {
-                    return false;
+        try (var publication = repository.lockPublication(message.getConversation().getAccount().getUuid(), message.getUuid())) {
+            if (!isSecureContentAccountAvailableForMutation(message)) {
+                return false;
+            }
+            try {
+                repository.replace(message);
+                final boolean updated = databaseBackend.updateMessage(message, expectedMessageUuid);
+                if (updated) {
+                    markTimelineChanged(message);
                 }
-                try {
-                    repository.replace(message);
-                    final boolean updated = databaseBackend.updateMessage(message, expectedMessageUuid);
-                    if (updated) {
-                        markTimelineChanged(message);
-                    }
-                    return updated;
-                } catch (IOException | RuntimeException e) {
-                    Log.w(Config.LOGTAG, "unable to replace incoming protected text", e);
-                    return false;
-                }
+                return updated;
+            } catch (IOException | RuntimeException e) {
+                Log.w(Config.LOGTAG, "unable to replace incoming protected text", e);
+                return false;
             }
         }
     }
@@ -1487,66 +1463,62 @@ public class XmppConnectionService extends Service {
         if (repository == null) {
             return false;
         }
-        final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-        synchronized (repository) {
-            ContentPersistenceDiagnostics.end(diagnosticWait);
-            try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                if (!isSecureContentAccountAvailableForMutation(message)) {
-                    return false;
-                }
-                try {
-                    boolean publishedInThisCall = false;
-                    if (message.hasProtectedTextPayload()) {
-                        if (message.edited() && !resend) {
-                            repository.replace(message);
-                            publishedInThisCall = true;
-                        }
-                    } else if (!resend) {
-                        if (shouldPublishManagedOriginal(message, false)) {
-                            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
-                                    || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator managed)) {
-                                return false;
-                            }
-                            try {
-                                managed.publishOwnOriginal(message);
-                            } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
-                                message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                                throw accepted;
-                            } catch (IOException | RuntimeException failure) {
-                                final var mode = databaseBackend.getSecureMessagePayloadMode(
-                                        message.getConversation().getAccount().getUuid(), message.getUuid());
-                                message.setSecureMessagePayloadMode(
-                                        mode == null ? SecureMessagePayloadMode.UNAVAILABLE : mode);
-                                throw failure;
-                            }
-                            message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
-                            try {
-                                if (!repository.hydrate(message)) {
-                                    throw new IOException("Accepted original is unavailable for transport");
-                                }
-                            } catch (IOException | RuntimeException unavailable) {
-                                throw new DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization(unavailable);
-                            }
-                        } else {
-                            repository.publishInitial(message);
-                        }
+        try (var publication = repository.lockPublication(message.getConversation().getAccount().getUuid(), message.getUuid())) {
+            if (!isSecureContentAccountAvailableForMutation(message)) {
+                return false;
+            }
+            try {
+                boolean publishedInThisCall = false;
+                if (message.hasProtectedTextPayload()) {
+                    if (message.edited() && !resend) {
+                        repository.replace(message);
                         publishedInThisCall = true;
-                    } else {
-                        // Historical unclassified messages retain their legacy retry semantics.
-                        return true;
                     }
-                    // Publication completed a verified Store read and hydrated Message.body. Reading
-                    // the
-                    // same large payload again here used to duplicate the entire post-commit hot path.
-                    return publishedInThisCall
-                            || !message.hasProtectedTextPayload()
-                            || repository.resolveForTransport(message) != null;
-                } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
-                    throw accepted;
-                } catch (IOException | RuntimeException e) {
-                    Log.w(Config.LOGTAG, "unable to prepare protected outgoing text", e);
-                    return false;
+                } else if (!resend) {
+                    if (shouldPublishManagedOriginal(message, false)) {
+                        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+                                || !(getSecureMessagePayloadCoordinator() instanceof DatabaseSecureMessagePayloadCoordinator managed)) {
+                            return false;
+                        }
+                        try {
+                            managed.publishOwnOriginal(message);
+                        } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
+                            message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                            throw accepted;
+                        } catch (IOException | RuntimeException failure) {
+                            final var mode = databaseBackend.getSecureMessagePayloadMode(
+                                    message.getConversation().getAccount().getUuid(), message.getUuid());
+                            message.setSecureMessagePayloadMode(
+                                    mode == null ? SecureMessagePayloadMode.UNAVAILABLE : mode);
+                            throw failure;
+                        }
+                        message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+                        try {
+                            if (!repository.hydrate(message)) {
+                                throw new IOException("Accepted original is unavailable for transport");
+                            }
+                        } catch (IOException | RuntimeException unavailable) {
+                            throw new DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization(unavailable);
+                        }
+                    } else {
+                        repository.publishInitial(message);
+                    }
+                    publishedInThisCall = true;
+                } else {
+                    // Historical unclassified messages retain their legacy retry semantics.
+                    return true;
                 }
+                // Publication completed a verified Store read and hydrated Message.body. Reading
+                // the
+                // same large payload again here used to duplicate the entire post-commit hot path.
+                return publishedInThisCall
+                        || !message.hasProtectedTextPayload()
+                        || repository.resolveForTransport(message) != null;
+            } catch (DatabaseSecureMessagePayloadCoordinator.AcceptedEditNeedsFinalization accepted) {
+                throw accepted;
+            } catch (IOException | RuntimeException e) {
+                Log.w(Config.LOGTAG, "unable to prepare protected outgoing text", e);
+                return false;
             }
         }
     }
@@ -1717,15 +1689,11 @@ public class XmppConnectionService extends Service {
             final var repository = getSecureMessageTextRepository();
             if (repository == null) return OwnEditOutcome.REJECTED;
             final SecureMessagePayloadReference reference;
-            final var diagnosticWait = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_WAIT, repository);
-            synchronized (repository) {
-                ContentPersistenceDiagnostics.end(diagnosticWait);
-                try (var diagnosticHold = ContentPersistenceDiagnostics.begin(Stage.REPOSITORY_HOLD, repository)) {
-                    if (!canSendOwnMucEdit(room, connection, generation)) return OwnEditOutcome.REJECTED;
-                    // Account cleanup drains this same producer lock before enumerating Store objects.
-                    queuedOwnEdits.remove(displayed.getUuid());
-                    reference = coordinator.publishOwnRevision(base, text);
-                }
+            try (var publication = repository.lockPublication(account.getUuid(), displayed.getUuid())) {
+                if (!canSendOwnMucEdit(room, connection, generation)) return OwnEditOutcome.REJECTED;
+                // Account cleanup drains this same producer lock before enumerating Store objects.
+                queuedOwnEdits.remove(displayed.getUuid());
+                reference = coordinator.publishOwnRevision(base, text);
             }
             accepted = true;
             refreshOwnManagedEdit(coordinator, room, reference, generation);
@@ -6901,10 +6869,9 @@ public class XmppConnectionService extends Service {
         archiveConversation(conversation);
         final Runnable runnable =
                 () -> {
-                    if (!retireSecureMessageContentForConversation(conversation)) {
+                    if (!retireAndDeleteSecureConversationMessages(conversation)) {
                         return;
                     }
-                    databaseBackend.deleteMessagesInConversation(conversation);
                     ScopedAccountSecretVaultV1.storeString(
                             getApplicationContext(),
                             conversation.getAccount().getUuid(),
@@ -9441,6 +9408,15 @@ public class XmppConnectionService extends Service {
             }
             updateConversation(conversation);
             joinMucExplicitly(conversation);
+        }
+    }
+
+    private boolean retireAndDeleteSecureConversationMessages(final Conversation conversation) {
+        final var repository = getSecureMessageTextRepository();
+        try (var cleanup = repository == null ? null : repository.lockMutationsForCleanup()) {
+            if (!retireSecureMessageContentForConversation(conversation)) return false;
+            databaseBackend.deleteMessagesInConversation(conversation);
+            return true;
         }
     }
 
@@ -12908,10 +12884,9 @@ public class XmppConnectionService extends Service {
                     if (pendingClear != null && !conversation.persistAttributes(databaseBackend::updateConversationForMam)) {
                         return;
                     }
-                    if (!retireSecureMessageContentForConversation(conversation)) {
+                    if (!retireAndDeleteSecureConversationMessages(conversation)) {
                         return;
                     }
-                    databaseBackend.deleteMessagesInConversation(conversation);
                     if (pendingClear == null) databaseBackend.updateConversation(conversation);
                     if (pendingClear != null && conversation.getAccount().getStatus() == Account.State.ONLINE) {
                         getMessageArchiveService().requestMucClearBoundary(conversation, boundary -> {

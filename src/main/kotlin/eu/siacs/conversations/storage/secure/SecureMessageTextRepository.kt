@@ -46,6 +46,35 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         require(maximumCachedMessages > 0)
     }
 
+    fun interface MutationLock : AutoCloseable {
+        override fun close()
+    }
+
+    private val publicationLocks = SecureContentKeyedLocks<Pair<String, String>>()
+    private val cleanupGate = java.util.concurrent.locks.ReentrantReadWriteLock(true)
+
+    fun lockPublication(accountUuid: String, messageUuid: String): MutationLock {
+        val producer = cleanupGate.readLock()
+        producer.lock()
+        val message = publicationLocks.acquire(accountUuid to messageUuid)
+        return MutationLock {
+            try {
+                message.close()
+            } finally {
+                producer.unlock()
+            }
+        }
+    }
+
+    fun lockMutationsForCleanup(): MutationLock {
+        val cleanup = cleanupGate.writeLock()
+        cleanup.lock()
+        return MutationLock { cleanup.unlock() }
+    }
+
+    private fun lockPublication(message: Message): MutationLock =
+        lockPublication(message.conversation.account.uuid, message.uuid)
+
     private data class CacheKey(
         val accountUuid: String,
         val messageUuid: String,
@@ -99,10 +128,9 @@ class SecureMessageTextRepository @JvmOverloads constructor(
      * Persists a new incoming or outgoing text Message without its plaintext body, then publishes
      * and verifies the exact protected payload. The caller may send/render only after success.
      */
-    @Synchronized
     @JvmOverloads
     @Throws(IOException::class)
-    fun publishInitial(message: Message, failure: Consumer<Reason>? = null): SecureMessagePayloadReference {
+    fun publishInitial(message: Message, failure: Consumer<Reason>? = null): SecureMessagePayloadReference = lockPublication(message).use {
         check(!message.hasProtectedTextPayload()) {
             "Protected text was already selected"
         }
@@ -128,7 +156,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 failure?.accept(Reason.SCS_METADATA_REJECTED)
                 "Unable to persist protected text metadata"
             }
-            return try {
+            try {
                 publishAndVerify(message, utf8, failure = failure)
             } catch (error: Exception) {
                 message.secureMessagePayloadMode =
@@ -147,88 +175,81 @@ class SecureMessageTextRepository @JvmOverloads constructor(
 
     /** Resolve existing evidence first, or reserve a new write for the exact historical row. */
     @JvmOverloads
-    @Synchronized
     fun retryInitialFromMam(replay: Message, uuid: String, smSlot: String? = null,
-                            ownsStream: java.util.function.BooleanSupplier = java.util.function.BooleanSupplier { true }): Reason? {
-        val plaintext = replay.bodyForSecurePublication ?: return Reason.SCS_REPLAY_BODY
+                            ownsStream: java.util.function.BooleanSupplier = java.util.function.BooleanSupplier { true }): Reason? = lockPublication(replay.conversation.account.uuid, uuid).use {
+        val plaintext = replay.bodyForSecurePublication ?: return@use Reason.SCS_REPLAY_BODY
         val utf8 = try {
             encodeForPublication(plaintext)
         } catch (_: IOException) {
-            return Reason.SCS_REPLAY_BODY
+            return@use Reason.SCS_REPLAY_BODY
         }
         val account = replay.conversation.account.uuid
         try {
-            coordinatorMonitor(coordinator) {
-                if (!ownsStream.asBoolean) return Reason.SCS_UNAVAILABLE
-                val journals = persistenceStage(Stage.SCS_RECOVERY_SCAN) {
-                    databaseBackend.getSecureMessagePayloadPublications(account, uuid)
+            if (!ownsStream.asBoolean) return@use Reason.SCS_UNAVAILABLE
+            val journals = persistenceStage(Stage.SCS_RECOVERY_SCAN) {
+                databaseBackend.getSecureMessagePayloadPublications(account, uuid)
+            }
+            if (journals.isNotEmpty()) {
+                val journal = journals.singleOrNull() ?: return@use Reason.SCS_JOURNAL_CONFLICT
+                val databaseCoordinator = coordinator as? DatabaseSecureMessagePayloadCoordinator
+                    ?: return@use Reason.SCS_UNAVAILABLE
+                val failure = persistenceStage(Stage.SCS_RECOVER_ORIGINAL) {
+                    databaseCoordinator.recoverMamOriginal(replay, journal, utf8, smSlot, ownsStream)
                 }
-                if (journals.isNotEmpty()) {
-                    val journal = journals.singleOrNull() ?: return Reason.SCS_JOURNAL_CONFLICT
-                    val databaseCoordinator = coordinator as? DatabaseSecureMessagePayloadCoordinator
-                        ?: return Reason.SCS_UNAVAILABLE
-                    val failure = persistenceStage(Stage.SCS_RECOVER_ORIGINAL) {
-                        databaseCoordinator.recoverMamOriginal(replay, journal, utf8, smSlot, ownsStream)
-                    }
-                    if (failure != null) return failure
-                }
-                if (databaseBackend.getSecureMessagePayloadMode(account, uuid) == SecureMessagePayloadMode.PROTECTED) {
-                    if (journals.isEmpty()) return Reason.SCS_PAYLOAD_VERIFY
-                    replay.uuid = uuid
-                    replay.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
-                    invalidate(account, uuid)
-                    return try {
-                        readAndCache(replay)
-                        null
-                    } catch (_: Exception) {
-                        Reason.SCS_PAYLOAD_VERIFY
-                    }
-                }
-                if (!ownsStream.asBoolean) return Reason.SCS_UNAVAILABLE
-                val reserved = persistenceStage(Stage.SCS_RESERVE) {
-                    databaseBackend.reserveMamProtectedOriginal(replay, uuid, smSlot)
-                }
-                if (!reserved) {
-                    return if (smSlot == null) databaseBackend.mamOriginalReservationFailure(replay, uuid)
-                    else Reason.SCS_RESERVATION_REJECTED
-                }
+                if (failure != null) return@use failure
+            }
+            if (databaseBackend.getSecureMessagePayloadMode(account, uuid) == SecureMessagePayloadMode.PROTECTED) {
+                if (journals.isEmpty()) return@use Reason.SCS_PAYLOAD_VERIFY
                 replay.uuid = uuid
+                replay.secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
                 invalidate(account, uuid)
-                var failedStage = Reason.SCS_STORE_WRITE
-                return try {
-                    publishAndVerify(replay, utf8) { failedStage = it }
+                return@use try {
+                    readAndCache(replay)
                     null
                 } catch (_: Exception) {
-                    failedStage
+                    Reason.SCS_PAYLOAD_VERIFY
                 }
             }
+            if (!ownsStream.asBoolean) return@use Reason.SCS_UNAVAILABLE
+            val reserved = persistenceStage(Stage.SCS_RESERVE) {
+                databaseBackend.reserveMamProtectedOriginal(replay, uuid, smSlot)
+            }
+            if (!reserved) {
+                return@use if (smSlot == null) databaseBackend.mamOriginalReservationFailure(replay, uuid)
+                else Reason.SCS_RESERVATION_REJECTED
+            }
+            replay.uuid = uuid
+            invalidate(account, uuid)
+            var failedStage = Reason.SCS_STORE_WRITE
+            try {
+                publishAndVerify(replay, utf8) { failedStage = it }
+                null
+            } catch (_: Exception) {
+                failedStage
+            }
         } catch (_: RuntimeException) {
-            return Reason.SCS_RESERVATION_WRITE
+            return@use Reason.SCS_RESERVATION_WRITE
         } finally {
             utf8.fill(0)
         }
     }
 
-    @Synchronized
-    fun recoverIncomingMucEdit(target: Message) {
+    fun recoverIncomingMucEdit(target: Message) = lockPublication(target).use {
         (coordinator as DatabaseSecureMessagePayloadCoordinator).recoverIncomingEdit(contextOf(target))
     }
 
-    @Synchronized
     fun replaceIncomingMuc(target: Message, expected: SecureMessagePayloadReference, clientId: String,
-                           occupantId: String?, admission: java.util.function.BooleanSupplier): SecureMessagePayloadReference {
+                           occupantId: String?, admission: java.util.function.BooleanSupplier): SecureMessagePayloadReference = lockPublication(target).use {
         val managed = coordinator as DatabaseSecureMessagePayloadCoordinator
         val bytes = encodeForPublication(requireNotNull(target.bodyForSecurePublication))
         try {
-            synchronized(managed) {
-                val session = managed.beginIncomingEdit(contextOf(target), expected) { replacement ->
-                    val result = databaseBackend.acceptIncomingMucEdit(target, clientId, occupantId, expected, replacement, admission)
-                    if (result != IncomingMucEditResult.ACCEPTED) throw IncomingMucEditResult.Rejected(result)
-                    true
-                }
-                invalidate(expected.accountUuid, expected.messageUuid)
-                return publishAndVerify(target, bytes, prepared = session)
+            val session = managed.beginIncomingEdit(contextOf(target), expected) { replacement ->
+                val result = databaseBackend.acceptIncomingMucEdit(target, clientId, occupantId, expected, replacement, admission)
+                if (result != IncomingMucEditResult.ACCEPTED) throw IncomingMucEditResult.Rejected(result)
+                true
             }
+            invalidate(expected.accountUuid, expected.messageUuid)
+            publishAndVerify(target, bytes, prepared = session)
         } finally {
             bytes.fill(0)
         }
@@ -238,9 +259,8 @@ class SecureMessageTextRepository @JvmOverloads constructor(
      * Replaces a protected payload for the same logical Message identity. The coordinator keeps
      * the old committed object until the new relation and secure search tokens are durable.
      */
-    @Synchronized
     @Throws(IOException::class)
-    fun replace(message: Message): SecureMessagePayloadReference {
+    fun replace(message: Message): SecureMessagePayloadReference = lockPublication(message).use {
         check(message.secureMessagePayloadMode == SecureMessagePayloadMode.PROTECTED) {
             "Protected text replacement requires a committed payload"
         }
@@ -249,14 +269,13 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         val utf8 = encodeForPublication(plaintext)
         try {
             invalidate(message.conversation.account.uuid, message.uuid)
-            return publishAndVerify(message, utf8)
+            publishAndVerify(message, utf8)
         } finally {
             // Covers failures before publishAndVerify() takes ownership of the mutable buffer.
             utf8.fill(0)
         }
     }
 
-    @Synchronized
     @Throws(IOException::class)
     private fun publishAndVerify(
         message: Message,
@@ -265,6 +284,19 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         failure: Consumer<Reason>? = null,
     ): SecureMessagePayloadReference {
         val context = contextOf(message)
+        val work = { commitAndVerify(message, context, plaintext, prepared, failure) }
+        val databaseCoordinator = coordinator as? DatabaseSecureMessagePayloadCoordinator
+        return if (databaseCoordinator == null) work()
+        else databaseCoordinator.withPublicationKeyScope(context.accountUuid, work)
+    }
+
+    private fun commitAndVerify(
+        message: Message,
+        context: SecureMessagePayloadContext,
+        plaintext: ByteArray,
+        prepared: SecureMessagePayloadWriteSession?,
+        failure: Consumer<Reason>?,
+    ): SecureMessagePayloadReference {
         val session = try {
             prepared ?: persistenceStage(Stage.SCS_STORE_BEGIN) {
                 coordinator.beginProtectedTextWrite(context)
@@ -529,17 +561,17 @@ class SecureMessageTextRepository @JvmOverloads constructor(
      * Returns the current body for an unclassified message. Protected text stays available only while its
      * verified cache entry owns the Message; otherwise it is read and terminally verified again.
      */
-    fun resolveForTransport(message: Message): String? {
+    fun resolveForTransport(message: Message): String? = lockPublication(message).use {
         try {
             rejectDurablyRetracted(message)
         } catch (_: IOException) {
-            return null
+            return@use null
         }
         val mode = message.secureMessagePayloadMode
-        if (mode == null) return message.body
-        if (mode != SecureMessagePayloadMode.PROTECTED) return null
-        if (message.hasVerifiedProtectedBody()) return message.body
-        return try {
+        if (mode == null) return@use message.body
+        if (mode != SecureMessagePayloadMode.PROTECTED) return@use null
+        if (message.hasVerifiedProtectedBody()) return@use message.body
+        try {
             readAndCache(message)
             message.body
         } catch (_: Exception) {
@@ -548,7 +580,6 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         }
     }
 
-    @Synchronized
     @Throws(IOException::class)
     fun hydrate(message: Message): Boolean {
         if (message.isRetracted ||
@@ -559,68 +590,43 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         return true
     }
 
-    @Synchronized
     fun invalidate(accountUuid: String, messageUuid: String) {
-        val iterator = cache.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.key.accountUuid == accountUuid &&
-                entry.key.messageUuid == messageUuid
-            ) {
-                entry.value.message.get()?.clearVerifiedProtectedBody()
-                iterator.remove()
-            }
-        }
-        val previewIterator = previewCache.entries.iterator()
-        while (previewIterator.hasNext()) {
-            val entry = previewIterator.next()
-            if (entry.key.accountUuid == accountUuid &&
-                entry.key.messageUuid == messageUuid
-            ) {
-                entry.value.message.get()?.clearVerifiedProtectedBody()
-                previewIterator.remove()
-            }
+        lockPublication(accountUuid, messageUuid).use {
+            invalidateCached { it.accountUuid == accountUuid && it.messageUuid == messageUuid }
         }
     }
 
-    @Synchronized
     fun invalidateConversation(accountUuid: String, messageUuids: Iterable<String>) {
         messageUuids.forEach { invalidate(accountUuid, it) }
     }
 
-    @Synchronized
     fun invalidateAccount(accountUuid: String) {
-        val iterator = cache.entries.iterator()
-        while (iterator.hasNext()) {
-            val entry = iterator.next()
-            if (entry.key.accountUuid == accountUuid) {
-                entry.value.message.get()?.clearVerifiedProtectedBody()
-                iterator.remove()
-            }
-        }
-        val previewIterator = previewCache.entries.iterator()
-        while (previewIterator.hasNext()) {
-            val entry = previewIterator.next()
-            if (entry.key.accountUuid == accountUuid) {
-                entry.value.message.get()?.clearVerifiedProtectedBody()
-                previewIterator.remove()
-            }
+        lockMutationsForCleanup().use {
+            invalidateCached { it.accountUuid == accountUuid }
         }
     }
 
-    /**
-     * Drops every process-local plaintext presentation reference owned by this repository.
-     *
-     * High Security calls this after retiring the App Master Key. Resident conversations are
-     * cleared separately, but cache entries hold strong references to their text Strings even when
-     * their Message reference is weak, so both LRUs must be emptied explicitly.
-     */
-    @Synchronized
+    /** Drops all repository-owned plaintext after High Security retires the active key. */
     fun clearTransientPlaintext() {
-        cache.values.forEach { it.message.get()?.clearVerifiedProtectedBody() }
-        previewCache.values.forEach { it.message.get()?.clearVerifiedProtectedBody() }
-        cache.clear()
-        previewCache.clear()
+        invalidateCached { true }
+    }
+
+    private inline fun invalidateCached(matches: (CacheKey) -> Boolean) {
+        val affected = synchronized(this) {
+            val messages = mutableSetOf<Message>()
+            for (entries in listOf(cache, previewCache)) {
+                val iterator = entries.entries.iterator()
+                while (iterator.hasNext()) {
+                    val entry = iterator.next()
+                    if (matches(entry.key)) {
+                        entry.value.message.get()?.let(messages::add)
+                        iterator.remove()
+                    }
+                }
+            }
+            messages
+        }
+        affected.forEach { it.clearVerifiedProtectedBody() }
     }
 
     private fun encodeForPublication(plaintext: String): ByteArray {
@@ -638,35 +644,28 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         }
     }
 
-    @Synchronized
     @Throws(IOException::class)
     private fun readAndCache(
         message: Message,
         readPlan: SecureMessagePayloadReadPlan? = null,
         pinPreview: Boolean = false,
     ): SecureMessagePayloadReference =
-        persistenceStage(Stage.REPOSITORY_HOLD, this) {
+        lockPublication(message).use {
             persistenceStage(Stage.SCS_VERIFY) {
-                readVerified(
-                    message,
-                    cacheResult = true,
-                    readPlan = readPlan,
-                    pinPreview = pinPreview,
-                )
+                try {
+                    readVerified(message, cacheResult = true, readPlan = readPlan, pinPreview = pinPreview)
+                } catch (error: Exception) {
+                    message.clearVerifiedProtectedBody()
+                    throw error
+                }
             }
         }
 
-    @Synchronized
     @Throws(IOException::class)
     private fun readForSearch(message: Message): SecureMessagePayloadReference =
-        persistenceStage(Stage.REPOSITORY_HOLD, this) {
+        lockPublication(message).use {
             persistenceStage(Stage.SCS_VERIFY) {
-                readVerified(
-                    message,
-                    cacheResult = false,
-                    readPlan = null,
-                    pinPreview = false,
-                )
+                readVerified(message, cacheResult = false, readPlan = null)
             }
         }
 
@@ -695,7 +694,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         pinPreview: Boolean = false,
     ): SecureMessagePayloadReference {
         rejectDurablyRetracted(message)
-        val generation = if (trackEditPresentation) SecureContentCryptoSessionRuntimeV1.presentationGeneration() else 0L
+        val generation = SecureContentCryptoSessionRuntimeV1.presentationGeneration()
         val context = contextOf(message)
         val persistedReference =
             if (readPlan != null) {
@@ -727,15 +726,21 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                     persistedReference.messageUuid,
                     persistedReference.contentId,
                 )
-            val cached = cache[key] ?: previewCache[key]
+            val cached = synchronized(this) { cache[key] ?: previewCache[key] }
             if (cached != null && cached.generation == generation) {
                 rejectDurablyRetracted(message)
+                if (readPlan != null &&
+                    databaseBackend.findSecureMessagePayloadReference(context.accountUuid, context.messageUuid) != persistedReference
+                ) {
+                    throw IOException("Secure protected text payload has changed")
+                }
                 applyVerifiedBody(message, cached.text, persistedReference, generation)
                 rejectDurablyRetracted(message)
                 val refreshedEntry = CacheEntry(cached.text, WeakReference(message), generation)
-                cache[key] = refreshedEntry
-                if (pinPreview) {
-                    previewCache[key] = refreshedEntry
+                synchronized(this) {
+                    checkPresentationGeneration(generation)
+                    cache[key] = refreshedEntry
+                    if (pinPreview) previewCache[key] = refreshedEntry
                 }
                 return persistedReference
             }
@@ -786,6 +791,11 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                 snapshot.metadata.namespace,
             )
             rejectDurablyRetracted(message)
+            if ((readPlan != null || persistedReference != reference) &&
+                databaseBackend.findSecureMessagePayloadReference(context.accountUuid, context.messageUuid) != reference
+            ) {
+                throw IOException("Secure protected text payload has changed")
+            }
             applyVerifiedBody(message, text, reference, generation)
             rejectDurablyRetracted(message)
             if (cacheResult) {
@@ -796,9 +806,10 @@ class SecureMessageTextRepository @JvmOverloads constructor(
                         reference.contentId,
                     )
                 val entry = CacheEntry(text, WeakReference(message), generation)
-                cache[key] = entry
-                if (pinPreview) {
-                    previewCache[key] = entry
+                synchronized(this) {
+                    checkPresentationGeneration(generation)
+                    cache[key] = entry
+                    if (pinPreview) previewCache[key] = entry
                 }
             }
             SecureTextPayload.logStage(payloadBytes, "store_read_verify", startedAt)
@@ -829,7 +840,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
             } ?: previewCache.entries.firstOrNull {
                 it.key.accountUuid == accountUuid && it.key.messageUuid == message.uuid
             }
-        if (cached != null) {
+        if (cached != null && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(cached.value.generation)) {
             previewCache[cached.key] =
                 CacheEntry(cached.value.text, WeakReference(message), cached.value.generation)
         }
@@ -841,14 +852,20 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         reference: SecureMessagePayloadReference,
         generation: Long,
     ) {
-        if (message.isModerated || message.isRetracted) return
-        if (trackEditPresentation) {
-            if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
-                throw IOException("Protected edit presentation was revoked")
+        synchronized(message) {
+            if (message.isModerated || message.isRetracted) return
+            checkPresentationGeneration(generation)
+            if (trackEditPresentation) {
+                message.setVerifiedEditPresentation(text, reference, generation)
+            } else {
+                message.setVerifiedProtectedBody(text)
             }
-            message.setVerifiedEditPresentation(text, reference, generation)
-        } else {
-            message.setVerifiedProtectedBody(text)
+        }
+    }
+
+    private fun checkPresentationGeneration(generation: Long) {
+        if (!SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+            throw IOException("Protected edit presentation was revoked")
         }
     }
 

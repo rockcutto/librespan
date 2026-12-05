@@ -13,6 +13,46 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE, sdk = 34)
 public class MamP0PersistenceRegressionTest {
+    @Test public void finWithFiftyReservedWritesDoesNotMoveTheRange() throws Exception {
+        var h = new MamTestHarness();
+        h.join();
+        var page = h.query(0).persistence;
+        var pending = new java.util.ArrayList<MamPersistenceBarrier.Result>();
+        for (int i = 0; i < 50; i++) pending.add(page.beginResult());
+        h.finishMessages(0, true, 1, 50);
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+        assertEquals(MamPersistenceBarrier.Failure.IN_FLIGHT, page.failure());
+        for (var result : pending) {
+            result.complete(true);
+            result.close();
+        }
+        assertFalse(page.finishPage());
+        assertNotNull(h.f.room.getMucRecoveryAnchor());
+    }
+
+    @Test public void fiftyQueuedResultsPublishBeforeThePageCanConfirm() throws Exception {
+        var h = new MamTestHarness();
+        h.join();
+        var packets = new java.util.ArrayList<im.conversations.android.xmpp.model.stanza.Message>();
+        var reservations = new java.util.ArrayList<eu.siacs.conversations.parser.MessageParser.QueuedMamResult>();
+        for (int n = 1; n <= 50; n++) {
+            var packet = h.envelope(h.id(0), n, h.floorTime + 1_000L * n);
+            packets.add(packet);
+            reservations.add(h.parser.reserveMamResult(packet));
+        }
+        assertEquals(0, h.service.writes);
+        assertTrue(h.query(0).persistence.hasInFlightWork());
+        for (int i = 0; i < packets.size(); i++) {
+            try (var reservation = reservations.get(i)) {
+                h.parser.accept(packets.get(i), reservation);
+            }
+        }
+        h.finishMessages(0, true, 1, 50);
+        assertEquals(50, h.service.writes);
+        assertEquals(50, h.service.rows.size());
+        assertNull(h.f.room.getMucRecoveryAnchor());
+    }
+
     @Test public void failedLastResultCannotClearAnchorAndFreshRetryCanComplete() throws Exception {
         var h = new MamTestHarness(); h.join(); h.service.failureAt = 3;
         for (int n = 1; n <= 3; n++) h.result(0, n);

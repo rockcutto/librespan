@@ -39,7 +39,6 @@ internal class AccountProtectedSecureContentRecoveryStore(
         "secure_content_recovery_v1", Context.MODE_PRIVATE,
     )
 
-    @Synchronized
     fun create(
         operation: SecureContentRecoveryOperation,
         context: SecureContentCryptoContext,
@@ -56,7 +55,6 @@ internal class AccountProtectedSecureContentRecoveryStore(
         return record
     }
 
-    @Synchronized
     fun advance(
         record: SecureContentRecoveryRecord,
         phase: SecureContentRecoveryPhase,
@@ -92,14 +90,14 @@ internal class AccountProtectedSecureContentRecoveryStore(
         val records = mutableListOf<SecureContentRecoveryRecord>()
         val unreadableAccountUuids = mutableSetOf<String>()
         var hasUnattributableRecord = false
-        preferences.all.keys
-            .filter { it.startsWith("record.") }
-            .forEach { key ->
-                val record = read(key)
+        preferences.all
+            .filterKeys { it.startsWith("record.") }
+            .forEach { (key, value) ->
+                val record = read(key, value as? String)
                 if (record != null) {
                     records.add(record)
                 } else {
-                    val accountUuid = routingAccountUuid(key)
+                    val accountUuid = routingAccountUuid(key, value as? String)
                     if (accountUuid == null) {
                         hasUnattributableRecord = true
                     } else {
@@ -110,9 +108,9 @@ internal class AccountProtectedSecureContentRecoveryStore(
         return RecoveryScan(records, unreadableAccountUuids, hasUnattributableRecord)
     }
 
-    private fun routingAccountUuid(key: String): String? {
+    private fun routingAccountUuid(key: String, outer: String?): String? {
+        if (outer == null) return null
         return try {
-        val outer = preferences.getString(key, null) ?: return null
         val header = JSONObject(
             String(Base64.decode(outer, Base64.NO_WRAP), StandardCharsets.ISO_8859_1),
         )
@@ -136,9 +134,9 @@ internal class AccountProtectedSecureContentRecoveryStore(
         val hasUnattributableRecord: Boolean,
     )
 
-    private fun read(key: String): SecureContentRecoveryRecord? {
+    private fun read(key: String, outer: String?): SecureContentRecoveryRecord? {
+        if (outer == null) return null
         return try {
-        val outer = preferences.getString(key, null) ?: return null
         val header = JSONObject(String(Base64.decode(outer, Base64.NO_WRAP), StandardCharsets.ISO_8859_1))
         val accountUuid = header.optString("account", "")
         val transactionId = header.optString("transaction", "")
@@ -160,8 +158,12 @@ internal class AccountProtectedSecureContentRecoveryStore(
             .put("account", accountUuid)
             .put("transaction", record.transactionId)
             .put("payload", Base64.encodeToString(protected, Base64.NO_WRAP))
-        preferences.edit().putString(recordKey(accountUuid, record.transactionId),
-            Base64.encodeToString(outer.toString().toByteArray(StandardCharsets.ISO_8859_1), Base64.NO_WRAP)).commit()
+        val value = Base64.encodeToString(outer.toString().toByteArray(StandardCharsets.ISO_8859_1), Base64.NO_WRAP)
+        synchronized(this) {
+            val key = recordKey(accountUuid, record.transactionId)
+            if (preferences.contains(key) == allowCreate) return false
+            preferences.edit().putString(key, value).commit()
+        }
     } catch (_: Exception) { false }
     }
 

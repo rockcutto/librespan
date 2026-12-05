@@ -1,0 +1,119 @@
+package eu.siacs.conversations.storage.secure
+
+import android.content.Context
+import android.content.SharedPreferences
+import com.google.crypto.tink.Aead
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(manifest = Config.NONE, sdk = [34])
+class SecureContentMetadataCommitTest {
+    @Test
+    fun readersSeeOnlyCommittedMetadataWhileWriterWaits() {
+        exerciseCommit(writeSucceeds = true)
+    }
+
+    @Test
+    fun failedInitialCommitRestoresBothRecordAndRelation() {
+        exerciseCommit(writeSucceeds = false)
+    }
+
+    @Test
+    fun aSlowCryptoPreparationDoesNotOwnTheMetadataWriterOrCacheMonitor() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val preferences = ctx.getSharedPreferences("metadata-crypto", Context.MODE_PRIVATE)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val fast = object : Aead {
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray) = plaintext.copyOf()
+            override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
+        }
+        val store = AccountProtectedSecureContentMetadataStore(preferences, { fast }) { account ->
+            if (account == "slow") {
+                entered.countDown()
+                check(resume.await(5, TimeUnit.SECONDS))
+            }
+            fast
+        }
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val first = pool.submit {
+                store.create(SecureContentMetadata(accountUuid = "slow", contentId = "first"), null)
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            pool.submit {
+                assertNull(store.find("slow", "first"))
+                store.create(SecureContentMetadata(accountUuid = "other", contentId = "second"), null)
+                assertNotNull(store.find("other", "second"))
+            }.get(5, TimeUnit.SECONDS)
+            resume.countDown()
+            first.get(5, TimeUnit.SECONDS)
+            assertNotNull(store.find("slow", "first"))
+        } finally {
+            resume.countDown()
+            pool.shutdownNow()
+        }
+    }
+
+    private fun exerciseCommit(writeSucceeds: Boolean) {
+        val ctx = RuntimeEnvironment.getApplication()
+        val backing = ctx.getSharedPreferences("metadata-commit", Context.MODE_PRIVATE)
+        val entered = CountDownLatch(1)
+        val resume = CountDownLatch(1)
+        val blockOnce = AtomicBoolean(true)
+        val paused = object : SharedPreferences by backing {
+            override fun edit(): SharedPreferences.Editor {
+                val delegate = backing.edit()
+                return object : SharedPreferences.Editor by delegate {
+                    override fun putString(key: String, value: String?): SharedPreferences.Editor {
+                        delegate.putString(key, value)
+                        return this
+                    }
+
+                    override fun commit(): Boolean {
+                        val committed = delegate.commit()
+                        if (!blockOnce.compareAndSet(true, false)) return committed
+                        entered.countDown()
+                        check(resume.await(5, TimeUnit.SECONDS))
+                        return committed && writeSucceeds
+                    }
+                }
+            }
+        }
+        val aead = object : Aead {
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray) = plaintext.copyOf()
+            override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
+        }
+        val store = AccountProtectedSecureContentMetadataStore(paused, { aead }, { aead })
+        val metadata = SecureContentMetadata(accountUuid = "account", messageUuid = "message", contentId = "content")
+        val pool = Executors.newFixedThreadPool(2)
+        try {
+            val writer = pool.submit<Boolean> {
+                runCatching { store.create(metadata, null) }.isSuccess
+            }
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            pool.submit {
+                assertNull(store.find("account", "content"))
+                assertTrue(store.findByMessageUuid("account", "message").isEmpty())
+            }.get(5, TimeUnit.SECONDS)
+            resume.countDown()
+            assertEquals(writeSucceeds, writer.get(5, TimeUnit.SECONDS))
+            val reopened = AccountProtectedSecureContentMetadataStore(backing, { aead }, { aead })
+            val expected = if (writeSucceeds) listOf("content") else emptyList()
+            assertEquals(expected, reopened.findByMessageUuid("account", "message").map { it.contentId })
+            assertEquals(writeSucceeds, reopened.find("account", "content") != null)
+        } finally {
+            resume.countDown()
+            pool.shutdownNow()
+        }
+    }
+}

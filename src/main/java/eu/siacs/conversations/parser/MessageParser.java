@@ -721,8 +721,47 @@ public class MessageParser extends AbstractParser
         return false;
     }
 
+    public static final class QueuedMamResult implements AutoCloseable {
+        private final MessageArchiveService.Query query;
+        private final eu.siacs.conversations.services.MamPersistenceBarrier.Result result;
+
+        private QueuedMamResult(MessageArchiveService.Query query,
+                eu.siacs.conversations.services.MamPersistenceBarrier.Result result) {
+            this.query = query;
+            this.result = result;
+        }
+
+        public boolean checksProtectedIdentity() {
+            return result != null && query.isIdentityRepair();
+        }
+
+        @Override
+        public void close() {
+            if (result != null) {
+                result.close();
+                query.recoveryResultFinished();
+            }
+        }
+    }
+
+    /** Reserve page work before the stream is allowed to deliver the matching FIN. */
+    public QueuedMamResult reserveMamResult(final im.conversations.android.xmpp.model.stanza.Message packet) {
+        final Element wrapper = MessageArchiveService.Version.findResult(packet);
+        if (wrapper == null) return null;
+        final var query = mXmppConnectionService.getMessageArchiveService().findQuery(wrapper.getAttribute("queryid"));
+        if (query == null || query.getAccount() != account || !query.validFrom(packet.getFrom())) {
+            return new QueuedMamResult(query, null);
+        }
+        return new QueuedMamResult(query, query.beginMamResult());
+    }
+
     @Override
     public void accept(final im.conversations.android.xmpp.model.stanza.Message original) {
+        accept(original, null);
+    }
+
+    public void accept(final im.conversations.android.xmpp.model.stanza.Message original,
+            QueuedMamResult queued) {
         final long __uiSource = UiPerformanceDiagnostics.pushSource(UiPerformanceDiagnostics.MESSAGE);
         try {
         if (handleErrorMessage(account, original)) {
@@ -744,8 +783,7 @@ public class MessageParser extends AbstractParser
         final Element result = MessageArchiveService.Version.findResult(original);
         final String queryId = result == null ? null : result.getAttribute("queryid");
         final MessageArchiveService.Query query =
-                queryId == null
-                        ? null
+                queued != null ? queued.query : queryId == null ? null
                         : mXmppConnectionService.getMessageArchiveService().findQuery(queryId);
         if (result != null && query == null) {
             mXmppConnectionService.getMessageArchiveService().observeUnmatchedRecoveryResult(
@@ -761,8 +799,8 @@ public class MessageParser extends AbstractParser
         }
         // A forged cross-account/sender result must not acquire work in another Query.
         if (query != null && !query.admitsRecoveryEnvelope(account, original.getFrom(), ownsInboundStream.getAsBoolean(), false)) return;
-        final var mamResult = query == null ? null : query.beginMamResult();
-        if (query != null && mamResult == null) {
+        final var mamResult = queued != null ? queued.result : query == null ? null : query.beginMamResult();
+        if (query != null && (mamResult == null || !mamResult.isOpen())) {
             query.observeTransport(MamDiagnostics.Transport.RESULT_PAGE_CLOSED);
             return;
         }
@@ -1841,80 +1879,89 @@ public class MessageParser extends AbstractParser
                     }
                     final boolean duplicate = conversation.hasDuplicateMessage(message);
                     if (authorizedTarget && !duplicate) {
-                        synchronized (replacedMessage) {
-                            final var monitorHold = ContentPersistenceDiagnostics.begin(
-                                    ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, replacedMessage);
-                            final long correctionHold = UiPerformanceDiagnostics.begin(
-                                    UiPerformanceDiagnostics.MESSAGE_CORRECTION_HOLD);
-                            try {
-                            if (mamResult != null) {
-                                // A resident object may predate background protected-text promotion.
-                                mXmppConnectionService.databaseBackend.loadSecureMessagePayloadModes(
-                                        account.getUuid(), List.of(replacedMessage));
-                            }
-                            final String uuid = replacedMessage.getUuid();
-                            final boolean protectedReplacement =
-                                    replacedMessage.hasProtectedTextPayload();
-                            if (protectedReplacement && conversationMultiMode && isTypeGroupChat) {
-                                finishIncomingMucEdit(query, mamResult, IncomingMucEditResult.RETRYABLE_FAILURE);
-                                return;
-                            }
-                            if (!protectedReplacement && !conversation.tracksMucUnread()) {
-                                replacedMessage.setUuid(UUID.randomUUID().toString());
-                            }
-                            replacedMessage.setBody(message.getBody());
-                            replacedMessage.setStylingDisabled(message.isStylingDisabled());
-                            replacedMessage.setMessageMarkup(message.getMessageMarkup());
-                            // we store the IDs of the replacing message. This is essentially unused
-                            // today (only the fact that there are _some_ edits causes the edit icon
-                            // to appear)
-                            replacedMessage.putEdited(message.getRemoteMsgId(), message.getServerMsgId(),
-                                    query != null && query.muc() && archiveTimestamp != null
-                                            ? archiveTimestamp : 0);
+                        if (mamResult != null) {
+                            // A resident object may predate background protected-text promotion.
+                            mXmppConnectionService.databaseBackend.loadSecureMessagePayloadModes(
+                                    account.getUuid(), List.of(replacedMessage));
+                        }
+                        final var repository = replacedMessage.hasProtectedTextPayload()
+                                || XmppConnectionService.isProtectedTextCandidate(replacedMessage)
+                                ? mXmppConnectionService.getSecureMessageTextRepository() : null;
+                        try (var publication = repository == null ? null
+                                : repository.lockPublication(account.getUuid(), replacedMessage.getUuid())) {
+                            synchronized (replacedMessage) {
+                                final var monitorHold = ContentPersistenceDiagnostics.begin(
+                                        ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, replacedMessage);
+                                final long correctionHold = UiPerformanceDiagnostics.begin(
+                                        UiPerformanceDiagnostics.MESSAGE_CORRECTION_HOLD);
+                                try {
+                                    final String uuid = replacedMessage.getUuid();
+                                    final boolean protectedReplacement =
+                                            replacedMessage.hasProtectedTextPayload();
+                                    if (protectedReplacement && conversationMultiMode && isTypeGroupChat) {
+                                        finishIncomingMucEdit(query, mamResult, IncomingMucEditResult.RETRYABLE_FAILURE);
+                                        return;
+                                    }
+                                    if (!protectedReplacement && !conversation.tracksMucUnread()) {
+                                        replacedMessage.setUuid(UUID.randomUUID().toString());
+                                    }
+                                    replacedMessage.setBody(message.getBody());
+                                    replacedMessage.setStylingDisabled(message.isStylingDisabled());
+                                    replacedMessage.setMessageMarkup(message.getMessageMarkup());
+                                    // we store the IDs of the replacing message. This is essentially unused
+                                    // today (only the fact that there are _some_ edits causes the edit icon
+                                    // to appear)
+                                    replacedMessage.putEdited(message.getRemoteMsgId(), message.getServerMsgId(),
+                                            query != null && query.muc() && archiveTimestamp != null
+                                                    ? archiveTimestamp : 0);
 
-                            // we used to call
-                            // `replacedMessage.setServerMsgId(message.getServerMsgId());` so during
-                            // catchup we could start from the edit; not the original message
-                            // however this caused problems for things like reactions that refer to
-                            // the serverMsgId
+                                    // we used to call
+                                    // `replacedMessage.setServerMsgId(message.getServerMsgId());` so during
+                                    // catchup we could start from the edit; not the original message
+                                    // however this caused problems for things like reactions that refer to
+                                    // the serverMsgId
 
-                            replacedMessage.setEncryption(message.getEncryption());
-                            if (replacedMessage.getStatus() == Message.STATUS_RECEIVED
-                                    && !conversation.tracksMucUnread()) {
-                                replacedMessage.markUnread();
-                            }
-                            extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet);
-                            if (protectedReplacement) {
-                                final boolean saved = mXmppConnectionService.replaceIncomingProtectedMessage(
-                                        replacedMessage, uuid);
-                                mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
-                                if (!saved) {
-                                    replacedMessage.clearVerifiedProtectedBody();
-                                    notify = false;
+                                    replacedMessage.setEncryption(message.getEncryption());
+                                    if (replacedMessage.getStatus() == Message.STATUS_RECEIVED
+                                            && !conversation.tracksMucUnread()) {
+                                        replacedMessage.markUnread();
+                                    }
+                                    extractChatState(mXmppConnectionService.find(account, counterpart.asBareJid(), nextCounterpart), isTypeGroupChat, packet);
+                                    if (protectedReplacement) {
+                                        final boolean saved = mXmppConnectionService.replaceIncomingProtectedMessage(
+                                                replacedMessage, uuid);
+                                        mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                                        if (!saved) {
+                                            replacedMessage.clearVerifiedProtectedBody();
+                                            if (query == null && !eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
+                                                throw new XmppConnection.InboundPersistenceException();
+                                            }
+                                            notify = false;
+                                        }
+                                    } else if (mamResult != null ||
+                                            eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
+                                        final boolean saved = mXmppConnectionService.updateMamMessage(replacedMessage, uuid);
+                                        if (!saved) replacedMessage.setUuid(uuid);
+                                        mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                                    } else {
+                                        mXmppConnectionService.updateMessage(replacedMessage, uuid);
+                                    }
+                                    if (mXmppConnectionService.confirmMessages()
+                                            && replacedMessage.getStatus() == Message.STATUS_RECEIVED
+                                            && (replacedMessage.trusted()
+                                                    || replacedMessage
+                                                            .isPrivateMessage()) // TODO do we really want
+                                            // to send receipts for all
+                                            // PMs?
+                                            && remoteMsgId != null
+                                            && !selfAddressed
+                                            && !isTypeGroupChat) {
+                                        processMessageReceipts(account, packet, remoteMsgId, query);
+                                    }
+                                } finally {
+                                    UiPerformanceDiagnostics.end(correctionHold);
+                                    ContentPersistenceDiagnostics.end(monitorHold);
                                 }
-                            } else if (mamResult != null ||
-                                    eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
-                                final boolean saved = mXmppConnectionService.updateMamMessage(replacedMessage, uuid);
-                                if (!saved) replacedMessage.setUuid(uuid);
-                                mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
-                            } else {
-                                mXmppConnectionService.updateMessage(replacedMessage, uuid);
-                            }
-                            if (mXmppConnectionService.confirmMessages()
-                                    && replacedMessage.getStatus() == Message.STATUS_RECEIVED
-                                    && (replacedMessage.trusted()
-                                            || replacedMessage
-                                                    .isPrivateMessage()) // TODO do we really want
-                                    // to send receipts for all
-                                    // PMs?
-                                    && remoteMsgId != null
-                                    && !selfAddressed
-                                    && !isTypeGroupChat) {
-                                processMessageReceipts(account, packet, remoteMsgId, query);
-                            }
-                            } finally {
-                                UiPerformanceDiagnostics.end(correctionHold);
-                                ContentPersistenceDiagnostics.end(monitorHold);
                             }
                         }
                         mXmppConnectionService.getNotificationService().updateNotification();
@@ -2311,10 +2358,18 @@ public class MessageParser extends AbstractParser
                                     + message.getCounterpart()
                                     + ". serverMsgIdUpdated="
                                     + serverMsgIdUpdated);
-                    if (liveOriginal || mamResult != null ||
-                            eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
+                    final boolean protectedLiveDuplicate = query == null && !liveOriginal
+                            && XmppConnectionService.isProtectedTextCandidate(message)
+                            && mXmppConnectionService.databaseBackend.getSecureMessagePayloadMode(
+                                    account.getUuid(), duplicate.getUuid()) != null;
+                    if (liveOriginal || mamResult != null || protectedLiveDuplicate
+                            || eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                         boolean durable = mXmppConnectionService.isMamMessagePersisted(duplicate);
                         final boolean alreadyDurable = durable;
+                        if (!durable && protectedLiveDuplicate
+                                && !eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
+                            throw new XmppConnection.InboundPersistenceException();
+                        }
                         if (!durable && liveOriginal) {
                             if ((provenSmSlot == null && message.getRoomStanzaId() == null)
                                     || mXmppConnectionService.retryProtectedMucOriginal(
@@ -2388,6 +2443,7 @@ public class MessageParser extends AbstractParser
                     return;
                 }
                 if (query == null) {
+                    if (!ownsInboundStream.getAsBoolean()) throw new XmppConnection.InboundPersistenceException();
                     mamPersisted = mXmppConnectionService.persistIncomingMessage(message);
                     if (!mamPersisted && message.getHistoricalDistinctInsert() != null) {
                         final Message winner = mXmppConnectionService.databaseBackend
@@ -2418,8 +2474,8 @@ public class MessageParser extends AbstractParser
                                     : MamDiagnostics.ArchiveIdentityOutcome.DISTINCT_NOT_DURABLE);
                 }
             }
-            if (mamPersisted && query != null && query.muc()
-                    && (!ownsInboundStream.getAsBoolean() || !query.ownsMucResult())) {
+            if (mamPersisted && (!ownsInboundStream.getAsBoolean()
+                    || query != null && query.muc() && !query.ownsMucResult())) {
                 message.clearVerifiedProtectedBody();
                 mamOutcome(query, mamResult, false, MamDiagnostics.Reason.OWNER_CHANGED);
                 return;
@@ -2427,8 +2483,10 @@ public class MessageParser extends AbstractParser
             if (mamPersisted && query != null) query.noteStoredMessage();
             mamOutcome(mamResult, mamPersisted);
             if (!mamPersisted) {
-                // Fail closed: transient parser plaintext must never surface when protected
-                // publication failed or remains ambiguous.
+                if (query == null && XmppConnectionService.isProtectedTextCandidate(message)
+                        && !eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
+                    throw new XmppConnection.InboundPersistenceException();
+                }
                 return;
             }
 
@@ -2917,10 +2975,10 @@ public class MessageParser extends AbstractParser
                         query.noteRecoveryFailure(MamDiagnostics.Reason.OMEMO_PERSISTENCE);
                         mamResult.complete(false);
                     }
-                    mamResult.close();
+                    if (queued == null) mamResult.close();
                 }
                 if (query != null) {
-                    query.recoveryResultFinished();
+                    if (queued == null) query.recoveryResultFinished();
                     query.diagnostics.parsed(mamParseStarted);
                 }
             } finally {

@@ -12,6 +12,7 @@ final class MamRecoveryActivity {
     private long busySince;
     private long localMillis;
     private long localAtSend;
+    private long lastLocalProgressUptime;
     private int admitted;
     private int processing;
     private boolean rejected;
@@ -30,25 +31,34 @@ final class MamRecoveryActivity {
         lastProgress = Math.max(lastProgress, now);
     }
 
-    void start(long now) {
+    void start(long now, long uptime) {
         admitted++;
-        if (processing++ == 0) busySince = now;
+        if (processing++ == 0) {
+            busySince = now;
+            lastLocalProgressUptime = uptime;
+        }
     }
 
-    void end(long now) {
+    void end(long now, long uptime) {
         if (--processing == 0) localMillis += Math.max(0, now - busySince);
         lastProgress = Math.max(lastProgress, now);
+        lastLocalProgressUptime = Math.max(lastLocalProgressUptime, uptime);
     }
 
     private long localMillis(long now) {
         return localMillis + (processing == 0 ? 0 : Math.max(0, now - busySince));
     }
 
-    Deadline deadline(long now, long idleBudget, long networkBudget, long localBudget) {
+    Deadline deadline(long now, long uptime, long workerProgressUptime,
+                      long idleBudget, long networkBudget, long localStallBudget) {
         final long local = localMillis(now);
         final long network = sentAt < 0 ? 0 : Math.max(0, now - sentAt - (local - localAtSend));
         if (processing > 0) {
-            return new Deadline(Math.min(1_000, localBudget - local), Phase.LOCAL_PROCESSING,
+            // The ordered SCS worker can be finishing an earlier page for this account.
+            // Completion renews the stall budget. Merely admitting later packets does not.
+            final long progress = Math.max(lastLocalProgressUptime, workerProgressUptime);
+            final long stalled = Math.max(0, uptime - progress);
+            return new Deadline(Math.min(1_000, localStallBudget - stalled), Phase.LOCAL_PROCESSING,
                     admitted, processing, local, network);
         }
         final Phase phase = admitted == 0 && rejected ? Phase.RESULTS_REJECTED

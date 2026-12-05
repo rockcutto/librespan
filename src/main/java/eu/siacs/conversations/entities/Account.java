@@ -100,7 +100,7 @@ public class Account extends AbstractEntity implements AvatarService.Avatarable 
     private String rosterVersion;
     private String displayName = null;
     private volatile AxolotlService axolotlService = null;
-    private XmppConnection xmppConnection = null;
+    private volatile XmppConnection xmppConnection = null;
     private long mEndGracePeriod = 0L;
     private String otrFingerprint;
     private final Map<Jid, Bookmark> bookmarks = new HashMap<>();

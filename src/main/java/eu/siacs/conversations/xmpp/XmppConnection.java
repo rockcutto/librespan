@@ -51,7 +51,10 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -196,7 +199,7 @@ public class XmppConnection implements Runnable {
     private XmlReader tagReader;
     private TagWriter tagWriter = new TagWriter();
     private boolean shouldAuthenticate = true;
-    private boolean inSmacksSession = false;
+    private volatile boolean inSmacksSession = false;
     private boolean quickStartInProgress = false;
 
     private enum ClientStateIndicationState {
@@ -208,11 +211,67 @@ public class XmppConnection implements Runnable {
     private ClientStateIndicationState clientStateIndicationState =
             ClientStateIndicationState.ACTIVE;
     private volatile boolean isBound = false;
-    private boolean offlineMessagesRetrieved = false;
+    private volatile boolean offlineMessagesRetrieved = false;
     private im.conversations.android.xmpp.model.streams.Features streamFeatures;
     private im.conversations.android.xmpp.model.streams.Features boundStreamFeatures;
     private StreamId streamId = null;
-    private int stanzasReceived = 0;
+    private volatile int stanzasReceived = 0;
+    private final InboundSmSequence inboundSequence = new InboundSmSequence();
+    private final ThreadLocal<InboundWork> inboundWork = new ThreadLocal<>();
+    private static final ThreadLocal<InboundIq> INBOUND_IQ = new ThreadLocal<>();
+    private volatile boolean smCatchupCompletionQueued;
+
+    // Keeps queued publications serialized across attempts for the same Account object.
+    private static final java.util.WeakHashMap<Account, ScsInboundWorker> SCS_WORKERS =
+            new java.util.WeakHashMap<>();
+    private final ScsInboundWorker scsInboundWorker;
+
+    private static final class ScsInboundWorker {
+        private final AtomicInteger pending = new AtomicInteger();
+        private volatile long lastProgressUptime;
+        private final ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                0, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(512),
+                action -> new Thread(action, "XMPP SCS persistence"));
+
+        boolean hasPending() {
+            return pending.get() != 0;
+        }
+
+        void execute(Runnable action) {
+            pending.incrementAndGet();
+            try {
+                executor.execute(() -> {
+                    try {
+                        action.run();
+                        lastProgressUptime = SystemClock.uptimeMillis();
+                    } finally {
+                        pending.decrementAndGet();
+                    }
+                });
+            } catch (RejectedExecutionException full) {
+                pending.decrementAndGet();
+                throw full;
+            }
+        }
+    }
+
+    public long getLastScsInboundProgressUptime() {
+        return scsInboundWorker.lastProgressUptime;
+    }
+
+    private record InboundWork(long generation, String epoch, int slot) {}
+
+    private static final class InboundIq {
+        private final XmppConnection connection;
+        private final int slot;
+        private boolean deferred;
+
+        private InboundIq(XmppConnection connection, int slot) {
+            this.connection = connection;
+            this.slot = slot;
+        }
+    }
+
     private int stanzasSent = 0;
     private int stanzasSentBeforeAuthentication;
     private volatile long lastPacketReceived = 0;
@@ -239,7 +298,7 @@ public class XmppConnection implements Runnable {
 
     private final Consumer<Presence> presenceListener;
     private final Consumer<Iq> unregisteredIqListener;
-    private final Consumer<im.conversations.android.xmpp.model.stanza.Message> messageListener;
+    private final MessageParser messageListener;
     private OnStatusChanged statusListener = null;
     private final Runnable bindListener;
     private OnMessageAcknowledged acknowledgedListener = null;
@@ -265,6 +324,9 @@ public class XmppConnection implements Runnable {
         this.presenceListener = new PresenceParser(service, account);
         this.unregisteredIqListener = new IqParser(service, account);
         this.messageListener = new MessageParser(service, account, this::ownsInboundMessage);
+        synchronized (SCS_WORKERS) {
+            this.scsInboundWorker = SCS_WORKERS.computeIfAbsent(account, ignored -> new ScsInboundWorker());
+        }
         this.bindListener = new BindProcessor(service, account);
     }
 
@@ -340,6 +402,8 @@ public class XmppConnection implements Runnable {
     public void prepareNewConnection() {
         synchronized (this) {
             connectionAttemptGeneration++;
+            inboundSequence.reset(stanzasReceived);
+            smCatchupCompletionQueued = false;
             connectionAttemptTerminated = false;
             connectionAttemptStarted = SystemClock.elapsedRealtime();
             this.lastConnectionStarted = connectionAttemptStarted;
@@ -900,39 +964,15 @@ public class XmppConnection implements Runnable {
                 processEnabled(enabled);
             } else if (nextTag.isStart("r", Namespace.STREAM_MANAGEMENT)) {
                 reader.readElement(nextTag);
-                if (Config.EXTENDED_SM_LOGGING) {
-                    Log.d(
-                            Config.LOGTAG,
-                            account.getJid().asBareJid()
-                                    + ": acknowledging stanza #"
-                                    + this.stanzasReceived);
-                }
-                final Ack ack = new Ack(this.stanzasReceived);
-                tagWriter.writeStanzaAsync(ack);
+                acknowledgeInboundRequest();
             } else if (nextTag.isStart("a", Namespace.STREAM_MANAGEMENT)) {
-                boolean accountUiNeedsRefresh = false;
-                synchronized (NotificationService.CATCHUP_LOCK) {
-                    if (mWaitingForSmCatchup.compareAndSet(true, false)) {
-                        final int messageCount = mSmCatchupMessageCounter.get();
-                        final int pendingIQs = packetCallbacks.size();
-                        Log.d(
-                                Config.LOGTAG,
-                                account.getJid().asBareJid()
-                                        + ": SM catchup complete (messages="
-                                        + messageCount
-                                        + ", pending IQs="
-                                        + pendingIQs
-                                        + ")");
-                        accountUiNeedsRefresh = true;
-                        if (messageCount > 0) {
-                            mXmppConnectionService
-                                    .getNotificationService()
-                                    .finishBacklog(true, account);
-                        }
+                if (mWaitingForSmCatchup.get() && !smCatchupCompletionQueued) {
+                    smCatchupCompletionQueued = true;
+                    if (scsInboundWorker.hasPending()) {
+                        queueScsInbound(-1, this::finishInboundSmCatchup, () -> {});
+                    } else {
+                        finishInboundSmCatchup();
                     }
-                }
-                if (accountUiNeedsRefresh) {
-                    mXmppConnectionService.updateAccountUi();
                 }
                 final var ack = reader.readElement(nextTag, Ack.class);
                 lastPacketReceived = SystemClock.elapsedRealtime();
@@ -969,6 +1009,42 @@ public class XmppConnection implements Runnable {
         // closing tag ends this attempt even if nested TLS cleanup subsequently blocks.
         if (nextTag == null || nextTag.isEnd("stream")) {
             finishStreamState(reader);
+        }
+    }
+
+    private synchronized void acknowledgeInboundRequest() {
+        if (!ownsInboundMessage()) return;
+        final int handled = inboundSequence.requestAck();
+        if (Config.EXTENDED_SM_LOGGING) {
+            Log.d(Config.LOGTAG, account.getJid().asBareJid() + ": acknowledging stanza #" + handled);
+        }
+        tagWriter.writeStanzaAsync(new Ack(handled));
+    }
+
+    private void finishInboundSmCatchup() {
+        boolean accountUiNeedsRefresh = false;
+        synchronized (NotificationService.CATCHUP_LOCK) {
+            if (ownsInboundMessage() && mWaitingForSmCatchup.compareAndSet(true, false)) {
+                final int messageCount = mSmCatchupMessageCounter.get();
+                final int pendingIQs = packetCallbacks.size();
+                Log.d(
+                        Config.LOGTAG,
+                        account.getJid().asBareJid()
+                                + ": SM catchup complete (messages="
+                                + messageCount
+                                + ", pending IQs="
+                                + pendingIQs
+                                + ")");
+                accountUiNeedsRefresh = true;
+                if (messageCount > 0) {
+                    mXmppConnectionService
+                            .getNotificationService()
+                            .finishBacklog(true, account);
+                }
+            }
+        }
+        if (accountUiNeedsRefresh) {
+            mXmppConnectionService.updateAccountUi();
         }
     }
 
@@ -1365,12 +1441,14 @@ public class XmppConnection implements Runnable {
     /** Local delivery slot survives a stream resume. Never persist the server's resume token. */
     public synchronized String inboundMucDeliveryUuid() {
         if (!inSmacksSession || inboundSmEpoch == null || !ownsInboundMessage()) return null;
-        return java.util.UUID.nameUUIDFromBytes((inboundSmEpoch + "/" + stanzasReceived)
+        final var work = inboundWork.get();
+        final int slot = work == null ? stanzasReceived : work.slot();
+        if (slot < 0) return null;
+        return java.util.UUID.nameUUIDFromBytes((inboundSmEpoch + "/" + slot)
                 .getBytes(java.nio.charset.StandardCharsets.UTF_8)).toString();
     }
 
     private void processEnabled(final Enabled enabled) {
-        inboundSmEpoch = java.util.UUID.randomUUID().toString();
         final StreamId streamId = getStreamId(enabled);
         if (streamId == null) {
             Log.d(Config.LOGTAG, account.getJid().asBareJid() + ": stream management enabled");
@@ -1381,9 +1459,14 @@ public class XmppConnection implements Runnable {
                             + ": stream management enabled. resume at: "
                             + streamId.location);
         }
-        this.streamId = streamId;
-        this.stanzasReceived = 0;
-        this.inSmacksSession = true;
+        synchronized (this) {
+            if (!ownsInboundMessage()) return;
+            this.streamId = streamId;
+            this.inboundSmEpoch = java.util.UUID.randomUUID().toString();
+            this.inboundSequence.reset(0);
+            this.stanzasReceived = 0;
+            this.inSmacksSession = true;
+        }
         final var r = new Request();
         tagWriter.writeStanzaAsync(r);
     }
@@ -1619,19 +1702,8 @@ public class XmppConnection implements Runnable {
 
     private <S extends Stanza> @NonNull S processPacket(final Tag currentTag, final Class<S> clazz)
             throws IOException {
-        return processPacket(currentTag, clazz, true);
-    }
-
-    private <S extends Stanza> @NonNull S processPacket(final Tag currentTag, final Class<S> clazz,
-            final boolean countImmediately) throws IOException {
         final S stanza = tagReader.readElement(currentTag, clazz);
-        if (stanzasReceived == Integer.MAX_VALUE) {
-            resetStreamId();
-            throw new IOException("time to restart the session. cant handle >2 billion pcks");
-        }
-        if (inSmacksSession) {
-            if (countImmediately) ++stanzasReceived;
-        } else if (features.sm()) {
+        if (!inSmacksSession && features.sm()) {
             Log.d(
                     Config.LOGTAG,
                     account.getJid().asBareJid()
@@ -1646,8 +1718,37 @@ public class XmppConnection implements Runnable {
         return stanza;
     }
 
+    private synchronized int registerInboundStanza(boolean deferred) throws IOException {
+        if (!ownsInboundMessage()) throw new IOException("Inbound stream superseded");
+        if (!inSmacksSession) return -1;
+        if (inboundSequence.exhausted()) {
+            resetStreamId();
+            throw new IOException("Inbound stream-management counter exhausted");
+        }
+        final int slot = inboundSequence.receive(deferred);
+        stanzasReceived = inboundSequence.handled();
+        return slot;
+    }
+
     private void processIq(final Tag currentTag) throws IOException {
         final Iq packet = processPacket(currentTag, Iq.class);
+        final int slot = registerInboundStanza(true);
+        if (!scsInboundWorker.hasPending() || packet.getType() != Iq.Type.RESULT) {
+            dispatchIq(packet);
+            completeInboundSlot(slot);
+            return;
+        }
+        final var iq = new InboundIq(this, slot);
+        INBOUND_IQ.set(iq);
+        try {
+            dispatchIq(packet);
+            if (!iq.deferred) completeInboundSlot(iq.slot);
+        } finally {
+            INBOUND_IQ.remove();
+        }
+    }
+
+    private void dispatchIq(final Iq packet) throws IOException {
         if (packet.isInvalid()) {
             Log.e(
                     Config.LOGTAG,
@@ -1740,31 +1841,123 @@ public class XmppConnection implements Runnable {
 
     private void processMessage(final Tag currentTag) throws IOException {
         final var packet =
-                processPacket(currentTag, im.conversations.android.xmpp.model.stanza.Message.class, false);
+                processPacket(currentTag, im.conversations.android.xmpp.model.stanza.Message.class);
         if (packet.isInvalid()) {
-            Log.e(
-                    Config.LOGTAG,
-                    "encountered invalid message from='"
-                            + packet.getFrom()
-                            + "' to='"
-                            + packet.getTo()
-                            + "'");
-            markInboundMessageHandled(); // Preserve the existing discard policy for malformed input.
+            Log.e(Config.LOGTAG, "encountered invalid message from='" + packet.getFrom()
+                    + "' to='" + packet.getTo() + "'");
+            registerInboundStanza(false);
             return;
         }
-        if (Thread.currentThread().isInterrupted()) {
-            Log.d(
-                    Config.LOGTAG,
-                    account.getJid().asBareJid()
-                            + "Not processing message. Thread was interrupted");
+        if (!ownsInboundMessage()) return;
+        final int slot = registerInboundStanza(true);
+        // Keep later message stanzas in order until the pending SCS publication finishes.
+        // Presence, the SM protocol and ordinary IQs retain their reader handlers.
+        final var result = Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT ? messageListener.reserveMamResult(packet) : null;
+        if (scsInboundWorker.hasPending() || requiresScsWorker(packet)
+                || result != null && result.checksProtectedIdentity()) {
+            queueScsInbound(slot, () -> handleMessage(packet, result, true), () -> {
+                if (result != null) result.close();
+            });
             return;
         }
-        try (var pressure = eu.siacs.conversations.services.SecureSearchRepairPressure.enter();
-             var trace = ContentPersistenceDiagnostics.begin(ContentPersistenceDiagnostics.Stage.XMPP_INBOUND)) {
-            handleOmemoAwareInbound(packet, () -> this.messageListener.accept(packet));
+
+        if (!ownsCurrentAttempt()) {
+            if (result != null) result.close();
+            return;
+        }
+        inboundWork.set(new InboundWork(runningAttemptGeneration.get(), inboundSmEpoch, slot));
+        try {
+            handleMessage(packet, result, false);
         } catch (InboundPersistenceException unavailable) {
-            throw new IOException("MUC message persistence incomplete", unavailable);
+            throw new IOException("Message persistence incomplete", unavailable);
+        } finally {
+            inboundWork.remove();
+            if (result != null) result.close();
         }
+    }
+
+    static boolean requiresScsWorker(final im.conversations.android.xmpp.model.stanza.Message packet) {
+        if (!Config.SECURE_MESSAGE_PAYLOAD_ROLLOUT) return false;
+        Element wrapper = MessageArchiveService.Version.findResult(packet);
+        if (wrapper == null) wrapper = packet.findChild("received", Namespace.CARBONS);
+        if (wrapper == null) wrapper = packet.findChild("sent", Namespace.CARBONS);
+        final Element forwarded = wrapper == null ? null : wrapper.findChild("forwarded", Namespace.FORWARD);
+        final Element inner = forwarded == null ? null : forwarded.findChild("message");
+        return mayPublishScsText(packet) || inner != null && mayPublishScsText(inner);
+    }
+
+    private static boolean mayPublishScsText(Element packet) {
+        final Element encrypted = packet.findChild("encrypted", AxolotlService.PEP_PREFIX);
+        return packet.hasChild("body") || packet.hasChild("x", "jabber:x:encrypted")
+                || encrypted != null && encrypted.hasChild("payload");
+    }
+
+    private void handleMessage(final im.conversations.android.xmpp.model.stanza.Message packet,
+            MessageParser.QueuedMamResult result, boolean background) {
+        try (var pressure = eu.siacs.conversations.services.SecureSearchRepairPressure.enter();
+             var trace = ContentPersistenceDiagnostics.begin(background
+                     ? ContentPersistenceDiagnostics.Stage.XMPP_SCS_WORKER
+                     : ContentPersistenceDiagnostics.Stage.XMPP_INBOUND)) {
+            handleOmemoAwareInbound(packet, () -> messageListener.accept(packet, result));
+        }
+    }
+
+    /** Preserve FIN ordering for the registered MAM callback while letting the reader continue. */
+    public static void afterPendingScsWrites(Runnable fin) {
+        final InboundIq iq = INBOUND_IQ.get();
+        if (iq == null || !iq.connection.scsInboundWorker.hasPending()) {
+            fin.run();
+            return;
+        }
+        iq.deferred = true;
+        iq.connection.queueScsInbound(iq.slot, () -> {
+            fin.run();
+            iq.connection.markInboundMessageHandled();
+        }, () -> {});
+    }
+
+    private void queueScsInbound(int slot, Runnable action, Runnable release) {
+        final InboundWork work;
+        synchronized (this) {
+            work = ownsInboundMessage() ? new InboundWork(connectionAttemptGeneration, inboundSmEpoch, slot) : null;
+        }
+        if (work == null) {
+            release.run();
+            return;
+        }
+        try {
+            scsInboundWorker.execute(() -> {
+                inboundWork.set(work);
+                try {
+                    if (ownsInboundMessage()) action.run();
+                } catch (OmemoSessionVaultException unavailable) {
+                    failScsInbound(work, true);
+                    Log.w(Config.LOGTAG, unavailable.getMessage());
+                } catch (RuntimeException | Error failure) {
+                    failScsInbound(work, false);
+                    Log.w(Config.LOGTAG, "XMPP SCS inbound failed: " + failure.getClass().getSimpleName());
+                    if (failure instanceof Error error) throw error;
+                } finally {
+                    inboundWork.remove();
+                    release.run();
+                }
+            });
+        } catch (RejectedExecutionException full) {
+            release.run();
+            failScsInbound(work, false);
+        }
+    }
+
+    private void failScsInbound(InboundWork work, boolean omemo) {
+        final Socket failedSocket;
+        synchronized (this) {
+            if (!ownsInboundWork(work) || Thread.currentThread().isInterrupted()) return;
+            if (omemo) omemoVaultRetryAt.set(SystemClock.elapsedRealtime() + OMEMO_VAULT_RETRY_MS);
+            connectionAttemptTerminated = true;
+            failedSocket = socket;
+        }
+        // EOF/error resumes from the last contiguous handled prefix.
+        FileBackend.close(failedSocket);
     }
 
     void handleOmemoAwareInbound(final im.conversations.android.xmpp.model.stanza.Message packet,
@@ -1843,21 +2036,47 @@ public class XmppConnection implements Runnable {
         markInboundMessageHandled();
     }
 
+    private boolean ownsInboundWork(InboundWork work) {
+        return !connectionAttemptTerminated && account.getXmppConnection() == this
+                && work.generation() == connectionAttemptGeneration
+                && java.util.Objects.equals(work.epoch(), inboundSmEpoch);
+    }
+
     private boolean ownsInboundMessage() {
-        return ownsCurrentAttempt() && !connectionAttemptTerminated
-                && account.getXmppConnection() == this && !Thread.currentThread().isInterrupted();
+        if (Thread.currentThread().isInterrupted()) return false;
+        final var work = inboundWork.get();
+        return work == null
+                ? ownsCurrentAttempt() && !connectionAttemptTerminated && account.getXmppConnection() == this
+                : ownsInboundWork(work);
+    }
+
+    private synchronized void completeInboundSlot(int slot) {
+        if (slot >= 0 && ownsInboundMessage() && inSmacksSession) {
+            stanzasReceived = inboundSequence.complete(slot);
+            if (inboundSequence.shouldSendDeferredAck()) {
+                tagWriter.writeStanzaAsync(new Ack(stanzasReceived));
+            }
+        }
     }
 
     private synchronized void markInboundMessageHandled() {
-        if (ownsCurrentAttempt() && !connectionAttemptTerminated
-                && account.getXmppConnection() == this
-                && !Thread.currentThread().isInterrupted() && inSmacksSession) {
-            ++stanzasReceived;
+        final var work = inboundWork.get();
+        if (work != null) {
+            completeInboundSlot(work.slot());
+        } else if (ownsInboundMessage() && inSmacksSession) {
+            // Synchronous inbound callers use the next slot directly.
+            inboundSequence.reset(++stanzasReceived);
         }
     }
 
     private void processPresence(final Tag currentTag) throws IOException {
-        final var packet = processPacket(currentTag, Presence.class);
+        final Presence packet = processPacket(currentTag, Presence.class);
+        final int slot = registerInboundStanza(true);
+        dispatchPresence(packet);
+        completeInboundSlot(slot);
+    }
+
+    private void dispatchPresence(final Presence packet) {
         if (packet.isInvalid()) {
             Log.e(
                     Config.LOGTAG,

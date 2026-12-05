@@ -58,13 +58,14 @@ internal class AndroidKeystoreSecureContentRootAead : com.google.crypto.tink.Aea
         }
     }
 
-    @Synchronized
-    private fun rootKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply {
-            load(null)
+    private fun rootKey(): SecretKey =
+        loadRootKey() ?: synchronized(rootKeyCreation) {
+            loadRootKey() ?: generateRootKey()
         }
-        val existing = keyStore.getEntry(ROOT_ALIAS, null) as? KeyStore.SecretKeyEntry
-        return existing?.secretKey ?: generateRootKey()
+
+    private fun loadRootKey(): SecretKey? {
+        val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        return (keyStore.getEntry(ROOT_ALIAS, null) as? KeyStore.SecretKeyEntry)?.secretKey
     }
 
     private fun generateRootKey(): SecretKey {
@@ -85,6 +86,7 @@ internal class AndroidKeystoreSecureContentRootAead : com.google.crypto.tink.Aea
     }
 
     private companion object {
+        val rootKeyCreation = Any()
         const val KEYSTORE_PROVIDER = "AndroidKeyStore"
         const val ROOT_ALIAS = "neocont.secure-content.root.v1"
         const val CIPHER_TRANSFORMATION = "AES/GCM/NoPadding"

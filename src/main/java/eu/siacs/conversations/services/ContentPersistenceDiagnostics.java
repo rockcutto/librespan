@@ -18,7 +18,7 @@ import java.util.regex.Pattern;
 /** Debug-only timing. Export accepts fixed stages, process-local counters and code symbols. */
 public final class ContentPersistenceDiagnostics {
     public enum Stage {
-        XMPP_INBOUND, MAM_RESULT, MAM_DEADLINE, MAM_WRITE_DEADLINE, MAM_FIN_TIMEOUT, MAM_DISPATCH, MAM_CHECKPOINT,
+        XMPP_INBOUND, XMPP_SCS_WORKER, MAM_RESULT, MAM_DEADLINE, MAM_WRITE_DEADLINE, MAM_FIN_TIMEOUT, MAM_DISPATCH, MAM_CHECKPOINT,
         SERVICE_TIMER, SERVICE_ACCOUNT_STATE, SERVICE_NETWORK_RECOVERY, SERVICE_SM_TIMEOUT,
         SERVICE_CONNECT_TIMEOUT, SERVICE_VISIBLE_TEXT_RETRY, SERVICE_MUC_PREFLIGHT,
         SERVICE_OWN_EDIT_RETRY, SERVICE_PUSH_RECONNECT,
@@ -448,6 +448,7 @@ public final class ContentPersistenceDiagnostics {
             if (parent != null) return parent.role();
             return switch (stage) {
                 case XMPP_INBOUND, MAM_RESULT -> "XMPP_READER";
+                case XMPP_SCS_WORKER -> "XMPP_SCS_WORKER";
                 case MAM_CHECKPOINT -> "DB_WRITER";
                 case SEARCH_REPAIR_RUN, SEARCH_REPAIR_DB_ACQUIRE, SEARCH_REPAIR_ELIGIBILITY,
                         SEARCH_REPAIR_TOKEN_INSERT, SEARCH_REPAIR_TX_BEGIN, SEARCH_REPAIR_TX_HOLD,

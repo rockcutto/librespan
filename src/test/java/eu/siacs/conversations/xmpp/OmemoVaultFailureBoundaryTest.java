@@ -226,4 +226,78 @@ public class OmemoVaultFailureBoundaryTest {
         assertNull(XmppConnection.omemoFailureDigest(new im.conversations.android.xmpp.model.stanza.Message()));
     }
 
+    @Test public void regularReceiptsAndKeyTransportStayOnReaderWhileIdle() {
+        final var bare = new im.conversations.android.xmpp.model.stanza.Message();
+        bare.addChild("received", "urn:xmpp:receipts").setAttribute("id", "receipt");
+        assertFalse(XmppConnection.requiresScsWorker(bare));
+
+        final var keysOnly = encrypted("key-transport");
+        assertFalse(XmppConnection.requiresScsWorker(keysOnly));
+        keysOnly.findChild("encrypted", AxolotlService.PEP_PREFIX).addChild("payload");
+        assertTrue(XmppConnection.requiresScsWorker(keysOnly));
+
+        final var archive = new im.conversations.android.xmpp.model.stanza.Message();
+        final var original = archive.addChild("result", "urn:xmpp:mam:2")
+                .addChild("forwarded", Namespace.FORWARD).addChild("message");
+        original.addChild("body").setContent("archived text");
+        assertTrue(XmppConnection.requiresScsWorker(archive));
+    }
+
+    @Test public void delayedOmemoWorkCannotConfirmAfterReconnectAndReplayKeepsTheSlot() throws Exception {
+        field("inboundSmEpoch").set(connection, "fixture-epoch");
+        ((InboundSmSequence) field("inboundSequence").get(connection)).reset(3);
+        final var register = XmppConnection.class.getDeclaredMethod("registerInboundStanza", boolean.class);
+        register.setAccessible(true);
+        final var enqueue = XmppConnection.class.getDeclaredMethod("queueScsInbound", int.class,
+                Runnable.class, Runnable.class);
+        enqueue.setAccessible(true);
+        final var packet = encrypted("stable");
+        final var working = new java.util.concurrent.CountDownLatch(1);
+        final var finish = new java.util.concurrent.CountDownLatch(1);
+        final var released = new java.util.concurrent.CountDownLatch(1);
+        final var oldId = new java.util.concurrent.atomic.AtomicReference<String>();
+        final int slot = (Integer) register.invoke(connection, true);
+        final Runnable oldWork = () ->
+                connection.handleOmemoAwareInbound(packet, () -> {
+                    oldId.set(connection.inboundMucDeliveryUuid());
+                    working.countDown();
+                    await(finish);
+                });
+        enqueue.invoke(connection, slot, oldWork,
+                (Runnable) released::countDown);
+        try {
+            await(working);
+            assertNotNull(oldId.get());
+            // The reader can handle another control stanza while the publication is stalled.
+            assertEquals(slot + 1, register.invoke(connection, false));
+            assertEquals(3, handled());
+            connection.prepareNewConnection();
+            generation(8L);
+            assertEquals(slot, register.invoke(connection, true));
+        } finally {
+            finish.countDown();
+        }
+        await(released);
+        assertEquals(3, handled());
+
+        final var replayId = new java.util.concurrent.atomic.AtomicReference<String>();
+        final var confirmed = new java.util.concurrent.CountDownLatch(1);
+        final Runnable replay = () -> connection.handleOmemoAwareInbound(
+                packet, () -> replayId.set(connection.inboundMucDeliveryUuid()));
+        enqueue.invoke(connection, slot, replay,
+                (Runnable) confirmed::countDown);
+        await(confirmed);
+        assertEquals(oldId.get(), replayId.get());
+        assertEquals(4, handled());
+    }
+
+    private static void await(java.util.concurrent.CountDownLatch latch) {
+        try {
+            assertTrue(latch.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        } catch (InterruptedException error) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError(error);
+        }
+    }
+
 }
