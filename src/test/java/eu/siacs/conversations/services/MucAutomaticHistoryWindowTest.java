@@ -96,7 +96,11 @@ public class MucAutomaticHistoryWindowTest {
         h.finishMessages(0, true, 1, 1);
         assertEquals(0, h.service.writes);
         assertNotNull(h.f.room.getMucRecoveryState());
-        assertTrue(MamDiagnostics.recoveryReport().contains("RESULT_OUTSIDE_AUTOMATIC_WINDOW"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("RESULT_OUTSIDE_AUTOMATIC_WINDOW"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -205,7 +209,11 @@ public class MucAutomaticHistoryWindowTest {
         final long floor = serverNow - eu.siacs.conversations.Config.MAM_MAX_CATCHUP;
         assertEquals(floor, h.query(0).getStart());
         assertEquals(serverNow - TimeUnit.DAYS.toMillis(7), h.query(0).getMucRetentionFloor());
-        assertTrue(MamDiagnostics.recoveryReport().contains("source=ACCOUNT_TIME"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("source=ACCOUNT_TIME"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
 
         h.parser.accept(h.envelope(h.id(0), 30, serverNow - 1000));
         h.finishMessages(0, false, 30, 30);

@@ -244,9 +244,13 @@ public class MucReconnectGapRecoveryTest {
         assertOldCursor(h);
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
                 h.service.getMucHistoryRecoveryState(h.f.room));
-        final String report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("event=GAP_STOP reason=GAP_COVERED covered=true range=gap"));
-        assertTrue(report.contains("event=STOP reason=SCS_STORE_BEGIN complete=false terminal=TIMEOUT_AWAITING_FIN"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("event=GAP_STOP reason=GAP_COVERED covered=true range=gap"));
+            assertTrue(report.contains("event=STOP reason=SCS_STORE_BEGIN complete=false terminal=TIMEOUT_AWAITING_FIN"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test

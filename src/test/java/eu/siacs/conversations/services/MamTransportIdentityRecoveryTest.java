@@ -173,7 +173,11 @@ public class MamTransportIdentityRecoveryTest {
         assertTrue(h.service.mamRequests.isEmpty());
         assertTrue(h.service.mamRecoveryTasks.isEmpty());
         assertNotNull(h.f.room.getMucRecoveryState());
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=TRANSPORT_NOT_BOUND complete=false"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=TRANSPORT_NOT_BOUND complete=false"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -186,7 +190,11 @@ public class MamTransportIdentityRecoveryTest {
         h.drain();
         assertNotNull(h.f.room.getMucRecoveryState());
         assertNull(h.query(0));
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=TRANSPORT_WRITE_PENDING complete=false"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=TRANSPORT_WRITE_PENDING complete=false"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -199,9 +207,13 @@ public class MamTransportIdentityRecoveryTest {
         h.timeout(0);
         assertTrue(h.service.rows.isEmpty());
         assertNotNull(h.f.room.getMucRecoveryState());
-        final var report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("stage=RESULT_WRONG_SENDER io=1"));
-        assertTrue(report.contains("reason=RESULT_REJECTED_BY_CLIENT admitted=0"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final var report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("stage=RESULT_WRONG_SENDER io=1"));
+            assertTrue(report.contains("reason=RESULT_REJECTED_BY_CLIENT admitted=0"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -236,9 +248,13 @@ public class MamTransportIdentityRecoveryTest {
         h.finishMessages(0, true, 1, 1);
         assertTrue(h.service.rows.isEmpty());
         assertNotNull(h.f.room.getMucRecoveryState());
-        final var report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("stage=RESULT_WRONG_GENERATION io=1"));
-        assertTrue(report.contains("stage=IQ_WRONG_GENERATION io=1"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final var report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("stage=RESULT_WRONG_GENERATION io=1"));
+            assertTrue(report.contains("stage=IQ_WRONG_GENERATION io=1"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -287,7 +303,11 @@ public class MamTransportIdentityRecoveryTest {
         h.finishMessages(0, true, 11, 11);
         assertNotNull(h.f.room.getMucRecoveryState());
         assertTrue(h.service.rows.isEmpty());
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=MUC_ID_ROOM_CONFLICT"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=MUC_ID_ROOM_CONFLICT"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     private static im.conversations.android.xmpp.model.stanza.Message inner(

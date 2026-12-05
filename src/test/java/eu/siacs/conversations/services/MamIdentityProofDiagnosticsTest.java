@@ -52,11 +52,15 @@ public class MamIdentityProofDiagnosticsTest {
         trace.archiveIdentity(113, MessageArchiveService.Version.MAM_2, null, room, exact);
         trace.archiveIdentity(114, MessageArchiveService.Version.MAM_2, roomWire, conflict,
                 MamDiagnostics.ArchiveIdentityOutcome.COLLISION_BLOCKED);
-        final String report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("classification=UNRESOLVED proof=NONE"));
-        assertFalse(report.contains("private message text"));
-        assertFalse(report.contains("private-room-id"));
-        assertFalse(report.contains("private-occupant"));
-        assertFalse(report.contains(harness.f.room.getJid().toString()));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("classification=UNRESOLVED proof=NONE"));
+            assertFalse(report.contains("private message text"));
+            assertFalse(report.contains("private-room-id"));
+            assertFalse(report.contains("private-occupant"));
+            assertFalse(report.contains(harness.f.room.getJid().toString()));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 }

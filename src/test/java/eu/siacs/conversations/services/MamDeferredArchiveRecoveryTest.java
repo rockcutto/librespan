@@ -440,7 +440,11 @@ public class MamDeferredArchiveRecoveryTest {
                 h.service.getMucArchiveCoverage(h.f.room));
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
                 h.service.getMucHistoryRecoveryState(h.f.room));
-        assertTrue(MamDiagnostics.recoveryReport().contains("stored_unresolved=2"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("stored_unresolved=2"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void repeatsTheCommittedUidAfterRestartWithoutAnotherInsert() throws Exception {

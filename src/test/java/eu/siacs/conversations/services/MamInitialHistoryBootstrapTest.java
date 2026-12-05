@@ -71,12 +71,16 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(1, h.service.writes);
         assertEquals(1, h.f.room.countMessages());
         assertNull(h.f.room.getMucRecoveryAnchor());
-        final String report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("purpose=INITIAL_RECENT_BOOTSTRAP direction=REVERSE preview=false"
-                + " version=MAM_2 start=false end=false cursor=false"));
-        assertTrue(report.contains("event=MUC_MAM_RESULT io=1 received=1 stored_new=1 durable=true"));
-        assertFalse(report.contains("archive-1"));
-        assertFalse(report.contains("conference.example"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("purpose=INITIAL_RECENT_BOOTSTRAP direction=REVERSE preview=false"
+                    + " version=MAM_2 start=false end=false cursor=false"));
+            assertTrue(report.contains("event=MUC_MAM_RESULT io=1 received=1 stored_new=1 durable=true"));
+            assertFalse(report.contains("archive-1"));
+            assertFalse(report.contains("conference.example"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void discoAfterConfirmedEmptyJoinStartsOnlyOneBootstrap() throws Exception {
@@ -93,7 +97,11 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(INITIAL_RECENT_BOOTSTRAP, h.query(0).getMucHistoryPurpose());
         assertEquals(0, h.f.room.getMucRecoveryAnchor().getTimestamp());
         h.finish(0, true, null, null);
-        assertTrue(MamDiagnostics.recoveryReport().contains("event=MUC_MAM_DISCOVERED"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("event=MUC_MAM_DISCOVERED"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void lateDiscoveryKeepsZeroFloorEvenAfterLiveDelivery() throws Exception {
@@ -111,8 +119,12 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(0).getPagingOrder());
         assertEquals(0, h.f.room.getMucRecoveryAnchor().getTimestamp());
         assertNull(h.query(0).getReference());
-        assertTrue(MamDiagnostics.recoveryReport().contains("source=BEFORE_DISCOVERY anchor_time=false"
-                + " anchor_cursor=false resident=1"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("source=BEFORE_DISCOVERY anchor_time=false"
+                    + " anchor_cursor=false resident=1"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void lateDiscoveryKeepsAnExistingArchiveCursorWhenTimelineIsEmpty() throws Exception {
@@ -131,8 +143,12 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(MISSING_RANGE_RECOVERY, h.query(0).getMucHistoryPurpose());
         assertEquals("floor:opaque:z", h.f.room.getMucRecoveryAnchor().getReference());
         assertEquals("floor:opaque:z", h.query(0).getReference());
-        assertTrue(MamDiagnostics.recoveryReport().contains("source=SAVED_RECOVERY anchor_time=true"
-                + " anchor_cursor=true resident=0"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("source=SAVED_RECOVERY anchor_time=true"
+                    + " anchor_cursor=true resident=0"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void oldDiscoResultCannotStartHistoryAfterOptionsOrConnectionIsReplaced() throws Exception {
@@ -159,8 +175,12 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals(0, h.f.room.countMessages());
         assertEquals(h.floorTime, h.f.room.getMucRecoveryAnchor().getTimestamp());
         assertEquals(h.floorTime, h.query(0).getStart());
-        assertTrue(MamDiagnostics.recoveryReport().contains("source=HISTORY_CLEAR anchor_time=true"
-                + " anchor_cursor=false resident=0"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("source=HISTORY_CLEAR anchor_time=true"
+                    + " anchor_cursor=false resident=0"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     private static void joinWithoutMam(MamTestHarness h) {
@@ -297,12 +317,16 @@ public class MamInitialHistoryBootstrapTest {
         assertEquals("archive-11", h.f.room.getFirstMamReference());
         assertNull(h.f.room.getMucRecoveryAnchor());
         assertTrue(h.f.room.hasMessagesLeftOnServer());
-        final String report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("io=1 received=1 stored_new=0 durable=true reason=NEXT visible_new=0 dispositions=CONTROL"));
-        assertTrue(report.contains("io=2 received=1 stored_new=0 durable=true reason=NEXT visible_new=0 dispositions=RETRACTED_OR_MODERATED"));
-        assertTrue(report.contains("io=3 received=2 stored_new=2 durable=true reason=CAP visible_new=2"));
-        assertFalse(report.contains("archive-21"));
-        assertFalse(report.contains("synthetic 11"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("io=1 received=1 stored_new=0 durable=true reason=NEXT visible_new=0 dispositions=CONTROL"));
+            assertTrue(report.contains("io=2 received=1 stored_new=0 durable=true reason=NEXT visible_new=0 dispositions=RETRACTED_OR_MODERATED"));
+            assertTrue(report.contains("io=3 received=2 stored_new=2 durable=true reason=CAP visible_new=2"));
+            assertFalse(report.contains("archive-21"));
+            assertFalse(report.contains("synthetic 11"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void invisiblePageBudgetLeavesManualCursorEvenWithoutATimeline() throws Exception {

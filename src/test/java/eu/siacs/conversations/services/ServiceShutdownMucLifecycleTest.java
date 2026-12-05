@@ -117,7 +117,11 @@ public class ServiceShutdownMucLifecycleTest {
             h.join();
             assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
             assertNotNull(h.f.room.getMucRecoveryState());
-            assertTrue(MamDiagnostics.recoveryReport().contains("reason=SCHEDULER_REJECTED complete=false"));
+            if (eu.siacs.conversations.BuildConfig.DEBUG) {
+                assertTrue(MamDiagnostics.recoveryReport().contains("reason=SCHEDULER_REJECTED complete=false"));
+            } else {
+                assertEquals("", MamDiagnostics.recoveryReport());
+            }
         }
     }
 
@@ -159,7 +163,11 @@ public class ServiceShutdownMucLifecycleTest {
         assertNotNull(saved);
         assertEquals("archive-1", saved.progress(System.currentTimeMillis(), MAM).after());
         assertEquals(1, saved.progress(System.currentTimeMillis(), MAM).pages());
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=SERVICE_SHUTDOWN complete=false"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=SERVICE_SHUTDOWN complete=false"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
