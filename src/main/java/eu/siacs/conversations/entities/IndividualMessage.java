@@ -122,6 +122,7 @@ public class IndividualMessage extends Message {
 				cursor.getString(cursor.getColumnIndexOrThrow(OCCUPANT_ID)),
 				Reaction.fromString(cursor.getString(cursor.getColumnIndexOrThrow(REACTIONS)))
 		);
+		message.restorePersistedMetadata(cursor);
 		message.suppressStoredPlaintext(cursor);
 		return message;
 	}

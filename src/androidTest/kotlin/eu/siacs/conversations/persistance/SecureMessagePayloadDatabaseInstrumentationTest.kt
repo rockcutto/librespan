@@ -1235,6 +1235,12 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         val realDb = databaseBackend
         val competingWriter = java.util.concurrent.Executors.newSingleThreadExecutor()
         val concurrentDb = object : DatabaseBackend by realDb {
+            override fun canRetirePublicationObject(
+                publication: SecureMessagePayloadPublicationRecord,
+                contentId: String,
+            ): Boolean = realDb.canRetirePublicationObject(publication, contentId)
+
+
             override fun acceptIncomingMucEdit(target: Message, clientId: String, occupantId: String?,
                 expected: eu.siacs.conversations.storage.secure.SecureMessagePayloadReference,
                 replacement: eu.siacs.conversations.storage.secure.SecureMessagePayloadReference,
