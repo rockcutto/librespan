@@ -86,17 +86,19 @@ internal class AccountProtectedSecureContentMetadataStore(
             // exact prior values while the writer still owns these record/relation keys.
             try {
                 if (!durable) {
-                    val rollback = preferences.edit()
-                    before.forEach { (key, value) ->
-                        when (value) {
-                            is String -> rollback.putString(key, value)
-                            is Int -> rollback.putInt(key, value)
-                            else -> rollback.remove(key)
+                    restored = try {
+                        val rollback = preferences.edit()
+                        before.forEach { (key, value) ->
+                            when (value) {
+                                is String -> rollback.putString(key, value)
+                                is Int -> rollback.putInt(key, value)
+                                else -> rollback.remove(key)
+                            }
                         }
+                        rollback.commit()
+                    } catch (_: RuntimeException) {
+                        false
                     }
-                    rollback.commit()
-                    // Even a reported I/O failure has restored the in-memory preference image.
-                    restored = true
                 }
             } finally {
                 synchronized(this) {
@@ -104,7 +106,13 @@ internal class AccountProtectedSecureContentMetadataStore(
                         committedRevision++
                         if (generation == cacheGeneration) publish() else resetAuthenticatedState()
                     }
-                    if (durable || restored) before.keys.forEach { committing.remove(it) }
+                    if (durable || restored) {
+                        before.keys.forEach { committing.remove(it) }
+                    } else {
+                        // The previous disk image is unconfirmed. Keep the stable-value overlay
+                        // and discard authenticated caches rather than exposing ambiguous values.
+                        resetAuthenticatedState()
+                    }
                 }
             }
         }

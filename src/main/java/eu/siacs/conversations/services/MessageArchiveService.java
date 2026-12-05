@@ -3092,25 +3092,38 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                     : ownsMucResult()) && result.isOpen();
         }
 
-        public boolean admitsRecoveryEnvelope(Account source, Jid sender, boolean ownsInboundStream, boolean fin) {
+        /** Pure admission check used before a MAM result acquires a persistence reservation. */
+        public boolean canReserveMamResult(Account source, Jid sender, boolean ownsInboundStream) {
             if (recovery == null) return source == account && validFrom(sender)
                     && (deferredHistory == null || ownsDeferredHistory())
                     && (!identityRepair || ownsIdentityRepair())
                     && (boundedResults == null || (ownsInboundStream && !recoveryFin.get() && ownsBoundedWindow()));
+            return recoveryEnvelopeRejection(source, sender, ownsInboundStream) == null;
+        }
+
+        public boolean admitsRecoveryEnvelope(Account source, Jid sender, boolean ownsInboundStream, boolean fin) {
+            if (recovery == null) return canReserveMamResult(source, sender, ownsInboundStream);
             if (!fin) observeTransport(MamDiagnostics.Transport.RESULT_RECEIVED);
-            final MamDiagnostics.Transport denied;
-            if (source != account) denied = MamDiagnostics.Transport.RESULT_WRONG_ACCOUNT;
-            else if (!validFrom(sender)) denied = MamDiagnostics.Transport.RESULT_WRONG_SENDER;
-            else if (!ownsInboundStream || !recovery.ownsTransport(account)) {
-                denied = MamDiagnostics.Transport.RESULT_WRONG_GENERATION;
-            } else if (!ownsMucResult()) denied = MamDiagnostics.Transport.RESULT_MEMBERSHIP_CHANGED;
-            else if (recoveryIq == null || recoveryFin.get()) denied = MamDiagnostics.Transport.RESULT_PAGE_CLOSED;
-            else return true;
+            final MamDiagnostics.Transport denied =
+                    recoveryEnvelopeRejection(source, sender, ownsInboundStream);
+            if (denied == null) return true;
             synchronized (this) {
                 recoveryActivity.rejected();
             }
             observeTransport(denied);
             return false;
+        }
+
+        private MamDiagnostics.Transport recoveryEnvelopeRejection(
+                Account source, Jid sender, boolean ownsInboundStream) {
+            if (source != account) return MamDiagnostics.Transport.RESULT_WRONG_ACCOUNT;
+            if (!validFrom(sender)) return MamDiagnostics.Transport.RESULT_WRONG_SENDER;
+            if (!ownsInboundStream || !recovery.ownsTransport(account)) {
+                return MamDiagnostics.Transport.RESULT_WRONG_GENERATION;
+            }
+            if (!ownsMucResult()) return MamDiagnostics.Transport.RESULT_MEMBERSHIP_CHANGED;
+            if (recoveryIq == null || recoveryFin.get()) return MamDiagnostics.Transport.RESULT_PAGE_CLOSED;
+            return null;
         }
 
         public ContentPersistenceDiagnostics.Span beginPersistenceDiagnostic() {

@@ -119,6 +119,53 @@ public class MamTransportIdentityRecoveryTest {
     }
 
     @Test
+    public void admittedResultReservesPersistenceBeforeFin() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var query = h.query(0);
+        final var packet = h.envelope(h.id(0), 1, h.floorTime + 1_000);
+
+        final var reservation = h.parser.reserveMamResult(packet);
+
+        assertTrue(query.persistence.hasInFlightWork());
+        h.parser.accept(packet, reservation);
+        reservation.close();
+        assertFalse(query.persistence.hasInFlightWork());
+        assertTrue(query.persistence.canFallback());
+    }
+
+    @Test
+    public void wrongSenderDoesNotAcquireMamPersistenceReservation() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var query = h.query(0);
+        final var packet = h.envelope(h.id(0), 1, h.floorTime + 1_000);
+        packet.setFrom(Jid.of("other@conference.example"));
+
+        final var reservation = h.parser.reserveMamResult(packet);
+
+        assertFalse(query.persistence.hasInFlightWork());
+        reservation.close();
+        assertFalse(query.persistence.hasInFlightWork());
+    }
+
+    @Test
+    public void obsoleteInboundStreamDoesNotAcquireMamPersistenceReservation() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var query = h.query(0);
+        final var packet = h.envelope(h.id(0), 1, h.floorTime + 1_000);
+        final var staleParser = new eu.siacs.conversations.parser.MessageParser(
+                h.service, h.f.account, () -> false);
+
+        final var reservation = staleParser.reserveMamResult(packet);
+
+        assertFalse(query.persistence.hasInFlightWork());
+        reservation.close();
+        assertFalse(query.persistence.hasInFlightWork());
+    }
+
+    @Test
     public void noResponseDeadlineIsArmedForARejectedRecoveryIq() throws Exception {
         final var h = new MamTestHarness();
         h.service.rejectRecoveryTransport = MamDiagnostics.Transport.TRANSPORT_NOT_BOUND;

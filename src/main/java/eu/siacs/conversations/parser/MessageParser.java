@@ -749,7 +749,8 @@ public class MessageParser extends AbstractParser
         final Element wrapper = MessageArchiveService.Version.findResult(packet);
         if (wrapper == null) return null;
         final var query = mXmppConnectionService.getMessageArchiveService().findQuery(wrapper.getAttribute("queryid"));
-        if (query == null || query.getAccount() != account || !query.validFrom(packet.getFrom())) {
+        if (query == null || query.getAccount() != account
+                || !query.canReserveMamResult(account, packet.getFrom(), ownsInboundStream.getAsBoolean())) {
             return new QueuedMamResult(query, null);
         }
         return new QueuedMamResult(query, query.beginMamResult());
@@ -1879,16 +1880,19 @@ public class MessageParser extends AbstractParser
                     }
                     final boolean duplicate = conversation.hasDuplicateMessage(message);
                     if (authorizedTarget && !duplicate) {
-                        if (mamResult != null) {
-                            // A resident object may predate background protected-text promotion.
-                            mXmppConnectionService.databaseBackend.loadSecureMessagePayloadModes(
-                                    account.getUuid(), List.of(replacedMessage));
-                        }
-                        final var repository = replacedMessage.hasProtectedTextPayload()
+                        // MAM corrections may target a message whose resident object predates
+                        // background SCS promotion. Serialize every MAM mode refresh with publication.
+                        final var repository = mamResult != null
+                                || replacedMessage.hasProtectedTextPayload()
                                 || XmppConnectionService.isProtectedTextCandidate(replacedMessage)
                                 ? mXmppConnectionService.getSecureMessageTextRepository() : null;
                         try (var publication = repository == null ? null
                                 : repository.lockPublication(account.getUuid(), replacedMessage.getUuid())) {
+                            if (mamResult != null) {
+                                // Load the durable mode only after owning the publication lock.
+                                mXmppConnectionService.databaseBackend.loadSecureMessagePayloadModes(
+                                        account.getUuid(), List.of(replacedMessage));
+                            }
                             synchronized (replacedMessage) {
                                 final var monitorHold = ContentPersistenceDiagnostics.begin(
                                         ContentPersistenceDiagnostics.Stage.MESSAGE_MONITOR_HOLD, replacedMessage);

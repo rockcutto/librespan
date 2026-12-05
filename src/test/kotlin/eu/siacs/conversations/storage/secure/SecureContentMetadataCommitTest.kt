@@ -28,6 +28,60 @@ class SecureContentMetadataCommitTest {
     }
 
     @Test
+    fun anUnconfirmedRollbackKeepsThePreviousStableImageVisible() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val backing = ctx.getSharedPreferences("metadata-rollback-unconfirmed", Context.MODE_PRIVATE)
+        val commitCalls = java.util.concurrent.atomic.AtomicInteger()
+        val failingRollback = object : SharedPreferences by backing {
+            override fun edit(): SharedPreferences.Editor {
+                val delegate = backing.edit()
+                return object : SharedPreferences.Editor by delegate {
+                    override fun putString(key: String, value: String?): SharedPreferences.Editor {
+                        delegate.putString(key, value)
+                        return this
+                    }
+
+                    override fun putInt(key: String, value: Int): SharedPreferences.Editor {
+                        delegate.putInt(key, value)
+                        return this
+                    }
+
+                    override fun remove(key: String): SharedPreferences.Editor {
+                        delegate.remove(key)
+                        return this
+                    }
+
+                    override fun commit(): Boolean {
+                        return if (commitCalls.incrementAndGet() == 1) {
+                            delegate.commit()
+                            false
+                        } else {
+                            // Simulate a rollback whose write is not applied and is not confirmed.
+                            false
+                        }
+                    }
+                }
+            }
+        }
+        val aead = object : Aead {
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray) = plaintext.copyOf()
+            override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
+        }
+        val store = AccountProtectedSecureContentMetadataStore(failingRollback, { aead }, { aead })
+        val metadata = SecureContentMetadata(
+            accountUuid = "account",
+            messageUuid = "message",
+            contentId = "content",
+        )
+
+        assertFalse(runCatching { store.create(metadata, null) }.isSuccess)
+        assertEquals(2, commitCalls.get())
+        assertNull(store.find("account", "content"))
+        assertTrue(store.findByMessageUuid("account", "message").isEmpty())
+        assertTrue(store.findByAccount("account").isEmpty())
+    }
+
+    @Test
     fun aSlowCryptoPreparationDoesNotOwnTheMetadataWriterOrCacheMonitor() {
         val ctx = RuntimeEnvironment.getApplication()
         val preferences = ctx.getSharedPreferences("metadata-crypto", Context.MODE_PRIVATE)
