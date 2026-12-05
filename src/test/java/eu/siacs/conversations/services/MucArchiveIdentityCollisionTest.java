@@ -27,8 +27,12 @@ public class MucArchiveIdentityCollisionTest {
         h.parser.accept(replay(h, 0, 10, "archive-10", false));
         assertEquals("archive-10", stored.getServerMsgId());
         assertNotNull(h.f.room.getMucRecoveryState());
-        assertTrue(MamDiagnostics.recoveryReport().contains("outcome=ARCHIVE_UID_MATCH"));
-        assertTrue(MamDiagnostics.recoveryReport().contains("outcome=LINKED"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("outcome=ARCHIVE_UID_MATCH"));
+            assertTrue(MamDiagnostics.recoveryReport().contains("outcome=LINKED"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
 
         final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
         restarted.join();
@@ -150,8 +154,12 @@ public class MucArchiveIdentityCollisionTest {
         assertEquals(1, saved.progress(System.currentTimeMillis(), MAM).pages());
         assertNull(stored.getServerMsgId());
         assertEquals(2, h.service.writes);
-        assertTrue(MamDiagnostics.recoveryReport().contains("room_id=BY_MISMATCH"));
-        assertTrue(MamDiagnostics.recoveryReport().contains("matches=[CLIENT]"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("room_id=BY_MISMATCH"));
+            assertTrue(MamDiagnostics.recoveryReport().contains("matches=[CLIENT]"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -168,7 +176,11 @@ public class MucArchiveIdentityCollisionTest {
 
         assertNotNull(h.f.room.getMucRecoveryState());
         assertNull(stored.getServerMsgId());
-        assertTrue(MamDiagnostics.recoveryReport().contains("room_id=SUPPORT_UNCONFIRMED raw=1 room_issuer=1"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("room_id=SUPPORT_UNCONFIRMED raw=1 room_issuer=1"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -188,9 +200,13 @@ public class MucArchiveIdentityCollisionTest {
         assertEquals("archive-10", shadow.getServerMsgId());
         assertNull(shadow.getRoomStanzaId());
         assertEquals(2, h.service.writes);
-        final String report = MamDiagnostics.recoveryReport();
-        assertTrue(report.contains("collision=LEGACY_SERVER_ID"));
-        assertTrue(report.contains("outcome=ROOM_ID_DISAMBIGUATED"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report.contains("collision=LEGACY_SERVER_ID"));
+            assertTrue(report.contains("outcome=ROOM_ID_DISAMBIGUATED"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -207,7 +223,11 @@ public class MucArchiveIdentityCollisionTest {
         assertNull(original.getServerMsgId());
         assertEquals("archive-11", other.getServerMsgId());
         assertEquals(2, h.service.writes);
-        assertTrue(MamDiagnostics.recoveryReport().contains("collision=ARCHIVE_VS_ROOM archive_claimed_elsewhere=true"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("collision=ARCHIVE_VS_ROOM archive_claimed_elsewhere=true"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -225,8 +245,12 @@ public class MucArchiveIdentityCollisionTest {
         assertNotNull(h.f.room.getMucRecoveryState());
         assertNotEquals(first.getUuid(), second.getUuid());
         assertEquals(2, h.service.writes);
-        assertTrue(MamDiagnostics.recoveryReport().contains(
-                "matches=[ARCHIVE_AND_ROOM, ARCHIVE_AND_ROOM] collision=DUPLICATE_ID_PAIR"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains(
+                    "matches=[ARCHIVE_AND_ROOM, ARCHIVE_AND_ROOM] collision=DUPLICATE_ID_PAIR"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test
@@ -242,7 +266,11 @@ public class MucArchiveIdentityCollisionTest {
         h.finishMessages(0, true, 10, 10);
         assertNotNull(h.f.room.getMucRecoveryState());
         assertEquals(6, h.service.writes);
-        assertTrue(MamDiagnostics.recoveryReport().contains("candidates=5 saturated=true"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("candidates=5 saturated=true"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test

@@ -391,23 +391,27 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
                 Reaction.fromString(cursor.getString(cursor.getColumnIndexOrThrow(REACTIONS))),
                 payloads
           );
-        message.mediaGroupId = cursor.getString(cursor.getColumnIndexOrThrow(MEDIA_GROUP_ID));
-        message.roomStanzaId = cursor.getString(cursor.getColumnIndexOrThrow(ROOM_STANZA_ID));
-        final int deferred = cursor.getColumnIndex(DEFERRED_ARCHIVE_PEER);
-        if (deferred >= 0) message.deferredArchivePeer = cursor.getString(deferred);
-        final int typedArchive = cursor.getColumnIndex(DEFERRED_ARCHIVE_UID);
-        message.deferredMamArchiveUid = typedArchive >= 0 && !cursor.isNull(typedArchive);
-        final int archiveUid = cursor.getColumnIndex(MUC_MAM_ARCHIVE_UID);
-        if (archiveUid >= 0) message.mucMamArchiveUid = cursor.getString(archiveUid);
-        message.moderated = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATED)) != 0;
-        message.moderationReason = cursor.getString(cursor.getColumnIndexOrThrow(MODERATION_REASON));
-        message.moderatedBy = cursor.getString(cursor.getColumnIndexOrThrow(MODERATED_BY));
-        message.moderatedAt = cursor.getLong(cursor.getColumnIndexOrThrow(MODERATED_AT));
-        message.moderationRetired = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATION_RETIRED)) != 0;
-        message.retracted = cursor.getInt(cursor.getColumnIndexOrThrow(RETRACTED)) != 0;
-        message.retractionRetired = cursor.getInt(cursor.getColumnIndexOrThrow(RETRACTION_RETIRED)) != 0;
+        message.restorePersistedMetadata(cursor);
         message.suppressStoredPlaintext(cursor);
         return message;
+    }
+
+    protected final void restorePersistedMetadata(Cursor cursor) {
+        this.mediaGroupId = cursor.getString(cursor.getColumnIndexOrThrow(MEDIA_GROUP_ID));
+        this.roomStanzaId = cursor.getString(cursor.getColumnIndexOrThrow(ROOM_STANZA_ID));
+        final int deferred = cursor.getColumnIndex(DEFERRED_ARCHIVE_PEER);
+        if (deferred >= 0) this.deferredArchivePeer = cursor.getString(deferred);
+        final int typedArchive = cursor.getColumnIndex(DEFERRED_ARCHIVE_UID);
+        this.deferredMamArchiveUid = typedArchive >= 0 && !cursor.isNull(typedArchive);
+        final int archiveUid = cursor.getColumnIndex(MUC_MAM_ARCHIVE_UID);
+        if (archiveUid >= 0) this.mucMamArchiveUid = cursor.getString(archiveUid);
+        this.moderated = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATED)) != 0;
+        this.moderationReason = cursor.getString(cursor.getColumnIndexOrThrow(MODERATION_REASON));
+        this.moderatedBy = cursor.getString(cursor.getColumnIndexOrThrow(MODERATED_BY));
+        this.moderatedAt = cursor.getLong(cursor.getColumnIndexOrThrow(MODERATED_AT));
+        this.moderationRetired = cursor.getInt(cursor.getColumnIndexOrThrow(MODERATION_RETIRED)) != 0;
+        this.retracted = cursor.getInt(cursor.getColumnIndexOrThrow(RETRACTED)) != 0;
+        this.retractionRetired = cursor.getInt(cursor.getColumnIndexOrThrow(RETRACTION_RETIRED)) != 0;
     }
 
     private static Jid fromString(String value) {

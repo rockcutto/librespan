@@ -8,7 +8,7 @@ import android.content.Context;
 import android.content.ContextWrapper;
 import android.database.Cursor;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
-import androidx.test.platform.app.InstrumentationRegistry;
+import androidx.test.core.app.ApplicationProvider;
 import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import java.io.File;
@@ -33,8 +33,8 @@ public class SecureEditAcceptanceTest {
 
     @Before public void setUp() {
         System.loadLibrary("sqlcipher");
-        // The test APK's private directory is independent of the messenger's history database.
-        Context testApk = InstrumentationRegistry.getInstrumentation().getContext();
+        // Use the target app's private directory with a unique isolated database name.
+        Context testApk = ApplicationProvider.getApplicationContext();
         file = testApk.getDatabasePath("edit-" + UUID.randomUUID());
         isolated = new ContextWrapper(testApk) {
             @Override public File getDatabasePath(String name) { return file; }
@@ -139,6 +139,8 @@ public class SecureEditAcceptanceTest {
         db.execSQL("DROP INDEX muc_observed_room_id");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucIdentityUnresolved");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucObservedRoomId");
+        db.execSQL("DROP INDEX IF EXISTS muc_mam_archive_uid");
+        db.execSQL("ALTER TABLE messages DROP COLUMN mucMamArchiveUid");
         db.setVersion(previousVersion);
 
         // Roll back the migration at the same transaction boundary used by SQLiteOpenHelper.
@@ -266,9 +268,9 @@ public class SecureEditAcceptanceTest {
         backend = new DatabaseBackendImpl(isolated, "isolated-edit-test");
         db = backend.getWritableDatabase();
         var row = backend.getMessageWithRemoteMsgId(roomEntity(), "origin");
-        row.markUnread();
+        row.setTime(123L);
         assertTrue(backend.updateMessage(row, false));
-        assertEquals("0", scalar("SELECT read FROM messages"));
+        assertEquals("123", scalar("SELECT timeSent FROM messages"));
         assertFalse(backend.acceptCommittedEdit("p", candidate));
         assertEquals("old", scalar("SELECT content_id FROM secure_message_payload_reference"));
     }

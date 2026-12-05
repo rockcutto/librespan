@@ -70,7 +70,7 @@ public final class MamArchiveIdentity {
 
     public static Message liveOwner(eu.siacs.conversations.entities.Conversation room, Message incoming, List<Message> candidates) {
         if (incoming.getRoomStanzaId() == null || candidates.size() >= CANDIDATE_LIMIT) return null;
-        final var owners = candidates.stream().filter(row -> incoming.getRoomStanzaId().equals(row.getRoomStanzaId())).toList();
+        final var owners = candidates.stream().filter(row -> incoming.getRoomStanzaId().equals(row.getRoomStanzaId())).collect(java.util.stream.Collectors.toList());
         if (owners.size() != 1 || owners.get(0).isPrivateMessage()) return null;
         final Message owner = owners.get(0);
         final var a = room.getMucOptions().acceptedOccupantId(incoming.getOccupantId());
@@ -106,7 +106,7 @@ public final class MamArchiveIdentity {
     }
 
     public static Selection select(List<Message> candidates, String archive, String room, boolean explicitRoom) {
-        final List<Match> matches = candidates.stream().map(row -> match(row, archive, room)).toList();
+        final List<Match> matches = candidates.stream().map(row -> match(row, archive, room)).collect(java.util.stream.Collectors.toList());
         if (matches.size() >= CANDIDATE_LIMIT) return new Selection(null, Collision.SATURATED, matches, false);
         if (matches.isEmpty()) return new Selection(null, Collision.NONE, matches, false);
         if (matches.size() == 1) {

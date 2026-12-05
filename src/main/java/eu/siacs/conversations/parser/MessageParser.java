@@ -2996,7 +2996,7 @@ public class MessageParser extends AbstractParser
     private static boolean hasUniqueArchiveDelay(Element result) {
         final var forwards = result.getChildren().stream()
                 .filter(child -> "forwarded".equals(child.getName()) && Namespace.FORWARD.equals(child.getNamespace()))
-                .limit(2).toList();
+                .limit(2).collect(java.util.stream.Collectors.toList());
         return forwards.size() == 1 && forwards.get(0).getChildren().stream()
                 .filter(child -> "delay".equals(child.getName()) && "urn:xmpp:delay".equals(child.getNamespace()))
                 .limit(2).count() == 1;
@@ -3355,7 +3355,7 @@ public class MessageParser extends AbstractParser
             final var candidates = mXmppConnectionService.databaseBackend.getScopedMucClientIdCandidates(
                     room, replay.getRemoteMsgId(), stanzaId, replay.getCounterpart(), fromOccupant, roomId);
             final var unresolved = candidates.stream()
-                    .filter(candidate -> !MamArchiveIdentity.distinctRoomId(roomId, candidate)).toList();
+                    .filter(candidate -> !MamArchiveIdentity.distinctRoomId(roomId, candidate)).collect(java.util.stream.Collectors.toList());
             if (!unresolved.isEmpty()) {
                 query.observeArchiveIdentity(wire, MamArchiveIdentity.weakCandidates(unresolved.size(),
                         unresolved.size() > 1, unresolved.size() >= 3, MamArchiveIdentity.Match.CLIENT),

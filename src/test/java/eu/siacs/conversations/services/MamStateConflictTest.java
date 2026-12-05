@@ -251,7 +251,11 @@ public class MamStateConflictTest {
             }
         }
         assertIncomplete(h);
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_AWAITING_FIN"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_AWAITING_FIN"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
         assertFalse(h.service.getMessageArchiveService().queryInProgress(h.f.room));
         assertEquals(STARTED, h.service.retryMucHistoryRecoveryResult(h.f.room));
     }

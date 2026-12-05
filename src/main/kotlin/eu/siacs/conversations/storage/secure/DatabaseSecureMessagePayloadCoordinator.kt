@@ -1697,7 +1697,8 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             if (publication.hasEditIntent) {
                 check(Looper.myLooper() != Looper.getMainLooper()) { "Edit publication requires a worker" }
             }
-            requirePublicationAccess(generation)
+            // Typed publication admission belongs inside the cleanup boundary.
+            if (!publication.hasEditIntent) requirePublicationAccess(generation)
             val untypedTransaction = if (publication.hasEditIntent) null else
                 persistenceStage(Stage.SCS_PREPARE_COMMIT) { storeWriter.finishAndBeginCommit() }
             var transaction = untypedTransaction

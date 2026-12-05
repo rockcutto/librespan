@@ -47,10 +47,18 @@ jobs:
           languages: java-kotlin
           build-mode: manual
 
-      # These exact Gradle tasks passed in the normal LibreSpan CI at 92cac3e.
-      # A clean runner and disabled Gradle build cache ensure compilation is traced.
+      # Compile source sets without executing network-dependent unit tests.
+      # Test execution is owned by the normal LibreSpan CI workflow.
       - name: Build Java and Kotlin for CodeQL
-        run: bash ./gradlew --no-daemon --stacktrace --no-build-cache testConversationsFreeDebugUnitTest testConversationsFreeReleaseUnitTest
+        run: |
+          bash ./gradlew --no-daemon --stacktrace --no-build-cache \
+            assembleConversationsFreeDebug \
+            assembleConversationsFreeRelease \
+            compileConversationsFreeDebugUnitTestKotlin \
+            compileConversationsFreeDebugUnitTestJavaWithJavac \
+            compileConversationsFreeReleaseUnitTestKotlin \
+            compileConversationsFreeReleaseUnitTestJavaWithJavac \
+            assembleConversationsFreeDebugAndroidTest
 
       - name: Analyze Java and Kotlin
         uses: github/codeql-action/analyze@v4

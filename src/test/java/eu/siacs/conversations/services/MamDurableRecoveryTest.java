@@ -57,22 +57,26 @@ public class MamDurableRecoveryTest {
         h.result(2, 2); h.finishMessages(2, true, 2, 2);
         assertNull(h.f.room.getMucRecoveryAnchor());
 
-        var logs = MamDiagnostics.recoveryReport();
-        var failure = java.util.regex.Pattern.compile(
-                "(room=\\d+ pass=\\d+) event=RESULT_FAILURE reason=SCS_STORE_BEGIN").matcher(logs);
-        var firstPass = failure.results().map(match -> match.group(1)).reduce((older, newer) -> newer).orElse(null);
-        assertNotNull(logs, firstPass);
-        assertTrue(logs.contains(firstPass + " event=PAGE phase=NEXT results=1 saved_pages=1"));
-        assertTrue(logs.contains(firstPass + " event=STOP reason=SCS_STORE_BEGIN complete=false"));
-        var room = firstPass.split(" ")[0];
-        var nextPass = java.util.regex.Pattern.compile(
-                "(" + room + " pass=\\d+) event=START saved_pages=1").matcher(logs);
-        assertTrue(logs, nextPass.find());
-        assertNotEquals(firstPass, nextPass.group(1));
-        assertTrue(logs.contains(nextPass.group(1) + " event=STOP reason=COMPLETE complete=true"));
-        assertFalse(logs.contains(h.f.room.getJid().toString()));
-        assertFalse(logs.contains("archive-1"));
-        assertFalse(logs.contains("synthetic 2"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            var logs = MamDiagnostics.recoveryReport();
+            var failure = java.util.regex.Pattern.compile(
+                    "(room=\\d+ pass=\\d+) event=RESULT_FAILURE reason=SCS_STORE_BEGIN").matcher(logs);
+            var firstPass = failure.results().map(match -> match.group(1)).reduce((older, newer) -> newer).orElse(null);
+            assertNotNull(logs, firstPass);
+            assertTrue(logs.contains(firstPass + " event=PAGE phase=NEXT results=1 saved_pages=1"));
+            assertTrue(logs.contains(firstPass + " event=STOP reason=SCS_STORE_BEGIN complete=false"));
+            var room = firstPass.split(" ")[0];
+            var nextPass = java.util.regex.Pattern.compile(
+                    "(" + room + " pass=\\d+) event=START saved_pages=1").matcher(logs);
+            assertTrue(logs, nextPass.find());
+            assertNotEquals(firstPass, nextPass.group(1));
+            assertTrue(logs.contains(nextPass.group(1) + " event=STOP reason=COMPLETE complete=true"));
+            assertFalse(logs.contains(h.f.room.getJid().toString()));
+            assertFalse(logs.contains("archive-1"));
+            assertFalse(logs.contains("synthetic 2"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void idleDeadlineRetriesOnlyTwiceFromTheLastDurableCursor() throws Exception {
@@ -92,7 +96,11 @@ public class MamDurableRecoveryTest {
         }
         assertEquals(4, h.service.mamRequests.size());
         assertEquals(1L, h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).pages());
-        assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_NO_RESULT"));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=TIMEOUT_NO_RESULT"));
+        } else {
+            assertEquals("", MamDiagnostics.recoveryReport());
+        }
     }
 
     @Test public void activeLocalResultDefersTheIdleDeadlineAndFinStillOwnsCompletion() throws Exception {
