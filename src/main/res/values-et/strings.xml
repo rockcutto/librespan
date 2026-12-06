@@ -1,3 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="action_settings">Seadistused</string>
+    <string name="action_accounts">Halda kasutajakontosid</string>
+    <string name="action_account">Halda kasutajakontot</string>
+    <string name="action_start_secret_chat">Alusta salajast vestlust</string>
+    <string name="action_destroy_secret_chat">Hävita salajane vestlus</string>
+    <string name="action_contact_details">Kontakti üksikasjad</string>
+    <string name="action_end_conversation">Sulge vestlus</string>
+    <string name="action_add">Uus vestlus</string>
 </resources>
