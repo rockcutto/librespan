@@ -1055,6 +1055,113 @@ public class MucHistoricalIdentityRecoveryTest {
         return replay;
     }
 
+
+    @Test
+    public void liveIncomingAndOwnOutgoingRemainSingleAfterRoomReopenAndMamReplay() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+
+        // First live incoming message.
+        final var incomingPacket = h.live(10, h.floorTime + 10_000);
+        incomingPacket.removeChild(incomingPacket.findChild("delay", "urn:xmpp:delay"));
+        incomingPacket.findChild("stanza-id", Namespace.STANZA_IDS)
+                .setAttribute("id", "room-sid-in");
+        h.parser.accept(incomingPacket);
+
+        final Message incoming = h.service.rows.get("room-sid-in");
+        assertNotNull(incoming);
+
+        // Locally composed outgoing message and its own room reflection.
+        final Jid self = h.f.room.getMucOptions().getSelf().getFullJid();
+        final Message sent = new Message(
+                h.f.room, "locally composed", Message.ENCRYPTION_NONE, Message.STATUS_UNSEND);
+        sent.setCounterpart(self);
+
+        final var outgoing =
+                new eu.siacs.conversations.generator.MessageGenerator(h.service).generateChat(sent);
+
+        h.f.room.add(sent);
+        h.service.rows.put("local-outgoing", sent);
+        h.service.simulatedCommitted.add(sent.getUuid());
+
+        final var echo = h.live(11, h.floorTime + 11_000);
+        echo.removeChild(echo.findChild("delay", "urn:xmpp:delay"));
+        echo.setFrom(self);
+        echo.setId(outgoing.getId());
+        echo.findChild("stanza-id", Namespace.STANZA_IDS)
+                .setAttribute("id", "room-sid-out");
+        echo.findChild("body").setContent("locally composed");
+        h.parser.accept(echo);
+
+        assertEquals(Message.STATUS_SEND_RECEIVED, sent.getStatus());
+        assertEquals("room-sid-out", sent.getRoomStanzaId());
+        assertEquals("room-sid-out", sent.getServerMsgId());
+
+        final var expectedUuids = h.service.rows.values().stream()
+                .map(Message::getUuid)
+                .collect(java.util.stream.Collectors.toSet());
+
+        assertEquals(java.util.Set.of(incoming.getUuid(), sent.getUuid()), expectedUuids);
+        assertEquals(2, h.service.rows.size());
+        assertNotNull(h.service.saved);
+
+        // Recreate the service and room from the persisted conversation state.
+        final var reopened = new MamTestHarness(
+                h.service.saved, h.f.account, h.service.rows);
+        reopened.join();
+
+        // MAM archive UIDs deliberately differ from the room-issued stanza IDs.
+        final var incomingReplay = archiveReplay(
+                reopened, 0, 10, "mam-archive-in-10",
+                "room-sid-in", Jid.of("room@conference.example/peer"), "synthetic 10");
+
+        final var outgoingReplay = archiveReplay(
+                reopened, 0, 11, "mam-archive-out-11",
+                "room-sid-out", self, "locally composed");
+        inner(outgoingReplay).setId(outgoing.getId());
+
+        reopened.parser.accept(incomingReplay);
+        reopened.parser.accept(outgoingReplay);
+        reopened.finish(0, true, "mam-archive-in-10", "mam-archive-out-11");
+
+        final var actualUuids = reopened.service.rows.values().stream()
+                .map(Message::getUuid)
+                .collect(java.util.stream.Collectors.toSet());
+
+        assertEquals("MAM replay must not publish additional rows", 0, reopened.service.writes);
+        assertEquals("Exactly two logical messages must remain", 2, reopened.service.rows.size());
+        assertEquals(expectedUuids, actualUuids);
+        assertNull(reopened.f.room.getMucRecoveryState());
+
+        final Message restoredIncoming = reopened.service.rows.values().stream()
+                .filter(m -> incoming.getUuid().equals(m.getUuid()))
+                .findFirst().orElseThrow();
+
+        final Message restoredOutgoing = reopened.service.rows.values().stream()
+                .filter(m -> sent.getUuid().equals(m.getUuid()))
+                .findFirst().orElseThrow();
+
+        assertEquals("synthetic 10", restoredIncoming.getBody());
+        assertEquals("room-sid-in", restoredIncoming.getRoomStanzaId());
+        assertEquals("locally composed", restoredOutgoing.getBody());
+        assertEquals("room-sid-out", restoredOutgoing.getRoomStanzaId());
+    }
+
+    private static im.conversations.android.xmpp.model.stanza.Message archiveReplay(
+            MamTestHarness h, int page, int n, String archiveUid,
+            String roomSid, Jid sender, String body) {
+        final var replay = h.envelope(h.id(page), n, h.floorTime + n * 1000L);
+        replay.findChild("result", MAM).setAttribute("id", archiveUid);
+
+        final var original = inner(replay);
+        original.setFrom(sender);
+        original.findChild("stanza-id", Namespace.STANZA_IDS)
+                .setAttribute("id", roomSid);
+        original.findChild("body").setContent(body);
+
+        return replay;
+    }
+
     private static Message live(MamTestHarness h, int n) {
         h.parser.accept(h.live(n, h.floorTime + n * 1000L));
         final Message row = h.service.rows.get("archive-" + n);

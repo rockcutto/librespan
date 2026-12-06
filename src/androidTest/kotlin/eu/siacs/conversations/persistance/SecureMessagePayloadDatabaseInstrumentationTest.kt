@@ -1817,6 +1817,220 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         return room
     }
 
+
+    @Test
+    fun liveIncomingAndOutgoingRemainSingleAfterSqlCipherReopenAndMamReplay() {
+        val account = Account(Jid.of("owner@example"), "")
+        val room = Conversation(
+            freshId("room"), "test", null, account.uuid,
+            Jid.of("room@example"), 1L, 0, Conversation.MODE_MULTI, "{}", null,
+        ).also { it.account = account }
+
+        val db = databaseBackend.writableDatabase
+        db.execSQL("INSERT INTO accounts(uuid) VALUES(?)", arrayOf(account.uuid))
+        db.insertOrThrow(Conversation.TABLENAME, null, room.contentValues)
+
+        val registry = registeredRegistry(account.uuid)
+        val store = RuntimeSecureContentStore(context, registry)
+        val repository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend),
+            databaseBackend,
+        )
+
+        val incoming = Message(
+            room, "incoming text", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED,
+        ).also {
+            it.counterpart = room.jid.withResource("peer")
+            it.remoteMsgId = "client-in"
+            it.serverMsgId = "room-sid-in"
+            it.roomStanzaId = "room-sid-in"
+        }
+
+        val outgoing = Message(
+            room, "outgoing text", Message.ENCRYPTION_NONE, Message.STATUS_SEND_RECEIVED,
+        ).also {
+            it.counterpart = room.jid.withResource("self")
+            it.remoteMsgId = "client-out"
+            it.serverMsgId = "room-sid-out"
+            it.roomStanzaId = "room-sid-out"
+        }
+
+        repository.publishInitial(incoming)
+        repository.publishInitial(outgoing)
+
+        val incomingUuid = incoming.uuid
+        val outgoingUuid = outgoing.uuid
+
+        fun rowCount(): Int =
+            databaseBackend.readableDatabase.rawQuery(
+                "SELECT COUNT(*) FROM messages WHERE conversationUuid=?",
+                arrayOf(room.uuid),
+            ).use {
+                check(it.moveToFirst())
+                it.getInt(0)
+            }
+
+        assertEquals(2, rowCount())
+
+        // Simulate process/database restart.
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+
+        val reopenedRoom = requireNotNull(databaseBackend.findConversation(room.uuid)).also {
+            it.account = account
+        }
+
+        assertEquals(
+            incomingUuid,
+            databaseBackend.getHistoricalMamIdentityCandidates(
+                reopenedRoom, "mam-archive-in", "room-sid-in",
+            ).single().uuid,
+        )
+        assertEquals(
+            outgoingUuid,
+            databaseBackend.getHistoricalMamIdentityCandidates(
+                reopenedRoom, "mam-archive-out", "room-sid-out",
+            ).single().uuid,
+        )
+
+        account.setStatus(Account.State.ONLINE)
+
+        val namespace = MessageArchiveService.Version.MAM_2.namespace
+        val capabilities = Iq(Iq.Type.RESULT)
+        val disco = capabilities.addChild("query", Namespace.DISCO_INFO)
+        disco.addChild("feature").setAttribute("var", namespace)
+        disco.addChild("feature").setAttribute("var", Namespace.STANZA_IDS)
+
+        reopenedRoom.mucOptions.updateConfiguration(ServiceDiscoveryResult(capabilities))
+        reopenedRoom.mucOptions.setOnline()
+
+        val reopenedRepository = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(
+                RuntimeSecureContentStore(context, registry),
+                databaseBackend,
+            ),
+            databaseBackend,
+        )
+
+        var request: Iq? = null
+
+        val service = object : XmppConnectionService() {
+            init {
+                attachBaseContext(this@SecureMessagePayloadDatabaseInstrumentationTest.context)
+            }
+
+            override fun findAccountByUuid(uuid: String): Account? =
+                account.takeIf { it.uuid == uuid }
+
+            override fun getSecureMessageTextRepository() = reopenedRepository
+
+            override fun getAutomaticMessageDeletionDate() = 0L
+
+            override fun sendIqPacket(
+                owner: Account,
+                packet: Iq,
+                callback: Consumer<Iq>,
+            ) {
+                request = packet
+            }
+        }
+
+        service.databaseBackend = databaseBackend
+        service.conversations.add(reopenedRoom)
+        account.setXmppConnection(XmppConnection(account, service))
+
+        val query = requireNotNull(
+            service.messageArchiveService.query(reopenedRoom, MamReference(0L), 0L, false),
+        )
+        val queryId = requireNotNull(request)
+            .findChild("query", namespace)
+            .getAttribute("queryid")
+
+        fun archiveEnvelope(
+            archiveUid: String,
+            clientId: String,
+            roomSid: String,
+            sender: Jid,
+            body: String,
+        ): MessageStanza {
+            val envelope = MessageStanza().also {
+                it.setFrom(reopenedRoom.jid.asBareJid())
+                it.setTo(account.jid)
+            }
+
+            val result = envelope.addChild("result", namespace)
+                .setAttribute("queryid", queryId)
+                .setAttribute("id", archiveUid)
+
+            val forwarded = Forwarded()
+            result.addChild(forwarded)
+
+            forwarded.addChild("delay", "urn:xmpp:delay")
+                .setAttribute("stamp", Instant.now().toString())
+
+            forwarded.addChild(MessageStanza().also {
+                it.setFrom(sender)
+                it.setTo(account.jid)
+                it.setAttribute("type", "groupchat")
+                it.setId(clientId)
+                it.setBody(body)
+
+                it.addChild("stanza-id", Namespace.STANZA_IDS)
+                    .setAttribute("by", reopenedRoom.jid.asBareJid().toString())
+                    .setAttribute("id", roomSid)
+            })
+
+            return envelope
+        }
+
+        val parser = MessageParser(service, account)
+
+        // Archive UIDs deliberately differ from the live room-issued SIDs.
+        parser.accept(
+            archiveEnvelope(
+                "mam-archive-in-10", "client-in", "room-sid-in",
+                room.jid.withResource("peer"), "incoming text",
+            ),
+        )
+
+        parser.accept(
+            archiveEnvelope(
+                "mam-archive-out-11", "client-out", "room-sid-out",
+                room.jid.withResource("self"), "outgoing text",
+            ),
+        )
+
+        assertEquals(2, rowCount())
+        assertEquals(
+            incomingUuid,
+            databaseBackend.getMessageWithRoomStanzaId(reopenedRoom, "room-sid-in")?.uuid,
+        )
+        assertEquals(
+            outgoingUuid,
+            databaseBackend.getMessageWithRoomStanzaId(reopenedRoom, "room-sid-out")?.uuid,
+        )
+
+        assertTrue(query.persistence.finishPage())
+
+        // Verify persistence after another database reopen.
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+
+        val finalRoom = requireNotNull(databaseBackend.findConversation(room.uuid)).also {
+            it.account = account
+        }
+
+        assertEquals(2, rowCount())
+        assertEquals(
+            incomingUuid,
+            databaseBackend.getMessageWithRoomStanzaId(finalRoom, "room-sid-in")?.uuid,
+        )
+        assertEquals(
+            outgoingUuid,
+            databaseBackend.getMessageWithRoomStanzaId(finalRoom, "room-sid-out")?.uuid,
+        )
+    }
+
     private fun mamOriginal(phase: SecureMessagePayloadPublicationPhase, mode: SecureMessagePayloadMode):
         Triple<Conversation, Message, SecureMessagePayloadPublicationRecord> {
         val account = Account(Jid.of("owner@example"), "")
