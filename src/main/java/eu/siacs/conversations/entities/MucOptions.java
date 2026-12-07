@@ -245,6 +245,7 @@ public class MucOptions {
 
     public boolean updateConfiguration(ServiceDiscoveryResult serviceDiscoveryResult) {
         this.serviceDiscoveryResult = serviceDiscoveryResult;
+        eu.siacs.conversations.services.MucJoinDiagnostics.discoApplied(this);
         String name;
         Field roomConfigName = getRoomInfoForm().getFieldByName("muc#roomconfig_roomname");
         if (roomConfigName != null) {

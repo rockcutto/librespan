@@ -57,6 +57,7 @@ import eu.siacs.conversations.entities.RtpSessionStatus;
 import eu.siacs.conversations.entities.ServiceDiscoveryResult;
 import eu.siacs.conversations.http.HttpConnectionManager;
 import eu.siacs.conversations.services.MessageArchiveService;
+import eu.siacs.conversations.services.MucJoinDiagnostics;
 import eu.siacs.conversations.services.QuickConversationsService;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.utils.CryptoHelper;
@@ -2060,6 +2061,7 @@ public class MessageParser extends AbstractParser
                 final boolean liveOriginal = query == null && isTypeGroupChat && conversationMultiMode
                         && !message.isPrivateMessage();
                 String provenSmSlot = null;
+                final Message residentCandidate = duplicate; // diagnostic only (MucJoinDiagnostics)
                 if (liveOriginal) {
                     final var db = mXmppConnectionService.databaseBackend;
                     final var wire = MamArchiveIdentity.inspect(packet, conversation.getJid().asBareJid(),
@@ -2068,6 +2070,8 @@ public class MessageParser extends AbstractParser
                     if (slot != null) message.setUuid(slot);
                     final var bySlot = slot == null ? List.<Message>of() : db.getMessagesByLocalUuids(conversation, List.of(slot));
                     duplicate = bySlot.size() == 1 ? bySlot.get(0) : null;
+                    MucJoinDiagnostics.liveStanza(conversation, message, packet, residentCandidate, duplicate,
+                            slot != null, bySlot.size(), wire, account.getXmppConnection().isWaitingForSmCatchup());
                     if (duplicate != null) {
                         provenSmSlot = slot;
                     } else if (slot != null) {

@@ -4157,7 +4157,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                     proof.alternateClientId(), message.getCounterpart(), proof.acceptedOccupantId(), roomId);
             final boolean weak = matches.stream().anyMatch(row -> !eu.siacs.conversations.xmpp.MamArchiveIdentity.distinctRoomId(roomId, row));
             values.put("mucIdentityUnresolved", weak || roomId == null ? 1 : 0);
-            if (roomId == null) return true;
+            if (roomId == null) {
+                eu.siacs.conversations.services.MucJoinDiagnostics.admittedWithoutRoomId(room, message, matches);
+                return true;
+            }
             final var exact = getHistoricalMamIdentityCandidates(room, roomId, roomId);
             final boolean activeDispute = hasActiveMucRoomObservation(room, roomId);
             // Match the reader's proof inside the transaction. The caller will re-read a

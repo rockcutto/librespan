@@ -9044,12 +9044,14 @@ public class XmppConnectionService extends Service {
                                     if (mucOptions.mamSupport() || conversation.hasUnresolvedMucClear()) {
                                         // Suppress presence history while MAM owns retrieval or clear is unresolved.
                                         x.addChild("history").setAttribute("maxchars", "0");
+                                        MucJoinDiagnostics.presence(conversation, mucOptions, null);
                                     } else {
                                         // Freeze the floor before fallback history can be delivered.
                                         final MamReference floor = conversation.getLastMessageTransmitted();
                                         mucOptions.getJoinAttempt().rememberHistoryBeforeDisco(floor);
                                         x.addChild("history").setAttribute("since",
                                                 PresenceGenerator.getTimestamp(floor.getTimestamp()));
+                                        MucJoinDiagnostics.presence(conversation, mucOptions, floor);
                                     }
                                     sendPresencePacket(account, packet);
                                     if (onConferenceJoined != null) {
@@ -9135,6 +9137,7 @@ public class XmppConnectionService extends Service {
                                     onMucJoinStateChanged(joiningOptions);
                                     updateConversationUi();
                                 } else {
+                                    MucJoinDiagnostics.joinWithoutDisco(joiningOptions, errorCondition);
                                     join(conversation);
                                     fetchConferenceConfiguration(conversation, null, joiningOptions);
                                 }

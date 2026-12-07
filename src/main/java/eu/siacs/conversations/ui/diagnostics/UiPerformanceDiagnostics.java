@@ -198,6 +198,7 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
                 + " android_api=" + Build.VERSION.SDK_INT + "\n"
                 + (data == null ? "LibreSpan UI Performance\nschema=" + UiPerformanceData.SCHEMA + "\ncapture=not-started\n" : data.report(System.nanoTime(),extended))
                 + eu.siacs.conversations.services.MamDiagnostics.recoveryReport()
+                + eu.siacs.conversations.services.MucJoinDiagnostics.report()
                 + eu.siacs.conversations.services.ContentPersistenceDiagnostics.report();
     }
 
