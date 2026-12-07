@@ -1,3 +1,38 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="action_settings">Seadistused</string>
+    <string name="action_accounts">Halda kasutajakontosid</string>
+    <string name="action_account">Halda kasutajakontot</string>
+    <string name="action_start_secret_chat">Alusta salajast vestlust</string>
+    <string name="action_destroy_secret_chat">Hävita salajane vestlus</string>
+    <string name="action_contact_details">Kontakti üksikasjad</string>
+    <string name="action_end_conversation">Sulge vestlus</string>
+    <string name="action_add">Uus vestlus</string>
+    <string name="action_add_phone_book">Lisa aadressiraamatusse</string>
+    <string name="action_edit_contact">Muuda nime</string>
+    <string name="action_add_account">Lisa kasutajakonto</string>
+    <string name="channel_details">Kanali üksikasjad</string>
+    <string name="action_muc_details">Grupivestluse üksikasjad</string>
+    <string name="title_activity_calendar">Kalender</string>
+    <string name="title_activity_manage_accounts">Halda kasutajakontosid</string>
+    <string name="title_activity_settings">Seadistused</string>
+    <string name="title_activity_choose_contact">Vali kontakt</string>
+    <string name="title_activity_choose_contacts">Vali kontaktid</string>
+    <string name="title_activity_new_chat">Uus vestlus</string>
+    <string name="just_now">just nüüd</string>
+    <string name="minute_ago">1 min eest</string>
+    <string name="minutes_ago">%d min eest</string>
+    <plurals name="x_unread_conversations">
+        <item quantity="one">%d lugemata vestlus</item>
+        <item quantity="other">%d lugemata vestlust</item>
+    </plurals>
+    <string name="sending">saadan…</string>
+    <string name="message_decrypting">Dekrüptin sõnumit. Palun oota…</string>
+    <string name="moderator">Moderaator</string>
+    <string name="participant">Osaleja</string>
+    <string name="visitor">Külaline</string>
+    <string name="owner">Omanik</string>
+    <string name="admin">Peakasutaja</string>
+    <string name="invalid_muc_nick">Vigane hüüdnimi</string>
+    <string name="nick_in_use">Hüüdnimi on juba kasutusel</string>
 </resources>
