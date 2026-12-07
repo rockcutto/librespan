@@ -4163,7 +4163,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             // Match the reader's proof inside the transaction. The caller will re-read a
             // durable winner after rollback. An inactive observation is not an ID owner.
             if (!activeDispute
-                    && eu.siacs.conversations.xmpp.MamArchiveIdentity.liveOwner(room, message, exact) != null) return false;
+                    && liveMucOwner(room, message, exact) != null) return false;
             // Without a proven owner, a replay may be the retired observation itself.
             if (hasMucRoomObservation(room, roomId, null, RoomObservation.RETIRED)) return false;
             if (activeDispute || exact.stream().anyMatch(row -> roomId.equals(row.getRoomStanzaId()))) {
@@ -6981,20 +6981,42 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 values.put(Message.ROOM_STANZA_ID, roomId);
                 values.put(Message.SERVER_MSG_ID, roomId);
             }
+            // SCS may persist the original row before the in-memory Message receives its
+            // final MUC occupant counterpart. Use the durable row state for this SQL CAS;
+            // sent.getCounterpart() may already have changed in memory.
+            final String persistedCounterpart;
+            final int persistedStatus;
+            try (final Cursor cursor = db.query(
+                    Message.TABLENAME,
+                    new String[] {Message.COUNTERPART, Message.STATUS},
+                    Message.UUID + "=? AND " + Message.CONVERSATION + "=?",
+                    new String[] {sent.getUuid(), room.getUuid()},
+                    null, null, null, "1")) {
+                if (!cursor.moveToFirst()) return false;
+                persistedCounterpart = cursor.getString(0);
+                persistedStatus = cursor.getInt(1);
+            }
+            final int inMemoryStatus = sent.getStatus();
+            if (persistedCounterpart == null
+                    || !Message.canAcknowledgeOwnMucReflection(inMemoryStatus)
+                    || !Message.canAcknowledgeOwnMucReflection(persistedStatus)
+                    || (roomId == null && smSlot == null
+                        && (inMemoryStatus >= Message.STATUS_SEND_RECEIVED
+                            || persistedStatus >= Message.STATUS_SEND_RECEIVED))) return false;
+            values.put(Message.STATUS,
+                    inMemoryStatus == Message.STATUS_SEND_DISPLAYED
+                            || persistedStatus == Message.STATUS_SEND_DISPLAYED
+                            ? Message.STATUS_SEND_DISPLAYED
+                            : Message.STATUS_SEND_RECEIVED);
             final String predicate = "uuid=? AND conversationUuid=? AND counterpart=?"
                     + " AND status=? AND " + OWN_REFLECTION_SM_SLOT + " IS NULL"
                     + " AND coalesce(carbon,0)=0 AND coalesce(deleted,0)=0 AND moderated=0 AND retracted=0"
                     + " AND (edited IS NULL OR edited='[]')"
                     + " AND nullif(roomStanzaId,'') IS NULL"
                     + " AND (nullif(serverMsgId,'') IS NULL OR serverMsgId=?)";
-            final int previousStatus = sent.getStatus();
-            if (!Message.canAcknowledgeOwnMucReflection(previousStatus)
-                    || (roomId == null && smSlot == null && previousStatus >= Message.STATUS_SEND_RECEIVED)) return false;
-            values.put(Message.STATUS, previousStatus == Message.STATUS_SEND_DISPLAYED
-                    ? Message.STATUS_SEND_DISPLAYED : Message.STATUS_SEND_RECEIVED);
             if (db.update(Message.TABLENAME, values, predicate,
-                    new String[]{sent.getUuid(), room.getUuid(), sent.getCounterpart().toString(),
-                            Integer.toString(previousStatus), Strings.nullToEmpty(roomId)}) != 1 || !admission.getAsBoolean()) return false;
+                    new String[]{sent.getUuid(), room.getUuid(), persistedCounterpart,
+                            Integer.toString(persistedStatus), Strings.nullToEmpty(roomId)}) != 1 || !admission.getAsBoolean()) return false;
             db.setTransactionSuccessful();
             return true;
         } finally {

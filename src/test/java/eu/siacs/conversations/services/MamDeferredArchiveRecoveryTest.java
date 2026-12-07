@@ -493,6 +493,44 @@ public class MamDeferredArchiveRecoveryTest {
         }
     }
 
+    @Test public void archiveRoomSidDoesNotPublishASecondVisibleRowForAWeakPeer() throws Exception {
+        final var h = room();
+        seedLive(h, 80);
+        final Message peer = h.service.rows.get("archive-80");
+        peer.setRoomStanzaId(null);
+        peer.setServerMsgId(null);
+
+        h.parser.accept(conflict(h, 0, 25, 80, "room-sid-25"));
+        h.finishMessages(0, true, 25, 25);
+
+        final var withheld = h.service.deferred.get("archive-25");
+        assertNotNull(withheld);
+        assertTrue(withheld.unresolved());
+        assertTrue(withheld.message().isRead());
+        assertNull(withheld.message().getRoomStanzaId());
+        assertNull(h.f.room.findMessageWithUuid(withheld.message().getUuid()));
+        assertEquals(XmppConnectionService.MucArchiveCoverage.COVERED_WITH_UNRESOLVED,
+                h.service.getMucArchiveCoverage(h.f.room));
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+
+        // A later authoritative replay can retire the hidden archive copy when the live row
+        // acquires the same room-issued SID. Until then, neither identity is guessed.
+        peer.setRoomStanzaId("room-sid-25");
+        final var repaired = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        repaired.service.deferred.putAll(h.service.deferred);
+        repaired.join();
+        repaired.parser.accept(conflict(repaired, 0, 25, 80, "room-sid-25"));
+        repaired.finishMessages(0, true, 25, 25);
+
+        final var resolved = repaired.service.deferred.get("archive-25");
+        assertNotNull(resolved);
+        assertFalse(resolved.unresolved());
+        assertEquals(withheld.message().getUuid(), resolved.message().getUuid());
+        assertNull(repaired.f.room.findMessageWithUuid(resolved.message().getUuid()));
+        assertEquals(0, repaired.service.writes);
+    }
+
     @Test public void storeOrPrivacyFailureCannotMoveTheCursor() throws Exception {
         for (boolean revoke : new boolean[]{false, true}) {
             final var h = room();

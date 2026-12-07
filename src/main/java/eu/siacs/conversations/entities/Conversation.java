@@ -2751,7 +2751,9 @@ public class Conversation extends AbstractEntity
         UiPerformanceDiagnostics.end(__uiWait);
         final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
         try {
-                    this.messages.add(message);
+                    if (!replaceResidentMucInstance(message)) {
+                        this.messages.add(message);
+                    }
                     attachMucUnread(message);
                     actualizeReplyMessages(this.messages, List.of(message));
                     added = true;
@@ -2937,6 +2939,25 @@ public class Conversation extends AbstractEntity
         } finally { UiPerformanceDiagnostics.end(__uiHold); }
         }
         }
+    }
+
+    // Caller holds messages. The parser persists a row before it publishes it here, so a concurrent
+    // database page can already have made the same row resident as a different instance. A uuid is
+    // one logical message: keep a single entry and let the live instance own it, because the caller
+    // keeps mutating that instance (downloads, unread state, protected body).
+    private boolean replaceResidentMucInstance(final Message message) {
+        final String uuid = message.getUuid();
+        // Rows without a uuid (status rows) have no identity to compare.
+        if (!tracksMucUnread() || uuid == null) return false;
+        for (int i = messages.size() - 1; i >= 0; --i) {
+            final Message resident = messages.get(i);
+            if (resident == message) return true;
+            if (uuid.equals(resident.getUuid())) {
+                messages.set(i, message);
+                return true;
+            }
+        }
+        return false;
     }
 
     // Caller holds messages.

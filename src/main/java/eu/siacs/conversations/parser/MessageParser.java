@@ -2225,7 +2225,10 @@ public class MessageParser extends AbstractParser
                                 mamOutcome(query, mamResult, false, conflict);
                                 return;
                             }
-                            if (weak != null && weak.peer() != null && roomId == null && deferredSupported
+                            // A room SID identifies the archive stanza, but does not prove its
+                            // relationship to a weak local peer. Keep the archive hidden until
+                            // a later replay can prove whether the two identities are the same or distinct.
+                            if (weak != null && weak.peer() != null && deferredSupported
                                     && XmppConnectionService.isProtectedTextCandidate(message)) {
                                 if (!weak.peer().isDeferredArchiveHidden()
                                         && database.canDeferMamArchiveForPeer(conversation, weak.peer())) {

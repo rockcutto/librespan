@@ -1524,10 +1524,12 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertNull(repo.retryInitialFromMam(mamReplay(room), sent.uuid))
         sent.serverMsgId = null
         sent.status = Message.STATUS_SEND
-        databaseBackend.writableDatabase.execSQL(
-            "UPDATE messages SET status=?,serverMsgId=NULL WHERE uuid=?", arrayOf(sent.status, sent.uuid),
-        )
         val sender = Jid.of("room@example/new-nick")
+        databaseBackend.writableDatabase.execSQL(
+            "UPDATE messages SET status=?,serverMsgId=NULL,counterpart=? WHERE uuid=?",
+            arrayOf(sent.status, room.jid.asBareJid().toString(), sent.uuid),
+        )
+        sent.counterpart = sender
         val slot = UUID.randomUUID().toString()
         var admissionChecks = 0
         assertFalse(databaseBackend.acknowledgeOwnMucReflection(room, sent, sender, null, null, slot) {

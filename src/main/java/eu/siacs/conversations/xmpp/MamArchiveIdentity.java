@@ -79,6 +79,32 @@ public final class MamArchiveIdentity {
         return java.util.Objects.equals(owner.getCounterpart(), incoming.getCounterpart()) ? owner : null;
     }
 
+    /**
+     * A row stored before {@code roomStanzaId} existed carries the room-issued SID only in an untyped
+     * {@code serverMsgId}. The archive path already treats such a lone alias as the same stanza, and only
+     * with the same corroboration used here: the scoped client ID, plus the sender checks of
+     * {@link #liveOwner}. This never matches on the SID alone, and any other candidate makes it ambiguous.
+     * The caller must additionally prove that the row is durable before it may absorb a delivery.
+     */
+    public static Message liveLegacyAlias(eu.siacs.conversations.entities.Conversation room, Message incoming,
+            List<Message> candidates) {
+        final String roomId = incoming.getRoomStanzaId();
+        if (Strings.isNullOrEmpty(roomId) || candidates.size() != 1 || Strings.isNullOrEmpty(incoming.getRemoteMsgId())) {
+            return null;
+        }
+        final Message row = candidates.get(0);
+        if (row.getMucMamArchiveUid() != null || row.hasDeferredMamArchiveUid()
+                || !Strings.isNullOrEmpty(row.getRoomStanzaId()) || !roomId.equals(row.getServerMsgId())
+                || row.getStatus() != Message.STATUS_RECEIVED || row.isPrivateMessage()
+                || !incoming.getRemoteMsgId().equals(row.getRemoteMsgId())) {
+            return null;
+        }
+        final var a = room.getMucOptions().acceptedOccupantId(incoming.getOccupantId());
+        final var b = room.getMucOptions().acceptedOccupantId(row.getOccupantId());
+        if (a != null && b != null) return a.equals(b) ? row : null;
+        return java.util.Objects.equals(row.getCounterpart(), incoming.getCounterpart()) ? row : null;
+    }
+
     public static boolean isOriginalText(Message message) {
         return message.getStatus() == Message.STATUS_RECEIVED && message.getType() == Message.TYPE_TEXT
                 && !message.isCarbon() && !message.isOOb() && !message.isDeleted()

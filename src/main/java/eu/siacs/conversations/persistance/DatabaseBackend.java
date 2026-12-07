@@ -506,8 +506,21 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default Message findVerifiedLiveMucOwner(Conversation room, Message incoming) {
         final String roomId = incoming.getRoomStanzaId();
         if (roomId == null || hasActiveMucRoomObservation(room, roomId)) return null;
-        return eu.siacs.conversations.xmpp.MamArchiveIdentity.liveOwner(
-                room, incoming, getHistoricalMamIdentityCandidates(room, roomId, roomId));
+        return liveMucOwner(room, incoming, getHistoricalMamIdentityCandidates(room, roomId, roomId));
+    }
+
+    /**
+     * The owner of a live delivery's room SID: a row that already carries that SID or, for rows stored
+     * before {@code roomStanzaId} existed, a lone corroborated legacy alias. A legacy alias only absorbs
+     * the delivery once its text is durably PROTECTED, because the parser then treats it like any other
+     * owner; an unmigrated row keeps today's behavior and the delivery is stored, never dropped.
+     */
+    default Message liveMucOwner(Conversation room, Message incoming, List<Message> candidates) {
+        final Message owner = eu.siacs.conversations.xmpp.MamArchiveIdentity.liveOwner(room, incoming, candidates);
+        if (owner != null) return owner;
+        final Message legacy = eu.siacs.conversations.xmpp.MamArchiveIdentity.liveLegacyAlias(room, incoming, candidates);
+        return legacy != null && getSecureMessagePayloadMode(room.getAccount().getUuid(), legacy.getUuid())
+                == eu.siacs.conversations.storage.secure.SecureMessagePayloadMode.PROTECTED ? legacy : null;
     }
 
     default IncomingMucEditResult acceptIncomingMucEdit(Message target, String clientId, String occupantId,
