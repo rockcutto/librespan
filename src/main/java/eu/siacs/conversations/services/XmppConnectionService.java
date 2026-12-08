@@ -1231,6 +1231,63 @@ public class XmppConnectionService extends Service {
         }
     }
 
+    /** Result of read-only comparison of already reloaded, room-owned legacy replay candidates. */
+    public enum LegacyReplayContent { MATCH, DIFFERENT, UNAVAILABLE }
+
+    public LegacyReplayContent verifyLegacyReplayContent(final Conversation room,
+            final List<Message> rows, final String replayBody) {
+        final Account account = room.getAccount();
+        if (rows.isEmpty() || Strings.isNullOrEmpty(replayBody)
+                || !isSecureContentAccountAvailableForMutation(account)) {
+            return LegacyReplayContent.UNAVAILABLE;
+        }
+        final long generation = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+        boolean protectedRead = false;
+        try {
+            for (final Message row : rows) {
+                if (!room.getUuid().equals(row.getConversationUuid())
+                        || row.isDeleted() || row.isModerated() || row.isRetracted()) {
+                    return LegacyReplayContent.UNAVAILABLE;
+                }
+                final var mode = databaseBackend.getSecureMessagePayloadMode(account.getUuid(), row.getUuid());
+                final String storedBody;
+                if (mode == null) {
+                    // Never interpret an unclassified or missing SCS payload as plaintext.
+                    if (isProtectedTextCandidate(row) || row.hasProtectedTextPayload()
+                            || databaseBackend.findSecureMessagePayloadReference(account.getUuid(), row.getUuid()) != null) {
+                        return LegacyReplayContent.UNAVAILABLE;
+                    }
+                    storedBody = row.getBody();
+                } else {
+                    protectedRead = true;
+                    if (mode != eu.siacs.conversations.storage.secure.SecureMessagePayloadMode.PROTECTED
+                            || !SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)) {
+                        return LegacyReplayContent.UNAVAILABLE;
+                    }
+                    final SecureMessageTextRepository repository = getSecureMessageTextRepository();
+                    if (repository == null) return LegacyReplayContent.UNAVAILABLE;
+                    row.setSecureMessagePayloadMode(mode);
+                    // Existing SCS read path checks the reference, terminal authentication and retirement.
+                    if (!repository.hydrate(row)) return LegacyReplayContent.UNAVAILABLE;
+                    storedBody = row.getVerifiedProtectedBodyOrNull();
+                    if (storedBody == null) return LegacyReplayContent.UNAVAILABLE;
+                }
+                if (row.isRetracted() || row.isModerated() || row.isDeleted()) {
+                    return LegacyReplayContent.UNAVAILABLE;
+                }
+                if (!replayBody.equals(storedBody)) return LegacyReplayContent.DIFFERENT;
+            }
+            return isSecureContentAccountAvailableForMutation(account)
+                    && (!protectedRead || SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation))
+                    ? LegacyReplayContent.MATCH : LegacyReplayContent.UNAVAILABLE;
+        } catch (IOException | RuntimeException unavailable) {
+            return LegacyReplayContent.UNAVAILABLE;
+        } finally {
+            // These are detached DB rows, not the conversation's displayed Message instances.
+            for (final Message row : rows) row.clearVerifiedProtectedBody();
+        }
+    }
+
     public boolean updateMamMessage(final Message message, final boolean includeBody) {
         final boolean updated = databaseBackend.updateMessage(message, includeBody);
         if (updated) markTimelineChanged(message);
@@ -9049,6 +9106,13 @@ public class XmppConnectionService extends Service {
                                         // Freeze the floor before fallback history can be delivered.
                                         final MamReference floor = conversation.getLastMessageTransmitted();
                                         mucOptions.getJoinAttempt().rememberHistoryBeforeDisco(floor);
+                                        // This branch already excludes MAM and unresolved clear.
+                                        if (mucOptions.hasDiscoveredConfiguration()
+                                                && !mucOptions.hasFeature(Namespace.STANZA_IDS)
+                                                && !mucOptions.occupantId()) {
+                                            mucOptions.getJoinAttempt().rememberLegacyReplayWindow(
+                                                    floor, conversation.snapshotMessages());
+                                        }
                                         x.addChild("history").setAttribute("since",
                                                 PresenceGenerator.getTimestamp(floor.getTimestamp()));
                                         MucJoinDiagnostics.presence(conversation, mucOptions, floor);

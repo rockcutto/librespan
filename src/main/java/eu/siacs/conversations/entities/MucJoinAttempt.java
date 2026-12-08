@@ -1,12 +1,18 @@
 package eu.siacs.conversations.entities;
 
+import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.mam.MamReference;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.Future;
 
 /** Transient correlation/lifetime of one room join. Contains no password or durable state. */
 public final class MucJoinAttempt {
     private static final String PREFIX = "muc-join-";
+    public static final long LEGACY_REPLAY_SKEW_MS = 1_000L;
+    private static final long LEGACY_REPLAY_WINDOW_MS = 30_000L;
+    private static final int LEGACY_REPLAY_TAIL_LIMIT = 50;
     private final String presenceId = PREFIX + UUID.randomUUID();
     private long epoch;
     private long membershipGeneration;
@@ -31,6 +37,52 @@ public final class MucJoinAttempt {
     private Future<?> timeout;
     private boolean discoRetried;
     private MamReference historyBeforeDisco;
+    private LegacyReplayWindow legacyReplayWindow;
+
+    // Only immutable identity metadata; no bodies or payloads survive in this JOIN snapshot.
+    public record LegacyReplayKey(String uuid, String clientId, Jid sender, long timestamp) {}
+    public record LegacyReplayWindow(long floor, long capturedWallMs, long capturedElapsedMs,
+                                     List<LegacyReplayKey> keys) {}
+
+    /** Same client-id semantics on capture and on durable re-read. */
+    public static String legacyReplayClientId(final Message row) {
+        final String remoteId = row.getRemoteMsgId();
+        if (remoteId != null && !remoteId.isEmpty()) return remoteId;
+        // Only a confirmed local send can use the generator's outgoing stanza ID.
+        // getWireUuid() falls back to uuid for ordinary sends; never use that fallback
+        // as wire evidence for an incoming message or a carbon from another device.
+        if (row.isCarbon() || (row.getStatus() != Message.STATUS_SEND_RECEIVED
+                && row.getStatus() != Message.STATUS_SEND_DISPLAYED)) return null;
+        final String wireId = row.getWireUuid();
+        return wireId == null || wireId.isEmpty() ? null : wireId;
+    }
+
+    public synchronized void rememberLegacyReplayWindow(final MamReference floor,
+            final List<Message> residentRows) {
+        legacyReplayWindow = null;
+        if (!pending || !sent || floor == null || floor.getTimestamp() <= 0) return;
+        final long capturedWallMs = System.currentTimeMillis();
+        final long capturedElapsedMs = android.os.SystemClock.elapsedRealtime();
+        final List<LegacyReplayKey> keys = new ArrayList<>();
+        final int lower = Math.max(0, residentRows.size() - LEGACY_REPLAY_TAIL_LIMIT);
+        for (int i = residentRows.size() - 1; i >= lower; --i) {
+            final Message row = residentRows.get(i);
+            final String id = legacyReplayClientId(row);
+            if (id == null || row.getUuid() == null || row.getCounterpart() == null
+                    || row.isPrivateMessage() || row.getTimeSent() <= 0
+                    || row.getTimeSent() < floor.getTimestamp() - LEGACY_REPLAY_SKEW_MS
+                    || row.getTimeSent() > capturedWallMs + LEGACY_REPLAY_SKEW_MS) continue;
+            keys.add(new LegacyReplayKey(row.getUuid(), id, row.getCounterpart(), row.getTimeSent()));
+        }
+        legacyReplayWindow = new LegacyReplayWindow(floor.getTimestamp(), capturedWallMs,
+                capturedElapsedMs, List.copyOf(keys));
+    }
+
+    public synchronized LegacyReplayWindow currentLegacyReplayWindow() {
+        if (!sent || !(pending || confirmed) || legacyReplayWindow == null) return null;
+        final long age = android.os.SystemClock.elapsedRealtime() - legacyReplayWindow.capturedElapsedMs();
+        return age >= 0 && age <= LEGACY_REPLAY_WINDOW_MS ? legacyReplayWindow : null;
+    }
 
     public synchronized void rememberHistoryBeforeDisco(MamReference floor) {
         if (historyBeforeDisco == null) historyBeforeDisco = floor;
@@ -58,6 +110,7 @@ public final class MucJoinAttempt {
     public synchronized void begin() {
         started = true;
         pending = true;
+        legacyReplayWindow = null;
     }
 
     public synchronized boolean isPending() { return pending; }
@@ -88,8 +141,11 @@ public final class MucJoinAttempt {
     public synchronized void confirm() {
         final boolean accepted = confirmed || (pending && sent);
         if (accepted && !confirmed) ++membershipGeneration;
+        final LegacyReplayWindow replay = legacyReplayWindow;
         finish();
         confirmed = accepted;
+        // A successful self presence can precede the room's delayed history.
+        if (accepted) legacyReplayWindow = replay;
     }
 
     public synchronized boolean hasClaimedCatchup() { return catchupClaimed; }
@@ -104,6 +160,7 @@ public final class MucJoinAttempt {
         ++epoch;
         confirmed = false;
         pending = false;
+        legacyReplayWindow = null;
         if (timeout != null) {
             timeout.cancel(false);
             timeout = null;

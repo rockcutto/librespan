@@ -2093,6 +2093,20 @@ public class MessageParser extends AbstractParser
                         message.setMamCursorNamespace(MessageArchiveService.Version.MAM_2.namespace);
                     }
                     if (duplicate == null) duplicate = db.findVerifiedLiveMucOwner(conversation, message);
+                    // Only a delayed XEP-0045 JOIN replay may use the bounded legacy fallback.
+                    // Strong SM/SID owners above retain precedence; ordinary live traffic is unchanged.
+                    if (duplicate == null && bySlot.isEmpty()
+                            && wire.status() == MamArchiveIdentity.RoomIdStatus.ABSENT
+                            && !account.getXmppConnection().isWaitingForSmCatchup()
+                            && ownsInboundStream.getAsBoolean()
+                            && conversation.getMucOptions().getJoinAttempt()
+                                    .currentLegacyReplayWindow() != null
+                            && suppressLegacyJoinReplay(conversation, message, packet,
+                                    replacementId, hasMessageCorrection, isForwarded)) {
+                        // liveOriginal has no MAM result; retain per-stanza outcome settlement.
+                        mamOutcome(mamResult, true);
+                        return;
+                    }
                     // Weak archive candidates cannot absorb a live delivery or reuse its unread state.
                     if (duplicate == null) message.setHistoricalDistinctInsert(new MamArchiveIdentity.DistinctInsert(
                             packet.getId(), conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()),
@@ -3385,6 +3399,286 @@ public class MessageParser extends AbstractParser
         if (distinct == 0 && resident != null) distinct = 1;
         return new HistoricalClientMatch(null, distinct == 0 ? null
                 : MamArchiveIdentity.weakCandidates(distinct, false, false, MamArchiveIdentity.Match.DISTINCT_ROOM));
+    }
+
+    private static boolean legacyReplayPlainText(final Message message) {
+        return message.getType() == Message.TYPE_TEXT
+                && message.getEncryption() == Message.ENCRYPTION_NONE
+                && !message.isPrivateMessage() && !message.isOOb()
+                && !message.edited() && message.getPayloads().isEmpty()
+                && !message.isDeleted() && !message.isModerated() && !message.isRetracted()
+                && !message.isDeferredArchiveHidden() && !message.hasDeferredMamArchiveUid()
+                && message.getMucMamArchiveUid() == null
+                && message.getRoomStanzaId() == null && message.getServerMsgId() == null
+                && message.getOccupantId() == null;
+    }
+
+    /** Read-only, pre-JOIN tail lookup; intentionally not a general weak-ID deduplicator. */
+    private boolean suppressLegacyJoinReplay(final Conversation room, final Message replay,
+            final Element packet, final String replacementId, final boolean correction,
+            final boolean forwarded) {
+        final var options = room.getMucOptions();
+        if (!options.hasDiscoveredConfiguration() || options.mamSupport()
+                || options.hasFeature(Namespace.STANZA_IDS) || options.occupantId()
+                || room.hasUnresolvedMucClear()) return false;
+        final Element delay = packet.findChild("delay", "urn:xmpp:delay");
+        if (delay == null) return false;
+        final Jid delayFrom = Jid.Invalid.getNullForInvalid(delay.getAttributeAsJid("from"));
+        if (delayFrom == null || !delayFrom.equals(room.getJid().asBareJid())) return false;
+        final var attempt = options.getJoinAttempt();
+        final var window = attempt.currentLegacyReplayWindow();
+        final long time = replay.getTimeSent();
+        final Long stamp = delayTime(packet);
+        if (window == null) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.NO_WINDOW, "missing-or-expired", null, 0);
+        }
+        final long skew = eu.siacs.conversations.entities.MucJoinAttempt.LEGACY_REPLAY_SKEW_MS;
+        if (stamp == null) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "invalid-stamp", null, 0);
+        }
+        if (stamp.longValue() != time) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "stamp-mismatch", null, 0);
+        }
+        if (time <= 0) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "invalid-time", null, 0);
+        }
+        if (packet.getChildren().stream().filter(child -> "delay".equals(child.getName())
+                && "urn:xmpp:delay".equals(child.getNamespace())).limit(2).count() != 1) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "delay-count", null, 0);
+        }
+        if (time < window.floor() - skew) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "time-too-old", null, 0);
+        }
+        if (time > window.capturedWallMs() + skew) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "time-future", null, 0);
+        }
+        if (time <= room.getLastClearHistory().getTimestamp()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.TIME, "clear-floor", null, 0);
+        }
+        final Jid sender = replay.getCounterpart();
+        final String clientId = replay.getRemoteMsgId();
+        final String body = replay.getBody();
+        if (sender == null) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "no-counterpart", null, 0);
+        }
+        if (sender.equals(sender.asBareJid())) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "bare-counterpart", null, 0);
+        }
+        if (!sender.asBareJid().equals(room.getJid().asBareJid())) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "wrong-room", null, 0);
+        }
+        if (Strings.isNullOrEmpty(clientId)) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "no-client-id", null, 0);
+        }
+        if (clientId.length() > 1024) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "client-id-too-long", null, 0);
+        }
+        if (Strings.isNullOrEmpty(body)) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "no-body", null, 0);
+        }
+        if (replacementId != null) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "replacement-id", null, 0);
+        }
+        if (correction) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "correction", null, 0);
+        }
+        if (forwarded) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "forwarded", null, 0);
+        }
+        if (!legacyReplayPlainText(replay)) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "replay-not-plaintext", null, 0);
+        }
+        if (replay.hasProtectedTextPayload()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "replay-protected-payload", null, 0);
+        }
+        if (replay.isGeoUri()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "geo-uri", null, 0);
+        }
+        if (replay.treatAsDownloadable()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "downloadable", null, 0);
+        }
+        final boolean self = options.isSelf(sender);
+        final boolean incoming = !self && !replay.isCarbon() && replay.getStatus() == Message.STATUS_RECEIVED;
+        final boolean own = self && replay.isCarbon() && replay.getStatus() == Message.STATUS_SEND_RECEIVED;
+        if (!incoming && !own) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.KIND, "status-carbon-self", null, 0);
+        }
+        final String branch = incoming ? "incoming" : "own";
+        final Jid expectedSelf = room.getAccount().getJid().asBareJid();
+        final Jid replayTrue = replay.getTrueCounterpart();
+        if (own && replayTrue != null && !expectedSelf.equals(replayTrue)) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "replay-true-counterpart", branch, 0);
+        }
+        final var ids = new java.util.LinkedHashSet<String>();
+        boolean clientIdSeen = false;
+        boolean counterpartSeen = false;
+        for (final var key : window.keys()) {
+            if (!clientId.equals(key.clientId())) continue;
+            clientIdSeen = true;
+            if (!sender.equals(key.sender())) continue;
+            counterpartSeen = true;
+            if (Math.abs(key.timestamp() - time) <= skew) ids.add(key.uuid());
+        }
+        if (ids.isEmpty()) {
+            final String detail = !clientIdSeen ? "no-client-id-match"
+                    : !counterpartSeen ? "no-counterpart-match" : "no-time-match";
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.NO_CANDIDATE, detail, branch, 0);
+        }
+        // A large or ambiguous collision set must not turn into a wide storage/decryption scan.
+        if (ids.size() > 16) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.CANDIDATE_LIMIT, "too-many-candidates", branch, ids.size());
+        }
+        final List<Message> rows;
+        try {
+            rows = mXmppConnectionService.databaseBackend.getMessagesByLocalUuids(room, ids);
+        } catch (RuntimeException unavailable) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.UNAVAILABLE, "db-read", branch, ids.size());
+        }
+        if (rows == null) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.UNAVAILABLE, "null-rows", branch, ids.size());
+        }
+        if (rows.size() != ids.size()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.UNAVAILABLE, "row-count", branch, ids.size());
+        }
+        final var remaining = new java.util.HashSet<>(ids);
+        for (final Message row : rows) {
+            final boolean rowIncoming = !row.isCarbon() && row.getStatus() == Message.STATUS_RECEIVED;
+            // Original local sends may be non-carbon; a confirmed self echo is also eligible.
+            final boolean rowOwn = row.getStatus() == Message.STATUS_SEND_RECEIVED
+                    || row.getStatus() == Message.STATUS_SEND_DISPLAYED;
+            final Jid rowTrue = row.getTrueCounterpart();
+            final boolean trueMatches = own
+                    ? (rowTrue == null || expectedSelf.equals(rowTrue))
+                            && (replayTrue == null || expectedSelf.equals(replayTrue))
+                    : Objects.equals(rowTrue, replayTrue);
+            final boolean frozen = window.keys().stream().anyMatch(key -> row.getUuid().equals(key.uuid())
+                    && row.getTimeSent() == key.timestamp() && clientId.equals(key.clientId())
+                    && sender.equals(key.sender()));
+            if (!remaining.remove(row.getUuid())) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "row-uuid", branch, ids.size());
+            }
+            if (!room.getUuid().equals(row.getConversationUuid())) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "row-room", branch, ids.size());
+            }
+            if (!legacyReplayPlainText(row)) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "anchor-not-plaintext", branch, ids.size());
+            }
+            if ((incoming ? !rowIncoming : !rowOwn)) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "anchor-kind", branch, ids.size());
+            }
+            if (!sender.equals(row.getCounterpart())) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "counterpart", branch, ids.size());
+            }
+            if (!trueMatches) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "true-counterpart", branch, ids.size());
+            }
+            if (!frozen) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "frozen-key", branch, ids.size());
+            }
+            if (!clientId.equals(eu.siacs.conversations.entities.MucJoinAttempt.legacyReplayClientId(row))) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "client-id", branch, ids.size());
+            }
+            if (Math.abs(row.getTimeSent() - time) > skew) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.TIME, "anchor-time", branch, ids.size());
+            }
+            if (row.getTimeSent() <= room.getLastClearHistory().getTimestamp()) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.TIME, "anchor-clear-floor", branch, ids.size());
+            }
+            if (!Objects.equals(row.getBodyLanguage(), replay.getBodyLanguage())) {
+                return legacyReplayDecision(room, replay,
+                        MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "body-language", branch, ids.size());
+            }
+        }
+        // All frozen same-id/time candidates must agree. Never pick an arbitrary owner or
+        // modify a candidate, link IDs, copy unread state, or skip the SCS verification.
+        final var content = mXmppConnectionService.verifyLegacyReplayContent(room, rows, body);
+        if (content != XmppConnectionService.LegacyReplayContent.MATCH) {
+            return legacyReplayDecision(room, replay,
+                    content == XmppConnectionService.LegacyReplayContent.DIFFERENT
+                            ? MucJoinDiagnostics.LegacyReplayDecision.CONTENT
+                            : MucJoinDiagnostics.LegacyReplayDecision.UNAVAILABLE,
+                    content == XmppConnectionService.LegacyReplayContent.DIFFERENT
+                            ? "body" : "content-unavailable", branch, ids.size());
+        }
+        if (!ownsInboundStream.getAsBoolean()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "inbound-stream", branch, ids.size());
+        }
+        if (room.getMucOptions() != options) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "muc-options", branch, ids.size());
+        }
+        if (attempt.currentLegacyReplayWindow() != window) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "join-window", branch, ids.size());
+        }
+        if (room.hasUnresolvedMucClear()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "clear-unresolved", branch, ids.size());
+        }
+        if (options.mamSupport()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "mam-enabled", branch, ids.size());
+        }
+        if (options.hasFeature(Namespace.STANZA_IDS)) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "stanza-id-enabled", branch, ids.size());
+        }
+        if (options.occupantId()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "occupant-id-enabled", branch, ids.size());
+        }
+        if (time <= room.getLastClearHistory().getTimestamp()) {
+            return legacyReplayDecision(room, replay,
+                    MucJoinDiagnostics.LegacyReplayDecision.STALE, "clear-floor", branch, ids.size());
+        }
+        return legacyReplayDecision(room, replay,
+                MucJoinDiagnostics.LegacyReplayDecision.SUPPRESSED, null, branch, ids.size());
+    }
+
+    private boolean legacyReplayDecision(final Conversation room, final Message replay,
+            final MucJoinDiagnostics.LegacyReplayDecision decision, final String detail,
+            final String branch, final int count) {
+        MucJoinDiagnostics.legacyReplayDecision(room, replay, decision, detail, branch, count);
+        return decision == MucJoinDiagnostics.LegacyReplayDecision.SUPPRESSED;
     }
 
     private void observeHistoricalConflict(MessageArchiveService.Query query, Conversation room, Message replay,

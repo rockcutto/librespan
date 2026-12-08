@@ -272,6 +272,29 @@ public final class MucJoinDiagnostics {
         });
     }
 
+    public enum LegacyReplayDecision {
+        NO_WINDOW, TIME, SHAPE, KIND, NO_CANDIDATE, CANDIDATE_LIMIT,
+        IDENTITY, CONTENT, UNAVAILABLE, STALE, SUPPRESSED
+    }
+
+    /** Bounded, redacted decision; detail and branch are fixed internal codes, not stanza data. */
+    public static void legacyReplayDecision(final Conversation room, final Message message,
+            final LegacyReplayDecision decision, final String detail, final String branch, final int count) {
+        if (!BuildConfig.DEBUG) return;
+        record(false, "MUC_LEGACY_REPLAY", now -> {
+            final Join join = join(room.getMucOptions());
+            if (join.presenceAt <= 0 || now - join.presenceAt > REPLAY_WINDOW_MS) return null;
+            return "join=" + join.id + " room=" + join.room + " m=" + messageId(message)
+                    + " outcome=" + (decision == LegacyReplayDecision.SUPPRESSED ? "SUPPRESSED" : "PASSTHROUGH")
+                    + " reason=" + decision.name() + " detail=" + (detail == null ? "-" : detail)
+                    + " branch=" + (branch == null ? "-" : branch) + " candidates=" + count
+                    + " status=" + message.getStatus() + " carbon=" + message.isCarbon()
+                    + " ms_since_presence=" + (now - join.presenceAt)
+                    + " time_sent_minus_floor_ms=" + (join.floorMs < 0 ? "n/a"
+                            : String.valueOf(message.getTimeSent() - join.floorMs));
+        });
+    }
+
     /**
      * MUC_DUPLICATE_ADMISSION: in the SQL admission check for a live delivery with no verified room id. The check
      * runs no owner lookup there, so this records what weak local candidates existed and were not trusted. Only
