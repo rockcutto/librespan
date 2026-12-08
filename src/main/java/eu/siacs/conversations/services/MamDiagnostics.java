@@ -142,6 +142,67 @@ public final class MamDiagnostics {
     private static final ArrayDeque<String> RECOVERY_HISTORY = new ArrayDeque<>();
     private static final WeakHashMap<Conversation, Long> RECOVERY_ROOMS = new WeakHashMap<>();
 
+    private static final int SCOPE_FLOW_LIMIT = 1024;
+    private static final int SCOPE_CRITICAL_LIMIT = 512;
+    private static final Object SCOPE_LOCK = new Object();
+    private static final ArrayDeque<String> SCOPE_FLOW = new ArrayDeque<>();
+    private static final ArrayDeque<String> SCOPE_CRITICAL = new ArrayDeque<>();
+    private static long scopeFlowDropped, scopeCriticalDropped, scopeSequence;
+
+    static long nextScopePageId() { return IDS.incrementAndGet(); }
+
+    private static void scopeLine(long room, long pass, long range, long page,
+            boolean critical, String event) {
+        if (!BuildConfig.DEBUG) return;
+        final String line;
+        synchronized (SCOPE_LOCK) {
+            line = "seq=" + (++scopeSequence) + " t_us=" + now() / 1000 + " room=" + room
+                    + " pass=" + pass + " range_id=" + range + " page=" + page + " " + event;
+            final var buffer = critical ? SCOPE_CRITICAL : SCOPE_FLOW;
+            if (buffer.size() == (critical ? SCOPE_CRITICAL_LIMIT : SCOPE_FLOW_LIMIT)) {
+                buffer.removeFirst();
+                if (critical) scopeCriticalDropped++; else scopeFlowDropped++;
+            }
+            buffer.addLast(line);
+        }
+        Log.d(TAG, line);
+    }
+
+    public static String scopeReport() {
+        if (!BuildConfig.DEBUG) return "";
+        final String[] flow, critical;
+        final long flowDropped, criticalDropped;
+        synchronized (SCOPE_LOCK) {
+            flow = SCOPE_FLOW.toArray(new String[0]);
+            critical = SCOPE_CRITICAL.toArray(new String[0]);
+            flowDropped = scopeFlowDropped;
+            criticalDropped = scopeCriticalDropped;
+        }
+        return "\nMAM recovery scope v2 flow=" + flow.length + " critical=" + critical.length
+                + " flow_dropped=" + flowDropped + " critical_dropped=" + criticalDropped
+                + " (merge by seq)\nFlow\n" + String.join("\n", flow)
+                + "\nCritical\n" + String.join("\n", critical) + "\n";
+    }
+
+    static void scopeRoom(Conversation room, boolean critical, String event) {
+        if (!BuildConfig.DEBUG || room == null || room.getMode() != Conversation.MODE_MULTI) return;
+        recoveryTrace(room, false).scopeEvent(0, critical, event);
+    }
+
+    static String ageDays(long timestamp, long clock) {
+        if (timestamp == 0) return "UNBOUNDED";
+        if (timestamp < 0 || clock <= 0) return "UNKNOWN";
+        if (timestamp > clock) return "FUTURE";
+        return Long.toString(java.util.concurrent.TimeUnit.MILLISECONDS.toDays(clock - timestamp));
+    }
+
+    static String finFlag(String raw) {
+        if (raw == null) return "ABSENT";
+        if ("true".equals(raw) || "1".equals(raw)) return "TRUE";
+        if ("false".equals(raw) || "0".equals(raw)) return "FALSE";
+        return "INVALID";
+    }
+
     private MamDiagnostics() {}
 
     public static long now() {
@@ -211,12 +272,59 @@ public final class MamDiagnostics {
     record RecoveryTrace(long room, long pass, boolean reconnectGap, long rangeId) {
         void mucQuery(MessageArchiveService.Query query, long attempt) {
             if (!BuildConfig.DEBUG) return;
+            final long deviceNow = System.currentTimeMillis();
             log("event=MUC_MAM_QUERY io=" + attempt + " purpose=" + query.getMucHistoryPurpose()
                     + " direction=" + query.getPagingOrder() + " preview=" + query.isRecoveryPreview()
                     + " version=" + query.version + " start=" + (query.getStart() != 0)
                     + " end=" + (query.getEnd() != 0) + " cursor=" + (query.getReference() != null)
                     + " max=" + query.getRequestedPageSize() + " " + mucCapabilities(query.getConversation())
-                    + " cursor_source=" + query.diagnosticCursorSource());
+                    + " cursor_source=" + query.diagnosticCursorSource()
+                    + " deferred=" + query.isDeferredHistoryPage() + " identity_repair=" + query.isIdentityRepair()
+                    + " device_start_age_days=" + scopeAgeDays(query.getStart(), deviceNow)
+                    + " device_end_age_days=" + scopeAgeDays(query.getEnd(), deviceNow));
+        }
+
+        // Only day-level relative ages; never log an archive UID, JID, body or exact timestamp.
+        private static String scopeAgeDays(long timestamp, long now) {
+            if (timestamp == 0) return "UNBOUNDED";
+            if (timestamp < 0 || now <= 0) return "UNKNOWN";
+            if (timestamp > now) return "FUTURE";
+            return Long.toString(java.util.concurrent.TimeUnit.MILLISECONDS.toDays(now - timestamp));
+        }
+
+        void scopeEvent(long page, boolean critical, String event) {
+            scopeLine(room, pass, rangeId, page, critical, event);
+        }
+
+        void scopePlan(long page, long now, long anchor, long policyFloor, long cutoff, long selectedFloor,
+                long deferredUntil, long firstUnrequested, boolean bootstrap, boolean validCursor,
+                boolean provenWindowAnchor, boolean ledgerAnchor, boolean clockClipped,
+                boolean untrusted, boolean futureAnchor, boolean createsDeferred, boolean deferredCursor) {
+            if (!BuildConfig.DEBUG) return;
+            scopeEvent(page, createsDeferred, "event=MAM_SCOPE_PLAN bootstrap=" + bootstrap + " valid_cursor=" + validCursor
+                    + " proven_window_anchor=" + provenWindowAnchor + " ledger_anchor=" + ledgerAnchor
+                    + " clock_clipped=" + clockClipped + " untrusted_clock=" + untrusted
+                    + " future_anchor=" + futureAnchor + " creates_deferred=" + createsDeferred
+                    + " deferred_cursor=" + deferredCursor + " anchor_age_days=" + scopeAgeDays(anchor, now)
+                    + " policy_floor_age_days=" + scopeAgeDays(policyFloor, now)
+                    + " cutoff_age_days=" + scopeAgeDays(cutoff, now)
+                    + " selected_floor_age_days=" + scopeAgeDays(selectedFloor, now)
+                    + " previous_deferred_until_age_days=" + scopeAgeDays(deferredUntil, now)
+                    + " first_unrequested_age_days=" + scopeAgeDays(firstUnrequested, now));
+        }
+
+        void scopeFailure(long page, long attempt, XmppConnectionService.HistoryActionResult action,
+                Reason reportedReason, Reason terminalReason, String barrier, boolean durable,
+                boolean deferred, boolean identityRepair) {
+            scopeEvent(page, true, "event=MAM_SCOPE_FAILURE io=" + attempt + " action=" + action
+                    + " reason=" + reportedReason + " terminal=" + terminalReason
+                    + " barrier=" + barrier + " durable=" + durable + " deferred=" + deferred
+                    + " identity_repair=" + identityRepair);
+        }
+
+        void scopeCheckpoint(long page, long attempt, String kind, String state, boolean accepted) {
+            scopeEvent(page, !accepted, "event=MAM_SCOPE_CHECKPOINT io=" + attempt + " kind=" + kind
+                    + " write=" + state + " accepted=" + accepted);
         }
 
         void mucQueryResult(long attempt, int received, int stored, boolean durable, Reason reason,

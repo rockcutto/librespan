@@ -2164,6 +2164,7 @@
     <string name="mam_action_unsupported">Diese Gruppe meldet keine Archivunterstützung.</string>
     <string name="mam_action_no_boundary">Keine lokale Grenze zum Vorwärtsladen vorhanden. Lade zuerst die neuesten Nachrichten.</string>
     <string name="mam_action_storage">Der Verlauf konnte nicht gelesen oder gespeichert werden. Speicherplatz freigeben und erneut versuchen.</string>
+    <string name="mam_action_identity">Der Verlauf aus dem Archiv widerspricht bereits gespeicherten Nachrichten und wurde nicht übernommen. Der Speicher ist in Ordnung; bitte später erneut versuchen.</string>
     <string name="mam_action_exhausted">Keine weiteren Nachrichten in diesem Archivbereich gefunden.</string>
     <string name="mam_action_offline">Mit dem Server verbinden und erneut versuchen.</string>
     <string name="mam_action_local_only">Innerhalb der aktuellen Verlaufsgrenze gibt es keine weiteren lokalen Nachrichten.</string>

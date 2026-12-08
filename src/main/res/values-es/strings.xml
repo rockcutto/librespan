@@ -1171,6 +1171,7 @@
     <string name="mam_action_unsupported">El historial del servidor no está disponible para este chat.</string>
     <string name="mam_action_no_boundary">No hay una referencia local desde la que cargar mensajes posteriores. Carga primero los mensajes recientes.</string>
     <string name="mam_action_storage">No se pudo leer o guardar el historial. Libera espacio e inténtalo de nuevo.</string>
+    <string name="mam_action_identity">El historial del archivo entra en conflicto con mensajes ya guardados y no se aplicó. El almacenamiento está bien; inténtalo de nuevo más tarde.</string>
     <string name="mam_action_exhausted">No se encontraron más mensajes en este intervalo del historial del servidor.</string>
     <string name="mam_action_offline">Conéctate al servidor e inténtalo de nuevo.</string>
     <string name="mam_action_local_only">No hay más historial local dentro del límite actual.</string>

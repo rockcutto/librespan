@@ -1948,6 +1948,7 @@
     <string name="mam_action_unsupported">Конференция не сообщает о поддержке архива.</string>
     <string name="mam_action_no_boundary">Нет границы для загрузки вперёд. Сначала загрузите последние сообщения.</string>
     <string name="mam_action_storage">Не удалось прочитать или сохранить историю. Освободите место и повторите попытку.</string>
+    <string name="mam_action_identity">История из архива не совпадает с уже сохранёнными сообщениями и не была применена. Проблем с хранилищем нет, повторите попытку позже.</string>
     <string name="mam_action_exhausted">В этом диапазоне архива больше сообщений нет.</string>
     <string name="mam_action_offline">Подключитесь к серверу и повторите попытку.</string>
     <string name="mam_action_local_only">В пределах текущей границы истории больше локальных сообщений нет.</string>

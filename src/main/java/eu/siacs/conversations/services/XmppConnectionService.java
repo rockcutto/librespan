@@ -6293,7 +6293,7 @@ public class XmppConnectionService extends Service {
     public enum HistoryActionResult {
         STARTED, RECOVERY_COMPLETED, RECOVERY_WINDOW_COVERED, RECOVERY_INCOMPLETE, QUERY_IN_PROGRESS, NO_ANCHOR, MUC_NOT_JOINED, MAM_UNSUPPORTED,
         NO_LOCAL_BOUNDARY, SERVER_ERROR, PERSISTENCE_FAILURE, HISTORY_EXHAUSTED,
-        OFFLINE, LOCAL_HISTORY_ONLY
+        OFFLINE, LOCAL_HISTORY_ONLY, IDENTITY_CONFLICT
     }
 
     HistoryActionResult mucHistoryAvailability(final Conversation room) {
@@ -6307,6 +6307,8 @@ public class XmppConnectionService extends Service {
     private void finishHistoryAction(final Conversation conversation,
             final OnMoreMessagesLoaded callback, final HistoryActionResult result) {
         MamDiagnostics.action(result);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(conversation, result == HistoryActionResult.PERSISTENCE_FAILURE,
+                "event=MAM_ACTION_RESULT source=LOCAL_OR_ADMISSION result=" + result);
         callback.onHistoryActionResult(result, conversation);
         callback.onMoreMessagesLoaded(0, conversation);
     }
@@ -6322,6 +6324,12 @@ public class XmppConnectionService extends Service {
     public HistoryActionResult loadDeferredMucHistory(Conversation room, Conversation.MucDeferredHistory range,
             OnMoreMessagesLoaded callback) {
         if (room == null || !isRootMucConversation(room)) return HistoryActionResult.MUC_NOT_JOINED;
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final long clock = System.currentTimeMillis();
+            MamDiagnostics.scopeRoom(room, false, "event=MAM_SCOPE_TRANSITION kind=MANUAL_DEFERRED_REQUEST"
+                    + " start_age_days=" + MamDiagnostics.ageDays(range.start(), clock)
+                    + " end_age_days=" + MamDiagnostics.ageDays(range.end(), clock));
+        }
         final HistoryActionResult availability = mucHistoryAvailability(room);
         if (availability != HistoryActionResult.STARTED) return availability;
         if (!room.getMucDeferredHistory().contains(range)) return HistoryActionResult.NO_ANCHOR;
@@ -6353,20 +6361,40 @@ public class XmppConnectionService extends Service {
                 return;
             }
             final List<Message> messages;
+            String scopeReadStage = "DB_READ";
             try {
                 // An empty timeline has no paging boundary. Read the latest local page first.
                 messages = timestamp <= 0
                         ? databaseBackend.getMessages(conversation, Config.PAGE_SIZE)
                         : databaseBackend.getMessages(conversation, Config.PAGE_SIZE, timestamp, isForward);
                 if (messages == null) throw new IllegalStateException("Missing history result");
+                scopeReadStage = "SCS_HYDRATE";
                 hydrateProtectedTextMessages(messages);
                 if (!messages.isEmpty()) {
+                    scopeReadStage = "REPLY_RESTORE";
                     restoreRepliesForMessages(conversation, messages);
+                    scopeReadStage = "RESIDENT_ADD";
                     conversation.addAll(isForward ? -1 : 0, messages, true);
                 }
             } catch (RuntimeException failed) {
+                if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(conversation, true,
+                        "event=MAM_LOCAL_READ_FAILURE stage=" + scopeReadStage + " exception=" + failed.getClass().getSimpleName());
                 finishHistoryAction(conversation, callback, HistoryActionResult.PERSISTENCE_FAILURE);
                 return;
+            }
+            if (eu.siacs.conversations.BuildConfig.DEBUG && conversation.getMode() == Conversation.MODE_MULTI) {
+                final long clock = System.currentTimeMillis();
+                long oldest = Long.MAX_VALUE, newest = 0;
+                for (final Message row : messages) {
+                    if (row.getTimeSent() > 0) {
+                        oldest = Math.min(oldest, row.getTimeSent());
+                        newest = Math.max(newest, row.getTimeSent());
+                    }
+                }
+                MamDiagnostics.scopeRoom(conversation, false, "event=MAM_LOCAL_READ_RESULT rows=" + messages.size()
+                        + " forward=" + isForward + " boundary_age_days=" + MamDiagnostics.ageDays(timestamp, clock)
+                        + " oldest_age_days=" + MamDiagnostics.ageDays(oldest == Long.MAX_VALUE ? -1 : oldest, clock)
+                        + " youngest_age_days=" + MamDiagnostics.ageDays(newest == 0 ? -1 : newest, clock));
             }
             if (!messages.isEmpty()) {
                 UiPerformanceDiagnostics.point(UiPerformanceDiagnostics.MAM_READY, UiPerformanceDiagnostics.MAM_PAGE);
@@ -8142,7 +8170,17 @@ public class XmppConnectionService extends Service {
     }
 
     private void persistMucRecoveryAnchor(Conversation room, MamReference start) {
-        if (!room.persistMucRecoveryAnchor(start, this::writeMucRecoveryAnchorRow)) {
+        final boolean written;
+        try {
+            written = room.persistMucRecoveryAnchor(start, this::writeMucRecoveryAnchorRow);
+        } catch (RuntimeException failed) {
+            if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(room, true,
+                    "event=MAM_SCOPE_CHECKPOINT kind=INITIAL_ANCHOR write=EXCEPTION:" + failed.getClass().getSimpleName());
+            throw failed;
+        }
+        if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(room, !written,
+                "event=MAM_SCOPE_CHECKPOINT kind=INITIAL_ANCHOR accepted=" + written);
+        if (!written) {
             throw new IllegalStateException("MAM recovery anchor row was not updated");
         }
     }
@@ -8178,10 +8216,16 @@ public class XmppConnectionService extends Service {
                     final Message row = rows.get(0);
                     if (!room.getUuid().equals(row.getConversationUuid()) || row.isPrivateMessage()
                             || row.isDeleted() || row.isRetracted() || row.isModerated()) return;
-                    if (!room.persistMucReconnectGap(current, cutoff, this::writeMucRecoveryAnchorRow)) {
+                    final boolean written = room.persistMucReconnectGap(current, cutoff, this::writeMucRecoveryAnchorRow);
+                    if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(room, !written,
+                            "event=MAM_SCOPE_CHECKPOINT kind=RECONNECT_GAP accepted=" + written
+                            + " anchor_age_days=" + MamDiagnostics.ageDays(cutoff.getTimestamp(), System.currentTimeMillis()));
+                    if (!written) {
                         MamDiagnostics.recoveryTrace(room, true).checkpointRejected();
                     }
                 } catch (RuntimeException failure) {
+                    if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(room, true,
+                            "event=MAM_SCOPE_CHECKPOINT kind=RECONNECT_GAP write=EXCEPTION:" + failure.getClass().getSimpleName());
                     MamDiagnostics.recoveryTrace(room, true).stop(MamDiagnostics.Reason.CHECKPOINT, false, null);
                 } finally {
                     pendingMucGapWrites.remove(room, frozen);
@@ -8237,6 +8281,9 @@ public class XmppConnectionService extends Service {
                 attempt.rememberHistoryBeforeDisco(floor);
                 MamDiagnostics.mucHistoryJoin(root, MamDiagnostics.AnchorSource.DISCOVERY_WAIT,
                         floor.getTimestamp() > 0, floor.getReference() != null);
+                if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(root, false, "event=MAM_SCOPE_ANCHOR source=DISCOVERY_WAIT"
+                        + " age_days=" + MamDiagnostics.ageDays(floor.getTimestamp(), System.currentTimeMillis())
+                        + " cursor=" + (floor.getReference() != null));
             } else if (!attempt.hasClaimedCatchup()) {
                 synchronized (pendingMucCatchups) {
                     if (destroyed) return;
@@ -8268,6 +8315,10 @@ public class XmppConnectionService extends Service {
                                         : MamDiagnostics.AnchorSource.LOCAL_TAIL;
                             }
                             MamDiagnostics.mucHistoryJoin(root, source, start.getTimestamp() > 0, start.getReference() != null);
+                            if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(root, false, "event=MAM_SCOPE_ANCHOR source=" + source
+                                    + " age_days=" + MamDiagnostics.ageDays(start.getTimestamp(), System.currentTimeMillis())
+                                    + " cursor=" + (start.getReference() != null) + " scoped=" + (start.getArchiveNamespace() != null)
+                                    + " saved=" + (savedFloor != null) + " resident=" + root.countMessages());
                             if (start.getTimestamp() < 0 && root.countMessages() == 0) start = new MamReference(0);
                             probeFreshHistory = savedFloor == null && start.getTimestamp() == 0
                                     && root.countMessages() == 0 && root.getLastClearHistory().getTimestamp() == 0;
@@ -8301,6 +8352,7 @@ public class XmppConnectionService extends Service {
                 Log.w(Config.LOGTAG, "MAM initial history probe failed; keeping strict recovery");
             }
             MamDiagnostics.mucHistoryProbe(root, localProbe);
+            if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(root, false, "event=MAM_SCOPE_TRANSITION kind=BOOTSTRAP_PROBE local=" + localProbe);
             synchronized (root) {
                 if (root.getAccount() != account || !root.getJid().asBareJid().equals(roomJid)
                         || !confirmedRootMembership(options)
@@ -8324,8 +8376,13 @@ public class XmppConnectionService extends Service {
                             if (root.markMucBootstrap(root.getMucRecoveryState(), this::writeMucRecoveryAnchorRow)) {
                                 pendingMucCatchups.put(root, new PendingMucCatchup(options, historyProbe.start,
                                         MessageArchiveService.MucHistoryPurpose.INITIAL_RECENT_BOOTSTRAP));
-                            }
+                                if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(root, false,
+                                        "event=MAM_SCOPE_TRANSITION kind=BOOTSTRAP_PROMOTED");
+                            } else if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(root, true,
+                                    "event=MAM_SCOPE_TRANSITION kind=BOOTSTRAP_WRITE_REJECTED");
                         } catch (RuntimeException failure) {
+                            if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(root, true,
+                                    "event=MAM_SCOPE_TRANSITION kind=BOOTSTRAP_WRITE_EXCEPTION exception=" + failure.getClass().getSimpleName());
                             MamDiagnostics.recoveryTrace(root, false).checkpointRejected();
                         }
                     }
@@ -8530,7 +8587,8 @@ public class XmppConnectionService extends Service {
         updateConversationUi();
         request.completeManual(cleared && !hasUnresolvedMamIdentity(room)
                 ? room.getMucDeferredHistory().isEmpty() ? outcome : HistoryActionResult.RECOVERY_WINDOW_COVERED
-                : outcome == HistoryActionResult.PERSISTENCE_FAILURE ? outcome : HistoryActionResult.RECOVERY_INCOMPLETE);
+                : outcome == HistoryActionResult.PERSISTENCE_FAILURE
+                    || outcome == HistoryActionResult.IDENTITY_CONFLICT ? outcome : HistoryActionResult.RECOVERY_INCOMPLETE);
         drainWaitingMucHistoryPage(room);
     }
 
@@ -8621,6 +8679,8 @@ public class XmppConnectionService extends Service {
     public HistoryActionResult retryMucHistoryRecoveryResult(Conversation room,
             java.util.function.Consumer<HistoryActionResult> completion) {
         final HistoryActionResult result = retryMucHistoryRecoveryInternal(room, completion, true);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) MamDiagnostics.scopeRoom(room, result == HistoryActionResult.PERSISTENCE_FAILURE,
+                "event=MAM_ACTION_RESULT source=EXPLICIT_RETRY_DISPATCH result=" + result);
         MamDiagnostics.action(result);
         return result;
     }

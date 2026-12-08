@@ -1093,6 +1093,7 @@ public class ConversationFragment extends XmppFragment
             case MAM_UNSUPPORTED: return R.string.mam_action_unsupported;
             case NO_LOCAL_BOUNDARY: return R.string.mam_action_no_boundary;
             case PERSISTENCE_FAILURE: return R.string.mam_action_storage;
+            case IDENTITY_CONFLICT: return R.string.mam_action_identity;
             case HISTORY_EXHAUSTED: return R.string.mam_action_exhausted;
             case OFFLINE: return R.string.mam_action_offline;
             case LOCAL_HISTORY_ONLY: return R.string.mam_action_local_only;

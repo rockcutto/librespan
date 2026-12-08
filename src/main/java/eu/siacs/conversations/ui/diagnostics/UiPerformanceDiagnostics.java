@@ -195,9 +195,10 @@ public final class UiPerformanceDiagnostics implements UiPerformanceSchema {
     public static String report(boolean extended) {
         UiPerformanceData data = last;
         return "app_version=" + BuildConfig.VERSION_NAME + " version_code=" + BuildConfig.VERSION_CODE
-                + " android_api=" + Build.VERSION.SDK_INT + "\n"
+                + " android_api=" + Build.VERSION.SDK_INT + " debug_build=" + BuildConfig.DEBUG + "\n"
                 + (data == null ? "LibreSpan UI Performance\nschema=" + UiPerformanceData.SCHEMA + "\ncapture=not-started\n" : data.report(System.nanoTime(),extended))
                 + eu.siacs.conversations.services.MamDiagnostics.recoveryReport()
+                + eu.siacs.conversations.services.MamDiagnostics.scopeReport()
                 + eu.siacs.conversations.services.MucJoinDiagnostics.report()
                 + eu.siacs.conversations.services.ContentPersistenceDiagnostics.report();
     }

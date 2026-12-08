@@ -1915,6 +1915,7 @@ Your server administrator may then be able to read message contents in transit o
     <string name="mam_action_unsupported">This group does not advertise archive support.</string>
     <string name="mam_action_no_boundary">No local boundary is available for forward loading. Load recent messages first.</string>
     <string name="mam_action_storage">History could not be read or saved. Free up storage and retry.</string>
+    <string name="mam_action_identity">History from the archive conflicts with messages already stored and was not applied. Nothing is wrong with storage; retry later.</string>
     <string name="mam_action_exhausted">No more messages were found in this archive range.</string>
     <string name="mam_action_offline">Connect to the server and retry.</string>
     <string name="mam_action_local_only">No more local history is available within the current history boundary.</string>
