@@ -38,6 +38,9 @@ public final class Config {
 
     public static final boolean QUICK_LOG = false;
 
+    // Experimental inbound XMPP XML security layer.
+    public static final boolean XMPP_XML_SECURITY_LAYER = false;
+
     public static final Uri HELP = null;
 
 

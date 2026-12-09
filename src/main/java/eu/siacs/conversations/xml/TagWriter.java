@@ -12,12 +12,18 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 import eu.siacs.conversations.Config;
+import eu.siacs.conversations.xmpp.xml.security.TerminalXmlWriteGate;
+import eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition;
 import im.conversations.android.xmpp.model.StreamElement;
 
 public class TagWriter {
 
     private volatile OutputStreamWriter outputStream;
     private volatile boolean finished = false;
+
+    private final TerminalXmlWriteGate xmlWriteGate =
+            Config.XMPP_XML_SECURITY_LAYER
+                    ? new TerminalXmlWriteGate() : null;
 
     private record QueuedStanza(StreamElement stanza, java.util.function.BooleanSupplier admit,
                                 Runnable closeStream, Runnable written, Runnable failed) {}
@@ -40,15 +46,23 @@ public class TagWriter {
                         // On a counted stream a skipped stanza would desynchronize every later h.
                         throw new IOException("Counted stanza admission was revoked");
                     }
-                    outputStream.write(output.stanza().toString());
-                    if (output.written() != null || writeQueue.isEmpty()) {
-                        outputStream.flush();
+                    if (xmlWriteGate == null) {
+                        outputStream.write(output.stanza().toString());
+                        if (output.written() != null || writeQueue.isEmpty()) {
+                            outputStream.flush();
+                        }
+                    } else {
+                        xmlWriteGate.write(
+                                outputStream,
+                                output.stanza().toString(),
+                                output.written() != null || writeQueue.isEmpty());
                     }
                     if (output.written() != null) output.written().run();
                 } catch (Exception e) {
                     finish();
                     if (output != null && output.failed() != null) output.failed().run();
-                    if (output != null && output.closeStream() != null) {
+                    if (output != null && output.closeStream() != null
+                            && (xmlWriteGate == null || !xmlWriteGate.isTerminal())) {
                         // A failed guarded write also leaves the peer's handled count uncertain.
                         output.closeStream().run();
                     }
@@ -90,7 +104,12 @@ public class TagWriter {
         if (outputStream == null) {
             throw new IOException("output stream was null");
         }
-        outputStream.write("<?xml version='1.0'?>");
+        if (xmlWriteGate == null) {
+            outputStream.write("<?xml version='1.0'?>");
+        } else {
+            xmlWriteGate.write(
+                    outputStream, "<?xml version='1.0'?>", false);
+        }
     }
 
     public void writeTag(final Tag tag) throws IOException {
@@ -101,9 +120,13 @@ public class TagWriter {
         if (outputStream == null) {
             throw new IOException("output stream was null");
         }
-        outputStream.write(tag.toString());
-        if (flush) {
-            outputStream.flush();
+        if (xmlWriteGate == null) {
+            outputStream.write(tag.toString());
+            if (flush) {
+                outputStream.flush();
+            }
+        } else {
+            xmlWriteGate.write(outputStream, tag.toString(), flush);
         }
     }
 
@@ -111,8 +134,12 @@ public class TagWriter {
         if (outputStream == null) {
             throw new IOException("output stream was null");
         }
-        outputStream.write(element.toString());
-        outputStream.flush();
+        if (xmlWriteGate == null) {
+            outputStream.write(element.toString());
+            outputStream.flush();
+        } else {
+            xmlWriteGate.write(outputStream, element.toString(), true);
+        }
     }
 
     public void writeStanzaAsync(StreamElement stanza) {
@@ -133,9 +160,23 @@ public class TagWriter {
 
     private boolean enqueue(QueuedStanza stanza) {
         synchronized (writeQueue) {
-            if (finished || outputStream == null) return false;
+            if (finished || outputStream == null
+                    || (xmlWriteGate != null && xmlWriteGate.isTerminal())) {
+                return false;
+            }
             if (asyncStanzaWriter.getState() == Thread.State.NEW) asyncStanzaWriter.start();
             return writeQueue.offer(stanza);
+        }
+    }
+
+    public boolean writeTerminalXmlError(
+            final XmlStreamErrorCondition condition) {
+        if (xmlWriteGate == null) return false;
+        try {
+            return xmlWriteGate.terminate(outputStream, condition);
+        } finally {
+            finish();
+            asyncStanzaWriter.interrupt();
         }
     }
 

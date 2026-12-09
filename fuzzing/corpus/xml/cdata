@@ -1,0 +1,3 @@
+<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><message>
+<body><![CDATA[Hello <world>]]></body>
+</message></stream:stream>

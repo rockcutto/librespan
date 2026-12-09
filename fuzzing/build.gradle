@@ -1,0 +1,59 @@
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"
+    }
+}
+
+apply plugin: 'org.jetbrains.kotlin.jvm'
+
+repositories {
+    mavenCentral()
+}
+
+kotlin {
+    jvmToolchain(17)
+}
+
+def appKotlin = file(
+    '../build/tmp/kotlin-classes/conversationsFreeDebug'
+)
+
+def appJava = file(
+    '../build/intermediates/javac/conversationsFreeDebug/compileConversationsFreeDebugJavaWithJavac/classes'
+)
+
+dependencies {
+    implementation files(appKotlin, appJava)
+    implementation 'net.sf.kxml:kxml2:2.3.0'
+}
+
+tasks.register('verifyProductionClasses') {
+    doLast {
+        assert new File(
+            appKotlin,
+            'eu/siacs/conversations/xmpp/xml/security/StrictXmlTokenReader.class'
+        ).isFile()
+
+        assert new File(
+            appJava,
+            'eu/siacs/conversations/xml/Tag.class'
+        ).isFile()
+    }
+}
+
+tasks.named('compileKotlin') {
+    dependsOn 'verifyProductionClasses'
+}
+
+tasks.register('writeFuzzClasspath') {
+    dependsOn 'classes'
+
+    doLast {
+        def output = file('build/fuzz-classpath.txt')
+        output.parentFile.mkdirs()
+        output.text = sourceSets.main.runtimeClasspath.asPath
+    }
+}

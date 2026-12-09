@@ -1,0 +1,3 @@
+<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><message>
+<body>A &amp; B &lt; C &#65;</body>
+</message></stream:stream>

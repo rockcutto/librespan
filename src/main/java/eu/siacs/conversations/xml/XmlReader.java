@@ -14,11 +14,13 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 import eu.siacs.conversations.Config;
+import eu.siacs.conversations.xmpp.xml.security.StrictXmlTokenReader;
 import im.conversations.android.xmpp.ExtensionFactory;
 import im.conversations.android.xmpp.model.StreamElement;
 
 public class XmlReader implements Closeable {
 	private final XmlPullParser parser;
+	private final StrictXmlTokenReader strictReader;
 	private InputStream is;
 
 	public XmlReader() {
@@ -28,6 +30,8 @@ public class XmlReader implements Closeable {
 		} catch (XmlPullParserException e) {
 			Log.d(Config.LOGTAG, "error setting namespace feature on parser");
 		}
+		this.strictReader = Config.XMPP_XML_SECURITY_LAYER
+				? new StrictXmlTokenReader(this.parser) : null;
 	}
 
 	public void setInputStream(InputStream inputStream) throws IOException {
@@ -36,7 +40,11 @@ public class XmlReader implements Closeable {
 		}
 		this.is = inputStream;
 		try {
-			parser.setInput(newUtf8Reader(this.is));
+			if (Config.XMPP_XML_SECURITY_LAYER) {
+				strictReader.setInput(newUtf8Reader(this.is));
+			} else {
+				parser.setInput(newUtf8Reader(this.is));
+			}
 		} catch (XmlPullParserException e) {
 			throw new IOException("error resetting parser");
 		}
@@ -47,7 +55,11 @@ public class XmlReader implements Closeable {
 			throw new IOException();
 		}
 		try {
-			parser.setInput(newUtf8Reader(this.is));
+			if (Config.XMPP_XML_SECURITY_LAYER) {
+				strictReader.setInput(newUtf8Reader(this.is));
+			} else {
+				parser.setInput(newUtf8Reader(this.is));
+			}
 		} catch (XmlPullParserException e) {
 			throw new IOException("error resetting parser");
 		}
@@ -68,6 +80,9 @@ public class XmlReader implements Closeable {
 	}
 
 	public Tag readTag() throws IOException {
+		if (Config.XMPP_XML_SECURITY_LAYER) {
+			return this.is == null ? null : strictReader.readTag();
+		}
 		try {
 			while (this.is != null && parser.next() != XmlPullParser.END_DOCUMENT) {
 				if (parser.getEventType() == XmlPullParser.START_TAG) {
