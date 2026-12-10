@@ -164,4 +164,53 @@ public class XmlReaderStreamModeTest {
             assertFalse(expected instanceof XmlProtocolException);
         }
     }
+
+    @Test
+    public void afterAFatalErrorNeitherTagsNorElementsAreDeliveredAnyMore() throws Exception {
+        final XmlReader strict =
+                open(
+                        new XmlReader(true),
+                        HEADER + "<message><body>ok</body><!-- x --><late/></message><next/>");
+        assertNotNull(strict.readTag());
+        final Tag message = strict.readTag();
+        try {
+            strict.readElement(message);
+            fail("the stanza contains a comment");
+        } catch (final XmlProtocolException e) {
+            assertEquals(XmlStreamErrorCondition.RESTRICTED_XML, e.getCondition());
+        }
+
+        // Neither the rest of the invalid stanza nor the following stanza may be read.
+        for (int i = 0; i < 3; i++) {
+            try {
+                final Tag tag = strict.readTag();
+                fail("tag delivered after a fatal error: " + (tag == null ? "end" : tag.getName()));
+            } catch (final XmlProtocolException e) {
+                assertEquals(XmlStreamErrorCondition.RESTRICTED_XML, e.getCondition());
+            }
+        }
+        try {
+            strict.readElement(message);
+            fail("element delivered after a fatal error");
+        } catch (final XmlProtocolException e) {
+            assertEquals(XmlStreamErrorCondition.RESTRICTED_XML, e.getCondition());
+        }
+    }
+
+    @Test
+    public void aNewStreamOnTheSameReaderStartsClean() throws Exception {
+        final XmlReader strict = open(new XmlReader(true), HEADER + "<message><!-- x --></message>");
+        assertNotNull(strict.readTag());
+        try {
+            strict.readElement(strict.readTag());
+            fail("expected restricted-xml");
+        } catch (final XmlProtocolException expected) {
+            // fatal for this stream
+        }
+
+        strict.setInputStream(utf8(HEADER + "<iq id='1'/></stream:stream>"));
+        assertNotNull(strict.readTag());
+        assertEquals("1", strict.readElement(strict.readTag()).getAttribute("id"));
+        assertTrue(strict.readTag().isEnd("stream"));
+    }
 }

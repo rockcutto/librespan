@@ -286,6 +286,184 @@ class StrictXmlTokenReaderTest {
         }
     }
 
+    // --- fatal errors stay fatal ---------------------------------------------------------
+
+    @Test
+    fun aRejectionIsLatchedAndNeverFollowedByMoreTags() {
+        // The parser has already advanced past the offending construct; without the latch a
+        // retry returned the rest of the invalid stanza (and, for a duplicate attribute, the
+        // rejected element itself).
+        val cases = mapOf(
+            "$header<message><!-- c --><body>x</body></message>$footer" to
+                XmlStreamErrorCondition.RESTRICTED_XML,
+            "$header<message><body>&foo;</body></message>$footer" to
+                XmlStreamErrorCondition.RESTRICTED_XML,
+            "$header<a></b><c/>$footer" to XmlStreamErrorCondition.NOT_WELL_FORMED,
+            "$header<a x='1' x='2'/><c/>$footer" to XmlStreamErrorCondition.NOT_WELL_FORMED,
+            "$header<a>\u0001</a><c/>$footer" to XmlStreamErrorCondition.NOT_WELL_FORMED
+        )
+
+        for ((xml, condition) in cases) {
+            val reader = newReader()
+            reader.setInput(StringReader(xml))
+
+            try {
+                while (reader.readTag() != null) Unit
+                fail("expected rejection of $xml")
+            } catch (e: XmlProtocolException) {
+                assertEquals(condition, e.condition)
+            }
+
+            repeat(5) {
+                try {
+                    val tag = reader.readTag()
+                    fail("reader resumed after ${condition.wireName}: ${tag?.name}")
+                } catch (e: XmlProtocolException) {
+                    assertEquals(condition, e.condition)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun setInputClearsALatchedRejection() {
+        val reader = newReader()
+        reader.setInput(StringReader("$header<a><!-- c --></a>$footer"))
+
+        try {
+            while (reader.readTag() != null) Unit
+            fail("expected rejection")
+        } catch (_: XmlProtocolException) {
+        }
+
+        reader.setInput(StringReader("$header<a/>$footer"))
+        assertEquals(4, readAll(reader).size)
+    }
+
+    // --- XML names -----------------------------------------------------------------------
+
+    @Test
+    fun namesMustBeNcNamesAndReservedPrefixesStayReserved() {
+        val cases = listOf(
+            "$header<a:b:c xmlns:a='x'/>$footer",
+            "$header<a:3x xmlns:a='x'/>$footer",
+            "$header<m xmlns:a='x' a:b:c='1'/>$footer",
+            "$header<m xmlns:a='x' a:='1'/>$footer",
+            "$header<m xmlns:a='x' a:3x='1'/>$footer",
+            "$header<m x\u00D7y='1'/>$footer",
+            "$header<m -a='1'/>$footer",
+            "$header<m xmlns:xmlns='urn:x'/>$footer",
+            "$header<m xmlns:xml='urn:bad'/>$footer",
+            "$header<m xmlns:p='http://www.w3.org/XML/1998/namespace'/>$footer",
+            "$header<m xmlns='http://www.w3.org/XML/1998/namespace'/>$footer",
+            "$header<m xmlns:p='http://www.w3.org/2000/xmlns/'/>$footer"
+        )
+
+        for (xml in cases) {
+            assertRejected(XmlStreamErrorCondition.NOT_WELL_FORMED, xml)
+        }
+
+        val tags = tags(
+            "$header<m xmlns:xml='http://www.w3.org/XML/1998/namespace' xml:lang='en' " +
+                "\u00E9t\u00E9.x-1='ok'/>$footer"
+        )
+        assertEquals("en", tags[1].getAttribute("xml:lang"))
+        assertEquals("ok", tags[1].getAttribute("\u00E9t\u00E9.x-1"))
+    }
+
+    // --- XML declaration -----------------------------------------------------------------
+
+    @Test
+    fun xmlOnePointOneIsRefusedSoTheOnePointZeroRulesAreTheOnlyOnes() {
+        // The platform parser ignores the declared version and would parse the stream with 1.0
+        // rules while the peer believes 1.1 (which also normalizes NEL and LINE SEPARATOR).
+        assertRejected(
+            XmlStreamErrorCondition.NOT_WELL_FORMED,
+            "<?xml version='1.1'?>$header<a/>$footer"
+        )
+        assertRejected(
+            XmlStreamErrorCondition.NOT_WELL_FORMED,
+            "<?xml version='1.1'?>$header<a>&#1;</a>$footer"
+        )
+
+        // Without a declaration the 1.0 rules apply and NEL / LINE SEPARATOR are not rewritten.
+        val tags = tags("$header<a>x\u0085y\u2028z</a>$footer")
+        assertEquals("x\u0085y\u2028z", tags[2].name)
+    }
+
+    @Test
+    fun aDeclaredEncodingOtherThanUtf8IsUnsupported() {
+        for (encoding in listOf("UTF-16", "UTF-16LE", "ISO-8859-1", "US-ASCII", "UTF8", "")) {
+            assertRejected(
+                XmlStreamErrorCondition.UNSUPPORTED_ENCODING,
+                "<?xml version='1.0' encoding='$encoding'?>$header<a/>$footer"
+            )
+        }
+
+        for (encoding in listOf("UTF-8", "utf-8", "Utf-8")) {
+            assertEquals(
+                4,
+                tags("<?xml version='1.0' encoding='$encoding'?>$header<a/>$footer").size
+            )
+        }
+    }
+
+    @Test
+    fun theDeclarationIsCheckedForEveryRestartedStream() {
+        val reader = newReader()
+        reader.setInput(StringReader("<?xml version='1.0'?>$header<a/>$footer"))
+        assertEquals(4, readAll(reader).size)
+
+        reader.setInput(StringReader("<?xml version='1.0' encoding='UTF-16'?>$header<a/>$footer"))
+        try {
+            readAll(reader)
+            fail("expected unsupported-encoding on the restarted stream")
+        } catch (e: XmlProtocolException) {
+            assertEquals(XmlStreamErrorCondition.UNSUPPORTED_ENCODING, e.condition)
+        }
+    }
+
+    // --- surrogate and control character references ---------------------------------------
+
+    @Test
+    fun referencesToSurrogatesAndControlCharactersAreNotWellFormedEverywhere() {
+        val references = listOf(
+            "&#xD800;", "&#xDBFF;", "&#xDC00;", "&#xDFFF;", "&#xdfff;", "&#55296;", "&#57343;",
+            "&#xFFFE;", "&#xFFFF;", "&#0;", "&#8;", "&#xB;", "&#x1F;"
+        )
+
+        for (reference in references) {
+            assertRejected(XmlStreamErrorCondition.NOT_WELL_FORMED, "$header<a>$reference</a>$footer")
+            assertRejected(XmlStreamErrorCondition.NOT_WELL_FORMED, "$header<a k='$reference'/>$footer")
+            assertRejected(XmlStreamErrorCondition.NOT_WELL_FORMED, "<s xmlns='u$reference'/>")
+        }
+
+        // A pair of surrogate references is two illegal characters, not one legal one.
+        assertRejected(XmlStreamErrorCondition.NOT_WELL_FORMED, "$header<a>&#xD83D;&#xDE00;</a>$footer")
+
+        for (reference in listOf("&#xD7FF;", "&#xE000;", "&#xFFFD;", "&#9;", "&#10;", "&#13;")) {
+            assertEquals(5, tags("$header<a>$reference</a>$footer").size)
+        }
+    }
+
+    // --- long names ----------------------------------------------------------------------
+
+    @Test
+    fun aLongNameIsOnlyLimitedByTheTagCeilingAndTheDecodedBudget() {
+        val name = "a".repeat(500)
+        val tags = tags("$header<$name x$name='1'><$name/></$name>$footer")
+        assertEquals(name, tags[1].name)
+        assertEquals("1", tags[1].getAttribute("x$name"))
+
+        val limit = defaults.maxMarkupChars
+        fun element(length: Int) = "$header<" + "n".repeat(length) + "/>$footer"
+
+        // "<NAME/>": the name plus two chars after '<'.
+        assertEquals(4, tags(element(limit - 3)).size)
+        assertEquals(4, tags(element(limit - 2)).size)
+        assertRejected(XmlStreamErrorCondition.RESOURCE_CONSTRAINT, element(limit - 1))
+    }
+
     @Test
     fun tabsNewlinesAndCarriageReturnsAreLegal() {
         val tags = tags("$header<a b='x\ty'>\t\n\r</a>$footer")

@@ -2,6 +2,7 @@ package eu.siacs.conversations.xmpp.xml.security
 
 import android.util.Xml
 import eu.siacs.conversations.xml.Tag
+import eu.siacs.conversations.xmpp.xml.security.fuzz.ChunkPlan
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -192,6 +193,38 @@ class XmppXmlLimitsTest {
         accepts(message(exact - 1))
         accepts(message(exact))
         rejects(message(exact + 1))
+    }
+
+    @Test
+    fun startTagAtTheMarkupCeilingIsAcceptedWhateverTheReadSize() {
+        // Regression: with one char per read the stream-level token budget was one char short
+        // of "<" plus maxMarkupChars, so a tag exactly at the ceiling was rejected.
+        fun message(valueLength: Int) =
+            "$header<m x='${"v".repeat(valueLength)}'/>$footer"
+
+        val exact = d.maxMarkupChars - 8
+
+        for (plan in listOf(
+            ChunkPlan.fixed(1),
+            ChunkPlan.fixed(7),
+            ChunkPlan.fixed(8192),
+            ChunkPlan.WHOLE
+        )) {
+            for ((length, accepted) in listOf(exact - 1 to true, exact to true, exact + 1 to false)) {
+                val reader = StrictXmlTokenReader(Xml.newPullParser(), d)
+                reader.setInput(
+                    eu.siacs.conversations.xmpp.xml.security.fuzz.FragmentingReader(message(length), plan)
+                )
+
+                try {
+                    while (reader.readTag() != null) Unit
+                    assertTrue("$plan length=$length must be rejected", accepted)
+                } catch (e: XmlProtocolException) {
+                    assertTrue("$plan length=$length rejected: ${e.condition}", !accepted)
+                    assertEquals(XmlStreamErrorCondition.RESOURCE_CONSTRAINT, e.condition)
+                }
+            }
+        }
     }
 
     @Test

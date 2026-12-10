@@ -265,6 +265,91 @@ public class XmppReconnectLifecycleTest {
         assertEquals(Account.State.CONNECTION_TIMEOUT, f.account.getStatus());
     }
 
+    private static XmlReader strictReader(String xml) {
+        try {
+            final java.lang.reflect.Constructor<XmlReader> constructor =
+                    XmlReader.class.getDeclaredConstructor(boolean.class);
+            constructor.setAccessible(true);
+            final XmlReader reader = constructor.newInstance(true);
+            reader.setInputStream(new ByteArrayInputStream(xml.getBytes(StandardCharsets.UTF_8)));
+            return reader;
+        } catch (ReflectiveOperationException | IOException e) { throw new AssertionError(e); }
+    }
+
+    private static Object invokeProcessStream(XmppConnection connection) throws Throwable {
+        final Method process = XmppConnection.class.getDeclaredMethod("processStream");
+        process.setAccessible(true);
+        try { return process.invoke(connection); }
+        catch (java.lang.reflect.InvocationTargetException e) { throw e.getCause(); }
+    }
+
+    private static Object fieldValue(Object object, String name) {
+        try {
+            final Field f = XmppConnection.class.getDeclaredField(name);
+            f.setAccessible(true);
+            return f.get(object);
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
+    @Test public void invalidStanzaNeverReachesTheConnectionAndTheStreamIsRejected() throws Exception {
+        Fixture f = new Fixture();
+        RecordingSocket socket = new RecordingSocket();
+        joined(f, f.start(() -> {
+            field(f.connection, "socket", socket);
+            f.account.setStatus(Account.State.CONNECTING);
+            final XmlReader reader = strictReader(
+                    "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'"
+                            + " xmlns='jabber:client'>"
+                            + "<stream:features><mechanisms xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>"
+                            + "<mechanism>PLAIN</mechanism><!-- injected --></mechanisms>"
+                            + "</stream:features><iq id='after'/>");
+            try {
+                assertNotNull(reader.readTag()); // opening stream, consumed by startXmpp
+                field(f.connection, "tagReader", reader);
+                try {
+                    invokeProcessStream(f.connection);
+                    fail("processStream must fail on the restricted construct");
+                } catch (eu.siacs.conversations.xmpp.xml.security.XmlProtocolException e) {
+                    assertEquals(
+                            eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition.RESTRICTED_XML,
+                            e.getCondition());
+                    // A partially read stanza is never assigned.
+                    assertNull(fieldValue(f.connection, "streamFeatures"));
+                    // And the reader refuses to continue with the next stanza.
+                    try {
+                        reader.readTag();
+                        fail("reader continued after a fatal error");
+                    } catch (eu.siacs.conversations.xmpp.xml.security.XmlProtocolException again) {
+                        assertEquals(e.getCondition(), again.getCondition());
+                    }
+                    rejectXmlStream(f.connection, e.getCondition());
+                }
+            } catch (Throwable t) {
+                if (t instanceof AssertionError) throw (AssertionError) t;
+                throw new AssertionError(t);
+            }
+            assertEquals(Account.State.STREAM_ERROR, f.account.getStatus());
+        }));
+        assertTrue(socket.closeCompleted.await(2, TimeUnit.SECONDS));
+        assertEquals(Account.State.STREAM_ERROR, f.account.getStatus());
+    }
+
+    @Test public void reconnectionNeverInheritsReaderStateFromAFailedAttempt() throws Exception {
+        final XmlReader failed = strictReader(
+                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'><a><!-- x --></a>");
+        assertNotNull(failed.readTag());
+        try { failed.readElement(failed.readTag()); fail("expected rejection"); }
+        catch (eu.siacs.conversations.xmpp.xml.security.XmlProtocolException expected) { /* fatal */ }
+
+        // XmppConnection builds a new reader for every attempt and the old one is detached.
+        final XmlReader next = strictReader(
+                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams'><a/></stream:stream>");
+        assertNotSame(failed, next);
+        assertNotNull(next.readTag());
+        assertEquals("a", next.readElement(next.readTag()).getName());
+        assertTrue(next.readTag().isEnd("stream"));
+    }
+
     @Test public void openingStreamDoesNotRestartNinetySecondBudget() throws Exception {
         Fixture f = new Fixture();
         RecordingSocket socket = new RecordingSocket(

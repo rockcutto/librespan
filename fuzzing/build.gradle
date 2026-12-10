@@ -20,6 +20,10 @@ def appKotlin = file(
 kotlin {
     jvmToolchain(17)
 
+    // The fragmentation harness and oracle are shared with the app's JVM unit tests so that
+    // the same checks run on the Android platform parser.
+    sourceSets.main.kotlin.srcDir('harness/kotlin')
+
     compilerOptions {
         // The reduced-limit target needs the internal XmppXmlLimits constructor.
         freeCompilerArgs.add("-Xfriend-paths=${appKotlin.absolutePath}")
@@ -68,5 +72,6 @@ tasks.register('replayCorpus', JavaExec) {
     dependsOn 'classes'
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'eu.siacs.conversations.xmpp.xml.security.fuzz.CorpusReplay'
+    systemProperty 'replay.mutations', (project.findProperty('mutations') ?: '300')
     args file('corpus').absolutePath
 }

@@ -83,19 +83,6 @@ object InboundXmlFuzzTarget {
     }
 }
 
-/** Tiny limits so that small fuzzer inputs reach every budget and ceiling. */
-internal val tinyFuzzLimits = XmppXmlLimits(
-    maxDepth = 4,
-    maxElements = 16,
-    maxAttributesPerElement = 4,
-    maxAttributes = 24,
-    maxTokens = 64,
-    maxMarkupChars = 64,
-    maxTokenInputChars = 128,
-    maxLogicalChars = 256,
-    maxFrameInputChars = 512
-)
-
 /**
  * Exercises the resource-constraint paths that production-sized limits make unreachable for
  * the small inputs a fuzzer generates.

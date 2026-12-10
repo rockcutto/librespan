@@ -19,6 +19,11 @@ class StrictXmlTokenReader internal constructor(
     private var pending = -1
     private var lastEvent = XmlPullParser.START_DOCUMENT
 
+    // A protocol error is fatal for the stream. The parser has already advanced past the
+    // offending construct, so without this latch a retry would hand out the rest of an
+    // invalid stanza.
+    private var failure: XmlStreamErrorCondition? = null
+
     init {
         parser.setFeature(
             XmlPullParser.FEATURE_PROCESS_NAMESPACES, true
@@ -50,6 +55,7 @@ class StrictXmlTokenReader internal constructor(
     fun reset() {
         pending = -1
         lastEvent = XmlPullParser.START_DOCUMENT
+        failure = null
         budget.reset()
     }
 
@@ -78,12 +84,22 @@ class StrictXmlTokenReader internal constructor(
         parser.depth <= 1 ||
             (lastEvent == XmlPullParser.END_TAG && parser.depth <= 2)
 
+    /** Local names and prefixes must be NCNames (no colon, valid name characters). */
+    private fun requireNcName(name: String?) {
+        if (name != null && !XmlNames.isNcName(name)) {
+            reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+        }
+    }
+
     private fun nextChecked(): Int {
         // Between stanzas only tags and keepalive whitespace are legitimate, so never let the
-        // parser buffer a text-sized token there.
+        // parser buffer a text-sized token there. The token spans the '<' as well as the
+        // maxMarkupChars of a tag, or a whitespace run of maxMarkupChars and the '<' ending it;
+        // without that one char a tag exactly at the ceiling is rejected whenever the parser
+        // happens to read it from a fresh budget, depending on how the input was fragmented.
         boundedInput.beginToken(
             if (atStreamLevel()) {
-                limits.maxMarkupChars
+                limits.maxMarkupChars + 1
             } else {
                 limits.maxTokenInputChars
             }
@@ -213,9 +229,24 @@ class StrictXmlTokenReader internal constructor(
             // A declaration value may carry a decoded character reference such as &#1;.
             requireLegalText(declaredPrefix)
             requireLegalText(declaredUri)
+
+            if (!declaredPrefix.isNullOrEmpty()) requireNcName(declaredPrefix)
+
+            // Namespaces in XML 1.0, section 3: reserved prefixes and namespace names.
+            if (declaredPrefix == "xmlns" ||
+                declaredUri == XMLNS_NAMESPACE ||
+                (declaredPrefix == "xml") != (declaredUri == XML_NAMESPACE)
+            ) {
+                reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+            }
         }
 
         val elementName = parser.name
+
+        // The platform parser accepts "a:b:c" (local name "b:c"), "a:" and "a:3x"; all violate
+        // Namespaces in XML and would be ambiguous as prefixed names.
+        requireNcName(elementName)
+        requireNcName(parser.prefix)
         budget.addChars(elementName.length)
         budget.addChars(parser.prefix?.length ?: 0)
 
@@ -231,6 +262,8 @@ class StrictXmlTokenReader internal constructor(
             val localName = parser.getAttributeName(i)
             val value = parser.getAttributeValue(i)
 
+            requireNcName(localName)
+            if (!prefix.isNullOrEmpty()) requireNcName(prefix)
             budget.addChars(localName.length)
             budget.addChars(prefix?.length ?: 0)
             budget.addChars(value.length)
@@ -269,6 +302,17 @@ class StrictXmlTokenReader internal constructor(
 
     @Throws(IOException::class)
     fun readTag(): Tag? {
+        failure?.let { reject(it) }
+
+        try {
+            return readTagUnlatched()
+        } catch (e: XmlProtocolException) {
+            failure = e.condition
+            throw e
+        }
+    }
+
+    private fun readTagUnlatched(): Tag? {
         try {
             while (true) {
                 when (val event = nextEvent()) {
@@ -330,3 +374,6 @@ class StrictXmlTokenReader internal constructor(
         }
     }
 }
+
+private const val XML_NAMESPACE = "http://www.w3.org/XML/1998/namespace"
+private const val XMLNS_NAMESPACE = "http://www.w3.org/2000/xmlns/"

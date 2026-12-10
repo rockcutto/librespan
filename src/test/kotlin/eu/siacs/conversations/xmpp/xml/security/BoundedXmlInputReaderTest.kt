@@ -295,4 +295,62 @@ class BoundedXmlInputReaderTest {
         assertFalse(isLegalXmlText("a\u0000b"))
         assertFalse(isLegalXmlText("trailing \uD83D"))
     }
+
+    // --- XML declaration -----------------------------------------------------------------
+
+    private fun declarationOutcome(declaration: String): XmlStreamErrorCondition? =
+        try {
+            drain(bounded("$declaration<s/>", big))
+            null
+        } catch (e: XmlProtocolException) {
+            e.condition
+        }
+
+    @Test
+    fun declarationWithVersionOneZeroAndUtf8IsAcceptedWhateverTheReadSize() {
+        for (declaration in listOf(
+            "<?xml version='1.0'?>",
+            "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>",
+            "<?xml\tversion = '1.0'\r\n encoding='UTF-8' ?>"
+        )) {
+            // Trickle reads one char at a time, so every state change straddles a read.
+            assertEquals(null, declarationOutcome(declaration))
+        }
+    }
+
+    @Test
+    fun otherVersionsAreNotWellFormedAndOtherEncodingsAreUnsupported() {
+        for (declaration in listOf(
+            "<?xml version='1.1'?>", "<?xml version='2.0'?>", "<?xml version=''?>",
+            "<?xml encoding='UTF-8'?>", "<?xml version='1.0' junk?>",
+            "<?xml version='1.0' standalone='maybe'?>"
+        )) {
+            assertEquals(declaration, XmlStreamErrorCondition.NOT_WELL_FORMED, declarationOutcome(declaration))
+        }
+
+        for (declaration in listOf(
+            "<?xml version='1.0' encoding='UTF-16'?>",
+            "<?xml version='1.0' encoding='ISO-8859-1'?>",
+            "<?xml version='1.0' encoding=''?>",
+            "<?xml version='1.0' encoding='UTF-8x'?>"
+        )) {
+            assertEquals(declaration, XmlStreamErrorCondition.UNSUPPORTED_ENCODING, declarationOutcome(declaration))
+        }
+    }
+
+    @Test
+    fun anOverlongDeclarationIsRejectedBeforeItIsBuffered() {
+        val declaration = "<?xml version='1.0'" + " ".repeat(300) + "?>"
+        assertEquals(XmlStreamErrorCondition.NOT_WELL_FORMED, declarationOutcome(declaration))
+    }
+
+    @Test
+    fun onlyTheFirstCharactersCanBeADeclaration() {
+        // Elsewhere the same text is a processing instruction; the parser rejects it, this layer
+        // must not interpret it.
+        assertEquals(null, declarationOutcome(""))
+        val reader = bounded("<s><?xml version='1.1'?></s>", big)
+        assertEquals(28, drain(reader))
+        assertEquals(null, declarationOutcome("<?xml-stylesheet href='x'?>"))
+    }
 }

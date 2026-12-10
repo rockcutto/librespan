@@ -57,6 +57,13 @@ internal class BoundedXmlInputReader(
     private var cdataBrackets = 0
     private val chars = XmlCharChecker()
 
+    // The XML declaration is only meaningful as the very first characters of a stream. The
+    // parser never sees an encoding (it is handed decoded chars) and ignores the version, so a
+    // declaration naming another encoding or XML version would otherwise be accepted silently.
+    private var declarationPosition = 0
+    private var declarationDone = false
+    private var declaration: StringBuilder? = null
+
     fun beginToken(limit: Int = limits.maxTokenInputChars) {
         tokenRemaining = minOf(limit, limits.maxTokenInputChars)
     }
@@ -112,6 +119,8 @@ internal class BoundedXmlInputReader(
                 )
             }
 
+            if (!declarationDone) trackDeclaration(c)
+
             when (scan) {
                 Scan.TEXT -> if (c == '<') {
                     scan = Scan.LT
@@ -153,6 +162,57 @@ internal class BoundedXmlInputReader(
         }
     }
 
+    private fun trackDeclaration(c: Char) {
+        val index = declarationPosition++
+
+        if (index < DECLARATION_OPENER.length) {
+            // Not "<?xml": an ordinary document, or a processing instruction the parser rejects.
+            if (c != DECLARATION_OPENER[index]) declarationDone = true
+            return
+        }
+
+        val body = declaration
+
+        if (body == null) {
+            // "<?xml" must be followed by white space to be a declaration ("<?xml-x" is a PI).
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                declaration = StringBuilder().append(c)
+            } else {
+                declarationDone = true
+            }
+            return
+        }
+
+        body.append(c)
+
+        if (body.length > MAX_DECLARATION_CHARS) {
+            throw XmlProtocolException(XmlStreamErrorCondition.NOT_WELL_FORMED)
+        }
+
+        if (c == '>' && body.length >= 2 && body[body.length - 2] == '?') {
+            declarationDone = true
+            declaration = null
+            validateDeclaration(body.substring(0, body.length - 2))
+        }
+    }
+
+    /** XML 1.0 section 2.8, restricted to what an XMPP stream may declare. */
+    private fun validateDeclaration(body: String) {
+        val match = DECLARATION.matchEntire(body)
+            ?: throw XmlProtocolException(XmlStreamErrorCondition.NOT_WELL_FORMED)
+
+        val version = match.groupValues[1].ifEmpty { match.groupValues[2] }
+        if (version != "1.0") {
+            throw XmlProtocolException(XmlStreamErrorCondition.NOT_WELL_FORMED)
+        }
+
+        val encoding = match.groupValues[3].ifEmpty { match.groupValues[4] }
+        val encodingDeclared = match.groups[3] != null || match.groups[4] != null
+        if (encodingDeclared && !encoding.equals("UTF-8", ignoreCase = true)) {
+            throw XmlProtocolException(XmlStreamErrorCondition.UNSUPPORTED_ENCODING)
+        }
+    }
+
     private fun markup(c: Char) {
         if (--markupRemaining < 0) {
             throw XmlProtocolException(
@@ -189,5 +249,17 @@ internal class BoundedXmlInputReader(
 
     private companion object {
         const val CDATA_OPENER = "CDATA["
+        const val DECLARATION_OPENER = "<?xml"
+        const val MAX_DECLARATION_CHARS = 256
+
+        // S 'version' Eq quoted [S 'encoding' Eq quoted] [S 'standalone' Eq yes|no] S?
+        // with S limited to the four XML white space characters. The input is at most
+        // MAX_DECLARATION_CHARS long and the pattern has no nested repetition.
+        val DECLARATION = Regex(
+            "[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(?:'([^']*)'|\"([^\"]*)\")" +
+                "(?:[ \t\r\n]+encoding[ \t\r\n]*=[ \t\r\n]*(?:'([^']*)'|\"([^\"]*)\"))?" +
+                "(?:[ \t\r\n]+standalone[ \t\r\n]*=[ \t\r\n]*(?:'(?:yes|no)'|\"(?:yes|no)\"))?" +
+                "[ \t\r\n]*"
+        )
     }
 }

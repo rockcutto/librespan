@@ -202,6 +202,10 @@ android {
     }
 
     sourceSets {
+        test {
+            // Fragmentation harness shared with the fuzzing module (fuzzing/harness).
+            java.srcDir 'fuzzing/harness/kotlin'
+        }
         conversationsFree {
             java {
                 srcDir 'src/conversationsFree/java'

@@ -29,13 +29,16 @@ class FuzzCorpusReplayTest {
         // Jazzer finding 001 (49526e5a91bb6c03), byte-exact reproducer.
         "regression_finding_001_namespace_char_reference" to
             XmlStreamErrorCondition.NOT_WELL_FORMED,
+        "restricted_xml11_declaration" to XmlStreamErrorCondition.NOT_WELL_FORMED,
+        "restricted_encoding_declaration" to XmlStreamErrorCondition.UNSUPPORTED_ENCODING,
+        "restricted_surrogate_reference" to XmlStreamErrorCondition.NOT_WELL_FORMED,
         "deep_nesting" to XmlStreamErrorCondition.RESOURCE_CONSTRAINT
     )
 
     @Test
     fun everySeedHasTheDocumentedOutcome() {
         val seeds = File("fuzzing/corpus/xml").listFiles()
-        assertTrue("corpus directory missing", seeds != null && seeds.size >= 16)
+        assertTrue("corpus directory missing", seeds != null && seeds.size >= 20)
 
         for (seed in seeds!!.sortedBy { it.name }) {
             val reader = StrictXmlTokenReader(Xml.newPullParser())
