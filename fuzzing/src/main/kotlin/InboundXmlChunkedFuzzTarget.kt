@@ -1,7 +1,5 @@
 package eu.siacs.conversations.xmpp.xml.security.fuzz
 
-import org.kxml2.io.KXmlParser
-
 /**
  * Chunked-input targets. Each input is `[plan length][plan bytes][xml]` (see [ChunkedInput]);
  * the document is parsed under several byte-level and char-level fragmentations and every
@@ -13,7 +11,7 @@ import org.kxml2.io.KXmlParser
  */
 internal fun checkChunked(profile: Profile, data: ByteArray) {
     val input = ChunkedInput.decode(data)
-    Checker(Env("kxml2", { KXmlParser() }, profile))
+    Checker(Env("kxml2", { FixedBufferKXmlParser() }, profile))
         .checkInput(input.xml, ChunkPlan.FUZZ + input.plan)
 }
 

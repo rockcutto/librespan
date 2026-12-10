@@ -2,3 +2,5 @@
 build/
 findings/
 corpus-run/
+findings-*/
+corpus-run-*/

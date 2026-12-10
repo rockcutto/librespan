@@ -39,6 +39,7 @@ disagreement between fragmentations is accept versus `resource-constraint`.
 | I3 | delivered tokens nest, stay inside depth/element/attribute/token/logical limits (recounted from the tokens alone) and hold only XML 1.0 characters | `checkShape` | XML layer |
 | I4 | non-UTF-8 bytes are never accepted; valid UTF-8 is `unsupported-encoding` only when the document opens with a declaration naming another encoding | `Checker`, structured cases | XML layer (byte level) |
 | I5 | accepted by one fragmentation => accepted by all with identical tokens; delivered tokens of all runs are prefixes of each other; conditions of rejections may differ | `Checker.compare` | XML layer |
+| I5b | the parser's own read-ahead (internal buffer size) is one more fragmentation: outcome class and accepted tokens do not depend on it | `Checker.checkAgainst`, `CorpusReplay` (buffers 8192/128/16), `ChunkedInvariantsTest` (Android buffer 16/128/1024/8192) | XML layer |
 | I6 | a reader reused after any outcome parses a fixed document like a fresh reader | `checkReset`, structured cases | XML layer (`setInput` restart) |
 | I7 | accepted tokens re-serialized and parsed again are identical (Unicode, entities, namespaces) | `checkCanonical` | exact profiles |
 | I8 | each delivered stanza parses alone with identical tokens; reordering stanzas changes nothing | `checkCanonical` | exact profiles |
@@ -75,3 +76,55 @@ and both ignore the declared version, so `BoundedXmlInputReader` validates the d
 is refused rather than supported; as far as I know its Name productions equal XML 1.0 fifth edition, so the
 difference that matters is character handling (control characters, NEL/LINE SEPARATOR normalization), which
 the parsers do not implement either.
+
+## Decision: pin the kxml2 read buffer (`FixedBufferKXmlParser`)
+
+**Problem.** kxml2 2.3.0 sizes its read buffer in the constructor as
+`freeMemory() >= 1 MiB ? 8192 : 128`. On a tight heap two parses of the same bytes read the input in
+different steps, so a malformed document is rejected at a different point (restricted-xml after 4 tokens
+versus unsupported-encoding after 0). The determinism check I1 then fails and the finding does not
+reproduce on a quiet heap (Jazzer finding 33eac80e9bad1124, seed
+`corpus/chunked/regression_finding_002_parser_buffer_size`). Runs made before this change used the
+unpinned parser, so their coverage depended on heap state and should be repeated.
+
+**Why 8192.** It is the buffer of the parser production uses. Verified from AOSP source and by
+measurement:
+
+* AOSP `libcore` `KXmlParser.java` at `android-7.0.0_r1` (API 24, the app's minSdk) and
+  `android-14.0.0_r1` (API 34) are identical except for the package line: line 142
+  `private char[] buffer = new char[8192];` (an initializer, not memory dependent), and the only read
+  from the input is line 1516 `reader.read(buffer, limit, buffer.length - limit)`.
+* `buffer` is reassigned only when a content source is pushed or popped (replacement text of declared
+  entities, lines ~2152-2173). DOCTYPE and entity declarations are rejected by this layer, so that path
+  is not reachable.
+* Robolectric (SDK 34) shows `char[8192]` on the live parser.
+
+Note: the size of an individual read request is the free tail `8192 - limit`, not a constant 8192, so
+real read sizes vary between 1 and 8192. That variation is covered by the fragmentation plans and I5b,
+not by the buffer size itself. Versions between API 24 and 34 were not individually checked.
+
+**Why not 128.** 128 is only kxml2's low-memory fallback. Production never reads in 128-char steps, so
+using it as the default would spend the campaign on a read pattern that does not exist on a device and
+misalign the plans built around 8191/8192/8193 and the 8160+ seed sizes.
+
+**What compensates for fixing one size (I5b).** Other sizes are checked on purpose, as one more
+fragmentation, with the same accept/reject relation as I5: `CorpusReplay` runs every file, structured
+case and mutation seed with kxml2 buffers 8192, 128 and 16 and compares 8192 against 128 and 16
+(`Checker.checkAgainst`); `ChunkedInvariantsTest` does the same on the Android parser with its `buffer`
+field replaced by 16, 128, 1024 and 8192.
+
+**Failure mode.** The class fails loudly: a missing `srcBuf` field throws `IllegalStateException`
+(seen as `ExceptionInInitializerError`, then `NoClassDefFoundError`, and `replayCorpus` exits 1), and the
+constructor checks the buffer length after writing it. It never falls back to an ordinary parser.
+All fuzz targets (`InboundXmlFuzzTarget`, `InboundXmlTinyLimitsFuzzTarget` through `driveStrictReader`,
+the three chunked targets and `CorpusReplay`) construct only `FixedBufferKXmlParser`.
+
+**Remaining risk.** Both the kxml2 `srcBuf` and the Android `buffer` are private fields reached by
+reflection. A parser update that renames them breaks the fuzz build loudly. On the Android side the two
+tests that need the field (`invariantsHoldWithVariedAndroidBufferSizes`,
+`jazzerFinding002ReproducerHoldsForEveryAndroidParserBuffer`) **fail**, not skip, when `buffer` is missing,
+is not a `char[]`, or no longer starts at `PLATFORM_PARSER_BUFFER_CHARS` (8192); the failure message says
+to re-check AOSP `KXmlParser` and this file. `invariantsHoldWithDefaultAndroidBuffer`, the structured
+cases and the mutation run use no reflection, so the Android parser is checked even when the hook breaks.
+The harness `FragmentingInputStream.available()` is pinned to 0 (`FragmentationTest`), because
+`StreamDecoder` reads ahead when it is not.

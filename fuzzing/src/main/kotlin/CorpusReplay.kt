@@ -3,7 +3,6 @@ package eu.siacs.conversations.xmpp.xml.security.fuzz
 import eu.siacs.conversations.xmpp.xml.security.XmppXmlLimits
 import java.io.File
 import kotlin.system.exitProcess
-import org.kxml2.io.KXmlParser
 
 /**
  * Deterministic one-pass replay of saved inputs and structured cases. This is not a fuzzing run:
@@ -20,6 +19,12 @@ import org.kxml2.io.KXmlParser
  * Usage: `CorpusReplay <file-or-directory>...`; exits non-zero if any input is a finding.
  */
 object CorpusReplay {
+
+    /** Internal read buffer sizes of the standalone parser; the default is 8192. */
+    private val BUFFER_SIZES = listOf(FixedBufferKXmlParser.DEFAULT_SIZE, 128, 16)
+
+    private fun kxml2(profile: Profile, bufferSize: Int) =
+        Env("kxml2/buf$bufferSize", { FixedBufferKXmlParser(bufferSize) }, profile)
 
     @JvmStatic
     fun main(args: Array<String>) {
@@ -80,17 +85,29 @@ object CorpusReplay {
             val plans = ChunkPlan.STANDARD + input.plan
 
             for (profile in Profile.ALL) {
-                record("${file.path} [chunked ${profile.name}]") {
-                    Checker(Env("kxml2", { KXmlParser() }, profile)).checkInput(input.xml, plans)
+                for (size in BUFFER_SIZES) {
+                    record("${file.path} [chunked ${profile.name}, parser buffer $size]") {
+                        Checker(kxml2(profile, size)).checkInput(input.xml, plans)
+                    }
+                }
+
+                // The parser's own read-ahead must not change the outcome class either.
+                val reference = Checker(kxml2(profile, FixedBufferKXmlParser.DEFAULT_SIZE))
+                for (size in BUFFER_SIZES.drop(1)) {
+                    record("${file.path} [parser buffer 8192 vs $size, ${profile.name}]") {
+                        reference.checkAgainst(input.xml, kxml2(profile, size))
+                    }
                 }
             }
         }
 
         for (profile in Profile.ALL) {
-            val env = Env("kxml2", { KXmlParser() }, profile)
-            val checker = Checker(env)
-            for (case in structuredCases(checker, profile, env)) {
-                record("structured ${profile.name}/${case.name}") { case.run() }
+            for (size in BUFFER_SIZES) {
+                val env = kxml2(profile, size)
+                val checker = Checker(env)
+                for (case in structuredCases(checker, profile, env)) {
+                    record("structured ${profile.name}/buf$size/${case.name}") { case.run() }
+                }
             }
         }
 
@@ -100,7 +117,7 @@ object CorpusReplay {
 
         if (mutations > 0 && seeds.isNotEmpty()) {
             for (profile in Profile.ALL) {
-                val checker = Checker(Env("kxml2", { KXmlParser() }, profile))
+                val checker = Checker(kxml2(profile, FixedBufferKXmlParser.DEFAULT_SIZE))
                 val failure = MutationSmoke.run(checker, seeds, mutations, 20261211L)
 
                 if (failure != null) {

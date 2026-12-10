@@ -4,7 +4,6 @@ import eu.siacs.conversations.xmpp.xml.security.StrictXmlTokenReader
 import eu.siacs.conversations.xmpp.xml.security.XmlProtocolException
 import eu.siacs.conversations.xmpp.xml.security.XmppXmlLimits
 import eu.siacs.conversations.xmpp.xml.security.isLegalXmlText
-import org.kxml2.io.KXmlParser
 import java.io.InputStreamReader
 import java.nio.charset.CodingErrorAction
 
@@ -14,7 +13,7 @@ import java.nio.charset.CodingErrorAction
  * [XmlProtocolException], and any broken token invariant, is a finding.
  */
 internal fun driveStrictReader(data: ByteArray, limits: XmppXmlLimits) {
-    val reader = StrictXmlTokenReader(KXmlParser(), limits)
+    val reader = StrictXmlTokenReader(FixedBufferKXmlParser(), limits)
 
     val decoder = Charsets.UTF_8.newDecoder()
         .onMalformedInput(CodingErrorAction.REPORT)

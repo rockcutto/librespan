@@ -93,6 +93,13 @@ internal class FragmentingInputStream(
     private val cursor = plan.cursor()
     private var position = 0
 
+    /**
+     * Always 0, on purpose. `StreamDecoder` consults `available()` to decide whether to read more
+     * bytes before returning chars, so reporting the remaining bytes would change the read pattern
+     * and make the plan, not the plan alone, determine how the input is cut.
+     */
+    override fun available(): Int = 0
+
     override fun read(): Int =
         if (position >= data.size) -1 else data[position++].toInt() and 0xFF
 

@@ -30,3 +30,7 @@ signing.properties
 # Build outputs in nested modules
 **/build/
 
+# Fuzzing output (Jazzer writes reproducers to the working directory)
+Crash_*.java
+/fuzzing/findings-*/
+/fuzzing/corpus-run-*/

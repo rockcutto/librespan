@@ -30,6 +30,8 @@ import java.io.StringReader
  *                       identical tokens; if one rejects, delivered tokens of all runs are
  *                       prefixes of one another and none accepts. Conditions may differ,
  *                       because read-ahead decides which defect is met first.
+ *  I5b parser read-ahead  the same comparison between parser configurations that read the input in
+ *                       different steps (Checker.checkAgainst).
  *  I6 reset             a reader reused after any outcome parses a fixed document exactly as
  *                       a fresh reader does.
  *  I7 canonical form    (exact profiles) accepted tokens re-serialized and parsed again give
@@ -217,6 +219,17 @@ internal class Checker(private val env: Env) {
 
             else -> Unit
         }
+    }
+
+    /**
+     * I5 across two parser configurations (for example different internal read buffers): the
+     * parser's own read-ahead is one more fragmentation the harness does not control.
+     */
+    fun checkAgainst(data: ByteArray, other: Env) {
+        val feed = ByteFeed(data, ChunkPlan.WHOLE)
+        val base = parseChecked(feed)
+        val variant = Checker(other).parseChecked(feed)
+        compare(base, "${label(feed)} (reference)", variant, feed)
     }
 
     /** I7 and I8 on an accepted document. */

@@ -62,6 +62,12 @@ internal sealed class ParseOutcome {
     }
 }
 
+/**
+ * Initial read buffer, in chars, of the Android platform parser (AOSP libcore `KXmlParser.buffer`).
+ * The standalone parser is pinned to the same size; an Android test fails if the platform changes.
+ */
+internal const val PLATFORM_PARSER_BUFFER_CHARS = 8192
+
 /** Tiny limits so that small fuzzer inputs reach every budget and ceiling. */
 internal val tinyFuzzLimits = XmppXmlLimits(
     maxDepth = 4,
