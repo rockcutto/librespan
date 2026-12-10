@@ -17,14 +17,20 @@ class StrictXmlTokenReader internal constructor(
     private val budget = XmppXmlBudget(limits)
     private lateinit var boundedInput: BoundedXmlInputReader
     private var pending = -1
+    private var lastEvent = XmlPullParser.START_DOCUMENT
 
     init {
         parser.setFeature(
             XmlPullParser.FEATURE_PROCESS_NAMESPACES, true
         )
-        parser.setFeature(
-            XmlPullParser.FEATURE_PROCESS_DOCDECL, false
-        )
+
+        try {
+            parser.setFeature(
+                XmlPullParser.FEATURE_PROCESS_DOCDECL, false
+            )
+        } catch (_: XmlPullParserException) {
+            // kxml2 never processes DOCTYPE and rejects the switch; the check below decides.
+        }
 
         check(parser.getFeature(
             XmlPullParser.FEATURE_PROCESS_NAMESPACES
@@ -43,6 +49,7 @@ class StrictXmlTokenReader internal constructor(
 
     fun reset() {
         pending = -1
+        lastEvent = XmlPullParser.START_DOCUMENT
         budget.reset()
     }
 
@@ -52,9 +59,42 @@ class StrictXmlTokenReader internal constructor(
         throw XmlProtocolException(condition)
     }
 
+    /**
+     * Every decoded string handed to callers must hold XML 1.0 characters. The raw input check
+     * cannot see values the parser produces by resolving character references.
+     */
+    private fun requireLegalText(text: String?) {
+        if (text != null && !isLegalXmlText(text)) {
+            reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+        }
+    }
+
+    /**
+     * True when the next token sits between stanzas: markup of a stanza start tag or whitespace.
+     * The parser decrements its depth lazily, so it still reports the closed element's depth
+     * right after an end tag.
+     */
+    private fun atStreamLevel(): Boolean =
+        parser.depth <= 1 ||
+            (lastEvent == XmlPullParser.END_TAG && parser.depth <= 2)
+
     private fun nextChecked(): Int {
-        boundedInput.beginToken()
-        val event = parser.nextToken()
+        // Between stanzas only tags and keepalive whitespace are legitimate, so never let the
+        // parser buffer a text-sized token there.
+        boundedInput.beginToken(
+            if (atStreamLevel()) {
+                limits.maxMarkupChars
+            } else {
+                limits.maxTokenInputChars
+            }
+        )
+
+        val event = try {
+            parser.nextToken()
+        } catch (_: RuntimeException) {
+            // Untrusted input must end as a typed protocol error, never as a reader-thread crash.
+            reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+        }
 
         when (event) {
             XmlPullParser.COMMENT,
@@ -62,6 +102,8 @@ class StrictXmlTokenReader internal constructor(
             XmlPullParser.DOCDECL ->
                 reject(XmlStreamErrorCondition.RESTRICTED_XML)
         }
+
+        lastEvent = event
 
         if (event == XmlPullParser.START_TAG) {
             budget.startElement(parser.depth)
@@ -72,6 +114,9 @@ class StrictXmlTokenReader internal constructor(
         if (event == XmlPullParser.END_TAG &&
             parser.depth <= 2
         ) {
+            // The stanza (or the stream) is complete and already charged; the next token,
+            // for example the closing stream tag, belongs to a fresh budget.
+            budget.reset()
             boundedInput.resetFrame()
         }
 
@@ -112,6 +157,9 @@ class StrictXmlTokenReader internal constructor(
 
             val text = parser.text
                 ?: reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+
+            requireLegalText(text)
+
             budget.addChars(text.length)
             return text
         }
@@ -156,12 +204,15 @@ class StrictXmlTokenReader internal constructor(
         )
 
         for (i in nsStart until nsEnd) {
-            budget.addChars(
-                parser.getNamespacePrefix(i)?.length ?: 0
-            )
-            budget.addChars(
-                parser.getNamespaceUri(i)?.length ?: 0
-            )
+            val declaredPrefix = parser.getNamespacePrefix(i)
+            val declaredUri = parser.getNamespaceUri(i)
+
+            budget.addChars(declaredPrefix?.length ?: 0)
+            budget.addChars(declaredUri?.length ?: 0)
+
+            // A declaration value may carry a decoded character reference such as &#1;.
+            requireLegalText(declaredPrefix)
+            requireLegalText(declaredUri)
         }
 
         val elementName = parser.name
@@ -169,6 +220,11 @@ class StrictXmlTokenReader internal constructor(
         budget.addChars(parser.prefix?.length ?: 0)
 
         val tag = Tag.start(elementName)
+        val seen = if (parser.attributeCount > 1) {
+            HashSet<String>(parser.attributeCount * 2)
+        } else {
+            null
+        }
 
         for (i in 0 until parser.attributeCount) {
             val prefix = parser.getAttributePrefix(i)
@@ -179,6 +235,16 @@ class StrictXmlTokenReader internal constructor(
             budget.addChars(prefix?.length ?: 0)
             budget.addChars(value.length)
 
+            // The platform parser keeps the last duplicate; XML Namespaces forbids duplicates.
+            if (seen != null && !seen.add(
+                    "${parser.getAttributeNamespace(i).orEmpty()}\u0000$localName"
+                )
+            ) {
+                reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+            }
+
+            requireLegalText(value)
+
             val name = if (prefix.isNullOrEmpty()) {
                 localName
             } else {
@@ -188,8 +254,9 @@ class StrictXmlTokenReader internal constructor(
             tag.setAttribute(name, value)
         }
 
+        // The URI string is shared with its declaration, which was charged above.
         parser.namespace?.let {
-            budget.addChars(it.length)
+            requireLegalText(it)
             tag.setAttribute("xmlns", it)
         }
 

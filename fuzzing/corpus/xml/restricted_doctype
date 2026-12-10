@@ -1,0 +1,1 @@
+<!DOCTYPE stream [<!ENTITY x "y">]><stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><message><body>&x;</body></message></stream:stream>

@@ -23,15 +23,27 @@ public class XmlReader implements Closeable {
 	private final StrictXmlTokenReader strictReader;
 	private InputStream is;
 
+	/** Reads trusted XML fragments such as stored payloads; never applies stream-level policy. */
 	public XmlReader() {
+		this(false);
+	}
+
+	/**
+	 * Reads an untrusted XMPP stream. Stream-level rules (whitespace between stanzas, restricted
+	 * XML, resource budgets) apply only when the experimental security layer is enabled.
+	 */
+	public static XmlReader forXmppStream() {
+		return new XmlReader(Config.XMPP_XML_SECURITY_LAYER);
+	}
+
+	XmlReader(final boolean strictStream) {
 		this.parser = Xml.newPullParser();
 		try {
 			this.parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);
 		} catch (XmlPullParserException e) {
 			Log.d(Config.LOGTAG, "error setting namespace feature on parser");
 		}
-		this.strictReader = Config.XMPP_XML_SECURITY_LAYER
-				? new StrictXmlTokenReader(this.parser) : null;
+		this.strictReader = strictStream ? new StrictXmlTokenReader(this.parser) : null;
 	}
 
 	public void setInputStream(InputStream inputStream) throws IOException {
@@ -40,7 +52,7 @@ public class XmlReader implements Closeable {
 		}
 		this.is = inputStream;
 		try {
-			if (Config.XMPP_XML_SECURITY_LAYER) {
+			if (strictReader != null) {
 				strictReader.setInput(newUtf8Reader(this.is));
 			} else {
 				parser.setInput(newUtf8Reader(this.is));
@@ -55,7 +67,7 @@ public class XmlReader implements Closeable {
 			throw new IOException();
 		}
 		try {
-			if (Config.XMPP_XML_SECURITY_LAYER) {
+			if (strictReader != null) {
 				strictReader.setInput(newUtf8Reader(this.is));
 			} else {
 				parser.setInput(newUtf8Reader(this.is));
@@ -80,7 +92,7 @@ public class XmlReader implements Closeable {
 	}
 
 	public Tag readTag() throws IOException {
-		if (Config.XMPP_XML_SECURITY_LAYER) {
+		if (strictReader != null) {
 			return this.is == null ? null : strictReader.readTag();
 		}
 		try {

@@ -13,13 +13,18 @@ repositories {
     mavenCentral()
 }
 
-kotlin {
-    jvmToolchain(17)
-}
-
 def appKotlin = file(
     '../build/tmp/kotlin-classes/conversationsFreeDebug'
 )
+
+kotlin {
+    jvmToolchain(17)
+
+    compilerOptions {
+        // The reduced-limit target needs the internal XmppXmlLimits constructor.
+        freeCompilerArgs.add("-Xfriend-paths=${appKotlin.absolutePath}")
+    }
+}
 
 def appJava = file(
     '../build/intermediates/javac/conversationsFreeDebug/compileConversationsFreeDebugJavaWithJavac/classes'
@@ -56,4 +61,12 @@ tasks.register('writeFuzzClasspath') {
         output.parentFile.mkdirs()
         output.text = sourceSets.main.runtimeClasspath.asPath
     }
+}
+
+// Replays saved inputs once through the fuzz drivers. Not a fuzzing run.
+tasks.register('replayCorpus', JavaExec) {
+    dependsOn 'classes'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'eu.siacs.conversations.xmpp.xml.security.fuzz.CorpusReplay'
+    args file('corpus').absolutePath
 }

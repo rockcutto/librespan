@@ -702,7 +702,7 @@ public class XmppConnection implements Runnable {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException();
         }
-        final XmlReader reader = new XmlReader();
+        final XmlReader reader = XmlReader.forXmppStream();
         final TagWriter writer = new TagWriter();
         try {
             writer.setOutputStream(socket.getOutputStream());

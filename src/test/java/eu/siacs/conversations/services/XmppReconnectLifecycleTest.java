@@ -214,6 +214,57 @@ public class XmppReconnectLifecycleTest {
         assertEquals(Account.State.OFFLINE, f.account.getStatus());
     }
 
+    private static void rejectXmlStream(XmppConnection connection,
+            eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition condition) {
+        try {
+            final Method reject = XmppConnection.class.getDeclaredMethod(
+                    "rejectXmlStream", eu.siacs.conversations.xmpp.xml.security.XmlProtocolException.class);
+            reject.setAccessible(true);
+            reject.invoke(connection,
+                    new eu.siacs.conversations.xmpp.xml.security.XmlProtocolException(condition));
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
+    @Test public void xmlProtocolRejectionIsTerminalStreamErrorAndClosesTransport() throws Exception {
+        Fixture f = new Fixture();
+        RecordingSocket socket = new RecordingSocket();
+        joined(f, f.start(() -> {
+            field(f.connection, "socket", socket);
+            field(f.connection, "tagReader", new XmlReader());
+            f.account.setStatus(Account.State.CONNECTING);
+            rejectXmlStream(f.connection,
+                    eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition.RESTRICTED_XML);
+            assertEquals(Account.State.STREAM_ERROR, f.account.getStatus());
+        }));
+        assertTrue(socket.closeCompleted.await(2, TimeUnit.SECONDS));
+        // The connection thread's own cleanup must not downgrade the terminal state to OFFLINE.
+        assertEquals(Account.State.STREAM_ERROR, f.account.getStatus());
+        assertFalse(f.connection.triggerConnectionTimeout(f.connection.getConnectionAttemptGeneration()));
+        assertEquals(Account.State.STREAM_ERROR, f.account.getStatus());
+    }
+
+    @Test public void lateXmlProtocolRejectionAfterDeadlineDoesNotOverwriteTimeout() throws Exception {
+        Fixture f = new Fixture();
+        CountDownLatch entered = new CountDownLatch(1), release = new CountDownLatch(1);
+        RecordingSocket socket = new RecordingSocket();
+        Thread thread = f.start(() -> {
+            field(f.connection, "socket", socket);
+            entered.countDown();
+            try { release.await(2, TimeUnit.SECONDS); }
+            catch (InterruptedException expected) { Thread.currentThread().interrupt(); }
+            // A blocked reader that finally parses hostile input after the attempt expired.
+            rejectXmlStream(f.connection,
+                    eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition.NOT_WELL_FORMED);
+        });
+        assertTrue(entered.await(2, TimeUnit.SECONDS));
+        long generation = f.connection.getConnectionAttemptGeneration();
+        ageAttempt(f.connection);
+        assertTrue(f.connection.triggerConnectionTimeout(generation));
+        assertEquals(Account.State.CONNECTION_TIMEOUT, f.account.getStatus());
+        release.countDown(); joined(f, thread);
+        assertEquals(Account.State.CONNECTION_TIMEOUT, f.account.getStatus());
+    }
+
     @Test public void openingStreamDoesNotRestartNinetySecondBudget() throws Exception {
         Fixture f = new Fixture();
         RecordingSocket socket = new RecordingSocket(

@@ -21,9 +21,7 @@ public class TagWriter {
     private volatile OutputStreamWriter outputStream;
     private volatile boolean finished = false;
 
-    private final TerminalXmlWriteGate xmlWriteGate =
-            Config.XMPP_XML_SECURITY_LAYER
-                    ? new TerminalXmlWriteGate() : null;
+    private final TerminalXmlWriteGate xmlWriteGate;
 
     private record QueuedStanza(StreamElement stanza, java.util.function.BooleanSupplier admit,
                                 Runnable closeStream, Runnable written, Runnable failed) {}
@@ -86,6 +84,11 @@ public class TagWriter {
     };
 
     public TagWriter() {
+        this(Config.XMPP_XML_SECURITY_LAYER);
+    }
+
+    TagWriter(final boolean xmlSecurityLayer) {
+        this.xmlWriteGate = xmlSecurityLayer ? new TerminalXmlWriteGate() : null;
     }
 
     public synchronized void setOutputStream(OutputStream out) throws IOException {
