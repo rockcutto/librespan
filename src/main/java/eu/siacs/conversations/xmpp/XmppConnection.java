@@ -908,6 +908,7 @@ public class XmppConnection implements Runnable {
                     || Thread.currentThread().isInterrupted()) {
                 return;
             }
+            final var route = InboundStanzaRoute.route(nextTag);
             if (nextTag.isStart("error", Namespace.STREAMS)) {
                 processStreamError(reader.readElement(nextTag, StreamError.class));
             } else if (nextTag.isStart("features", Namespace.STREAMS)) {
@@ -919,7 +920,7 @@ public class XmppConnection implements Runnable {
             } else if (!isSecure()) {
                 throw new StateChangingException(Account.State.INCOMPATIBLE_SERVER);
             } else if (account.isOptionSet(Account.OPTION_REGISTER)
-                    && nextTag.isStart("iq", Namespace.JABBER_CLIENT)) {
+                    && route == InboundStanzaRoute.IQ) {
                 processIq(nextTag);
             } else if (this.loginInfo == null) {
                 throw new StateChangingException(Account.State.INCOMPATIBLE_SERVER);
@@ -953,7 +954,7 @@ public class XmppConnection implements Runnable {
             } else if (nextTag.isStart("failed", Namespace.STREAM_MANAGEMENT)) {
                 final Failed failed = reader.readElement(nextTag, Failed.class);
                 processFailed(failed, true);
-            } else if (nextTag.isStart("iq", Namespace.JABBER_CLIENT)) {
+            } else if (route == InboundStanzaRoute.IQ) {
                 processIq(nextTag);
             } else if (!isBound) {
                 Log.d(
@@ -962,17 +963,17 @@ public class XmppConnection implements Runnable {
                                 + ": server sent unexpected"
                                 + nextTag.identifier());
                 throw new StateChangingException(Account.State.INCOMPATIBLE_SERVER);
-            } else if (nextTag.isStart("message", Namespace.JABBER_CLIENT)) {
+            } else if (route == InboundStanzaRoute.MESSAGE) {
                 processMessage(nextTag);
-            } else if (nextTag.isStart("presence", Namespace.JABBER_CLIENT)) {
+            } else if (route == InboundStanzaRoute.PRESENCE) {
                 processPresence(nextTag);
-            } else if (nextTag.isStart("enabled", Namespace.STREAM_MANAGEMENT)) {
+            } else if (route == InboundStanzaRoute.SM_ENABLED) {
                 final var enabled = reader.readElement(nextTag, Enabled.class);
                 processEnabled(enabled);
-            } else if (nextTag.isStart("r", Namespace.STREAM_MANAGEMENT)) {
+            } else if (route == InboundStanzaRoute.SM_REQUEST) {
                 reader.readElement(nextTag);
                 acknowledgeInboundRequest();
-            } else if (nextTag.isStart("a", Namespace.STREAM_MANAGEMENT)) {
+            } else if (route == InboundStanzaRoute.SM_ACK) {
                 if (mWaitingForSmCatchup.get() && !smCatchupCompletionQueued) {
                     smCatchupCompletionQueued = true;
                     if (scsInboundWorker.hasPending()) {
