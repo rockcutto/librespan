@@ -1,6 +1,5 @@
 package eu.siacs.conversations.xmpp.xml.security.fuzz
 
-import eu.siacs.conversations.xmpp.xml.security.StrictXmlTokenReader
 import eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition
 import java.io.StringReader
 
@@ -485,9 +484,9 @@ internal fun structuredCases(checker: Checker, profile: Profile, env: Env): List
         val fresh = checker.parseChecked(CharFeed("$ROOT_START<m>again &amp; Ж</m>$ROOT_END", ChunkPlan.WHOLE))
 
         for (xml in documents) {
-            val reader = StrictXmlTokenReader(env.newParser(), l)
-            drive(reader, StringReader(xml))
-            val again = drive(reader, StringReader("$ROOT_START<m>again &amp; Ж</m>$ROOT_END"))
+            val reader = env.createReader()
+            drive(reader, StringReader(xml), env.production)
+            val again = drive(reader, StringReader("$ROOT_START<m>again &amp; Ж</m>$ROOT_END"), env.production)
             if (again.toString() != fresh.toString() || again.events != fresh.events) {
                 fail("stale state after ${xml.take(40)}: $again vs $fresh")
             }
@@ -620,6 +619,12 @@ internal fun structuredCases(checker: Checker, profile: Profile, env: Env): List
                 if (delivered != 2) fail("$plan: delivered $delivered stanzas before the violation, want 2")
             }
         }
+    }
+
+    // XMPP streams use the production limits, including the stream header and roster result.
+    if (profile === Profile.NORMAL) {
+        cases.addAll(validXmppCases(checker))
+        cases.addAll(StanzaGrammar.compatibilityCases(checker))
     }
 
     return cases

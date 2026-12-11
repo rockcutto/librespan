@@ -1,6 +1,5 @@
 package eu.siacs.conversations.xmpp.xml.security.fuzz
 
-import eu.siacs.conversations.xmpp.xml.security.StrictXmlTokenReader
 import eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition
 import eu.siacs.conversations.xmpp.xml.security.XmppXmlLimits
 import eu.siacs.conversations.xmpp.xml.security.isLegalXmlText
@@ -151,6 +150,7 @@ private fun relaxed(limits: XmppXmlLimits) = XmppXmlLimits(
 
 internal class Checker(private val env: Env) {
     private val limits get() = env.profile.limits
+    val production get() = env.production
 
     private fun label(feed: Feed) = "${env.parserName}/${env.profile.name}/${feed.description}"
 
@@ -163,10 +163,10 @@ internal class Checker(private val env: Env) {
 
     /** I6: reuse one reader after [feed]. */
     private fun checkReset(feed: Feed, expected: List<XmlEvent>) {
-        val reader = StrictXmlTokenReader(env.newParser(), limits)
-        drive(reader, feed.open())
+        val reader = env.createReader()
+        drive(reader, feed.open(), production)
 
-        val again = drive(reader, StringReader(GOOD_DOCUMENT))
+        val again = drive(reader, StringReader(GOOD_DOCUMENT), production)
         if (again !is ParseOutcome.Accepted || again.events != expected) {
             throw InvariantViolation(
                 "${label(feed)}: reader reused after a previous document parsed differently: " +
@@ -235,7 +235,7 @@ internal class Checker(private val env: Env) {
     /** I7 and I8 on an accepted document. */
     private fun checkCanonical(label: String, accepted: ParseOutcome.Accepted) {
         val loose = relaxed(limits)
-        val looseEnv = Env(env.parserName, env.newParser, Profile("relaxed", loose, true))
+        val looseEnv = env.withProfile(Profile("relaxed", loose, true))
 
         fun reparse(what: String, xml: String, expected: List<XmlEvent>) {
             val result = parse(looseEnv, CharFeed(xml, ChunkPlan.WHOLE))
@@ -277,14 +277,30 @@ internal class Checker(private val env: Env) {
 
     /**
      * Runs every invariant for [data] under each of [plans], at byte and (if valid UTF-8) char level.
+     * An [expected] token list requires acceptance. Returns the checked reference outcome.
      * Throws [InvariantViolation] on the first failure.
      */
-    fun checkInput(data: ByteArray, plans: List<ChunkPlan> = ChunkPlan.STANDARD) {
+    fun checkInput(
+        data: ByteArray,
+        plans: List<ChunkPlan> = ChunkPlan.STANDARD,
+        expected: List<XmlEvent>? = null
+    ): ParseOutcome {
         val decoded = strictDecode(data)
 
         val baseFeed = ByteFeed(data, ChunkPlan.WHOLE)
         val base = parseChecked(baseFeed)
         val baseLabel = label(baseFeed)
+
+        if (expected != null) {
+            if (base !is ParseOutcome.Accepted) {
+                throw InvariantViolation("$baseLabel: expected acceptance, got $base")
+            }
+            if (base.events != expected) {
+                throw InvariantViolation(
+                    "$baseLabel: " + describeDifference(expected, base.events)
+                )
+            }
+        }
 
         // I1
         val repeat = parse(env, baseFeed)
@@ -337,7 +353,7 @@ internal class Checker(private val env: Env) {
                 for ((index, stanza) in document.stanzas.withIndex()) {
                     val xml = serializeDocument(document.rootStart, listOf(stanza), document.rootEnd)
                     val solo = parse(
-                        Env(env.parserName, env.newParser, Profile("relaxed", relaxed(limits), true)),
+                        env.withProfile(Profile("relaxed", relaxed(limits), true)),
                         CharFeed(xml, ChunkPlan.WHOLE)
                     )
                     if (solo !is ParseOutcome.Accepted) {
@@ -348,5 +364,6 @@ internal class Checker(private val env: Env) {
                 }
             }
         }
+        return base
     }
 }

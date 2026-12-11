@@ -66,10 +66,66 @@ disagreement between fragmentations is accept versus `resource-constraint`.
 Deterministic (not fuzzing): `sh ./gradlew -p fuzzing replayCorpus [-Pmutations=N]` (public fixtures only; see below).
 Android parser: `sh ./gradlew :testConversationsFreeDebugUnitTest --tests '*ChunkedInvariantsTest*'`.
 
-Dictionary: `fuzzing/dict/xmpp-xml.dict` (every entry is at most 64 bytes, the libFuzzer word limit; a longer
-name is covered by the structured `long-names` case, not the dictionary) (pass as `-dict=fuzzing/dict/xmpp-xml.dict`). It holds stream and
-stanza fragments, restricted constructs, entity and character references (including surrogates,
-U+FFFE and out-of-range values), XML Names violations, namespace URIs, and UTF-8 edge sequences.
+### Byte-level fuzzing
+
+Pass `-dict=fuzzing/dict/xmpp-xml.dict` to the byte-level targets. Entries are at most 64 bytes
+(the libFuzzer word limit). The dictionary contains stream and stanza fragments, restricted
+constructs, references, XML name violations, namespace URIs and UTF-8 edge sequences.
+The structured `long-names` case exercises longer names.
+
+## Generative XMPP acceptance
+
+`InboundXmlAcceptanceFuzzTarget` uses `FuzzedDataProvider` to choose productions from `StanzaGrammar`.
+The grammar emits bounded UTF-8 streams with expected tokens and routes. It covers SM, Carbons,
+Message Processing Hints, MUC history and occupant presence, subscriptions, legacy version
+and time IQs, IQ errors, legacy OMEMO XML, XEP-0359 IDs and an IQ carried as a forwarded payload.
+The normal profile requires acceptance, the expected tokens and stanza boundaries, and the
+existing fragmentation, round-trip and isolation checks. These checks perform several parses
+per generated stream. The 256-contact roster is a separate deterministic case.
+
+**No declaration accepted.** An otherwise valid UTF-8 stream must be accepted with or without
+an XML declaration. RFC 6120 §11.5 recommends sending the declaration. The explicit
+`valid-xmpp/no-declaration` case runs on Android and standalone kxml2. The generator
+also varies declaration presence.
+
+The target checks the route selection used by `XmppConnection.processStream` up to handler
+selection. The hooks are active during reader construction, input setup, token reads
+(including reparses) and route selection. The oracle constructs inputs, serializes and compares
+tokens outside the hook scope. A guarded socket, file, process, JNDI or StAX call is reported as
+`FuzzerSecurityIssueHigh`. The StAX hook detects entry to the API.
+
+Run a short smoke with Jazzer 0.30.0 on PATH from the repository root. Keep the working directory
+outside the repository so any findings stay outside the public fixture directories.
+
+```sh
+sh ./gradlew :compileConversationsFreeDebugJavaWithJavac
+sh ./gradlew -p fuzzing writeFuzzClasspath acceptanceHooksJar
+classpath="$(cat fuzzing/build/fuzz-classpath.txt)"
+hooks="$PWD/fuzzing/build/libs/acceptance-hooks.jar"
+accept_dir="$(mktemp -d /tmp/librespan-accept.XXXXXX)"
+pkg=eu.siacs.conversations.xmpp.xml.security.fuzz
+(
+    cd "$accept_dir" || exit 1
+    jazzer --cp="$hooks:$classpath" \
+        --target_class="$pkg.InboundXmlAcceptanceFuzzTarget" \
+        --custom_hooks="$pkg.AcceptSideEffectHooks" \
+        -runs=100 -verbosity=1 -seed=6120
+)
+```
+
+For a one-hour acceptance run, use the variables from the smoke setup.
+
+```sh
+(
+    cd "$accept_dir" || exit 1
+    jazzer --cp="$hooks:$classpath" \
+        --target_class="$pkg.InboundXmlAcceptanceFuzzTarget" \
+        --custom_hooks="$pkg.AcceptSideEffectHooks" \
+        -max_total_time=3600 -artifact_prefix="$accept_dir/" -rss_limit_mb=1024
+)
+```
+
+## XML declaration validation
 
 XML declaration: neither supported parser receives the declared encoding (they are handed decoded chars)
 and both ignore the declared version, so `BoundedXmlInputReader` validates the declaration itself. XML 1.1

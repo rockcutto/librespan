@@ -115,12 +115,26 @@ internal fun strictDecode(data: ByteArray): String? = try {
     null
 }
 
+/** Scope a call to production code without including the test oracle. */
+internal interface ProductionCalls {
+    fun <T> call(block: () -> T): T
+
+    object Direct : ProductionCalls {
+        override fun <T> call(block: () -> T): T = block()
+    }
+}
+
 /** Which parser implementation and limits a run uses. */
 internal class Env(
     val parserName: String,
-    val newParser: () -> XmlPullParser,
-    val profile: Profile
-)
+    private val newParser: () -> XmlPullParser,
+    val profile: Profile,
+    val production: ProductionCalls = ProductionCalls.Direct
+) {
+    fun createReader() = production.call { StrictXmlTokenReader(newParser(), profile.limits) }
+
+    fun withProfile(profile: Profile) = Env(parserName, newParser, profile, production)
+}
 
 /**
  * Limits plus the strength of the oracle that is valid for them.
@@ -163,15 +177,20 @@ internal class Profile(
  * Parses one document and returns the outcome. A protocol rejection is a result; every other
  * throwable propagates. After a rejection the reader is probed: fatal errors must stay fatal.
  */
-internal fun drive(reader: StrictXmlTokenReader, source: Reader): ParseOutcome {
-    reader.setInput(source)
+internal fun drive(
+    reader: StrictXmlTokenReader,
+    source: Reader,
+    production: ProductionCalls = ProductionCalls.Direct
+): ParseOutcome {
+    production.call { reader.setInput(source) }
+    val readTag = reader::readTag
 
     val events = ArrayList<XmlEvent>()
     val condition: XmlStreamErrorCondition
 
     try {
         while (true) {
-            val tag = reader.readTag() ?: break
+            val tag = production.call(readTag) ?: break
             events.add(tag.toEvent())
         }
         return ParseOutcome.Accepted(events)
@@ -181,7 +200,7 @@ internal fun drive(reader: StrictXmlTokenReader, source: Reader): ParseOutcome {
 
     repeat(3) {
         try {
-            val tag = reader.readTag()
+            val tag = production.call(readTag)
             throw InvariantViolation(
                 "reader resumed after fatal ${condition.wireName}: returned " +
                     (tag?.toEvent() ?: "end of input")
@@ -199,4 +218,4 @@ internal fun drive(reader: StrictXmlTokenReader, source: Reader): ParseOutcome {
 }
 
 internal fun parse(env: Env, feed: Feed): ParseOutcome =
-    drive(StrictXmlTokenReader(env.newParser(), env.profile.limits), feed.open())
+    drive(env.createReader(), feed.open(), env.production)

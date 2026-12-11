@@ -34,9 +34,22 @@ def appJava = file(
     '../build/intermediates/javac/conversationsFreeDebug/compileConversationsFreeDebugJavaWithJavac/classes'
 )
 
+sourceSets {
+    acceptanceHooks {}
+}
+
+def acceptanceHooksJar = tasks.register('acceptanceHooksJar', Jar) {
+    archiveFileName = 'acceptance-hooks.jar'
+    from sourceSets.acceptanceHooks.output
+}
+
 dependencies {
     implementation files(appKotlin, appJava)
     implementation 'net.sf.kxml:kxml2:2.3.0'
+    // The Jazzer CLI supplies this API when the acceptance target is run.
+    compileOnly 'com.code-intelligence:jazzer-api:0.30.0'
+    acceptanceHooksCompileOnly 'com.code-intelligence:jazzer-api:0.30.0'
+    compileOnly files(acceptanceHooksJar)
 }
 
 tasks.register('verifyProductionClasses') {
@@ -49,6 +62,11 @@ tasks.register('verifyProductionClasses') {
         assert new File(
             appJava,
             'eu/siacs/conversations/xml/Tag.class'
+        ).isFile()
+
+        assert new File(
+            appJava,
+            'eu/siacs/conversations/xmpp/InboundStanzaRoute.class'
         ).isFile()
     }
 }
