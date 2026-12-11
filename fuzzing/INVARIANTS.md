@@ -125,6 +125,28 @@ For a one-hour acceptance run, use the variables from the smoke setup.
 )
 ```
 
+## Generative mixed XMPP streams
+
+`InboundXmlMixedStreamFuzzTarget` wraps an otherwise valid message containing one XML comment or
+processing instruction with 0–4 valid prefix stanzas and 1–4 valid suffix stanzas. For whole input
+and each byte and character fragmentation, the checker requires the exact token prefix followed
+by a latched `restricted-xml` error. The incomplete message may contribute raw tokens. The
+completed stanzas must equal the valid prefix exactly. After each rejection the same reader
+must accept the reset document with the same tokens as a fresh reader.
+
+The mixed message body contains text on both sides of `&amp;` and a supplementary character.
+`StrictXmlTokenReader.readText` coalesces consecutive text and entity tokens before publishing a
+`TEXT` event. A comment or PI before `</body>` makes `nextChecked` throw while the text is still
+buffered, so the token prefix stops at `<body>`. A comment or PI after `</body>` makes the prefix
+include one coalesced `TEXT` event and the body end tag.
+
+The target covers the XML reader's delivery boundary. Shared structured cases exercise both
+forbidden constructs at each injection position on standalone kxml2 and the Android parser
+with whole input and every `ChunkPlan.STANDARD` plan for both byte and character feeds.
+To fuzz, use the acceptance setup above with
+`--target_class="$pkg.InboundXmlMixedStreamFuzzTarget"` and a separate work directory outside
+the repository. The same `AcceptSideEffectHooks` apply during production calls.
+
 ## XML declaration validation
 
 XML declaration: neither supported parser receives the declared encoding (they are handed decoded chars)

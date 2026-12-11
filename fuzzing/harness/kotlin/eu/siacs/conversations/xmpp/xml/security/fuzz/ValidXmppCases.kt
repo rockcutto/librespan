@@ -19,6 +19,16 @@ private fun end(name: String) = XmlEvent(EventKind.END, name)
 
 private fun text(value: String) = XmlEvent(EventKind.TEXT, value)
 
+internal val XMPP_STREAM_START = start(
+    "stream", STREAM_NS,
+    "from" to "example.invalid", "id" to "stream-1", "version" to "1.0", "xml:lang" to "en"
+)
+
+internal fun xmppStreamWire(stanzas: String, declaration: Boolean, quote: Char = '\''): String {
+    val prefix = if (declaration) XML_DECLARATION.replace('\'', quote) else ""
+    return "$prefix${STREAM_HEADER.replace('\'', quote)}$stanzas</stream:stream>"
+}
+
 internal fun checkXmppStream(
     checker: Checker,
     stanzas: String,
@@ -26,13 +36,8 @@ internal fun checkXmppStream(
     declaration: Boolean = true,
     plans: List<ChunkPlan> = ChunkPlan.STANDARD
 ): List<Stanza> {
-    val prefix = if (declaration) XML_DECLARATION else ""
-    val data = "$prefix$STREAM_HEADER$stanzas</stream:stream>".toByteArray(Charsets.UTF_8)
-    val header = start(
-        "stream", STREAM_NS,
-        "from" to "example.invalid", "id" to "stream-1", "version" to "1.0", "xml:lang" to "en"
-    )
-    val expected = listOf(header) + expectedStanzas.flatMap { it } + end("stream")
+    val data = xmppStreamWire(stanzas, declaration).toByteArray(Charsets.UTF_8)
+    val expected = listOf(XMPP_STREAM_START) + expectedStanzas.flatMap { it } + end("stream")
     val delivered = deliveredStanzas(checker.checkInput(data, plans, expected).events)
     if (delivered.map { it.events } != expectedStanzas.toList()) {
         throw InvariantViolation("stanza boundaries differ from the expected stream")

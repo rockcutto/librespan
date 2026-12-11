@@ -1,5 +1,6 @@
 package eu.siacs.conversations.xmpp.xml.security.fuzz
 
+import eu.siacs.conversations.xmpp.xml.security.StrictXmlTokenReader
 import eu.siacs.conversations.xmpp.xml.security.XmlStreamErrorCondition
 import eu.siacs.conversations.xmpp.xml.security.XmppXmlLimits
 import eu.siacs.conversations.xmpp.xml.security.isLegalXmlText
@@ -165,13 +166,58 @@ internal class Checker(private val env: Env) {
     private fun checkReset(feed: Feed, expected: List<XmlEvent>) {
         val reader = env.createReader()
         drive(reader, feed.open(), production)
+        checkReset(reader, label(feed), expected)
+    }
 
+    private fun checkReset(reader: StrictXmlTokenReader, previousInput: String, expected: List<XmlEvent>) {
         val again = drive(reader, StringReader(GOOD_DOCUMENT), production)
         if (again !is ParseOutcome.Accepted || again.events != expected) {
             throw InvariantViolation(
-                "${label(feed)}: reader reused after a previous document parsed differently: " +
+                "reset document parsed differently after $previousInput: " +
                     "$again vs expected ${expected.size} events"
             )
+        }
+    }
+
+    private fun freshResetEvents(): List<XmlEvent> {
+        val feed = CharFeed(GOOD_DOCUMENT, ChunkPlan.WHOLE)
+        val fresh = parse(env, feed)
+        if (fresh !is ParseOutcome.Accepted) {
+            throw InvariantViolation("${label(feed)}: fresh reader rejected the reset document: $fresh")
+        }
+        return fresh.events
+    }
+
+    /** Exact token and complete-stanza boundaries for a stream with one restricted construct. */
+    fun checkMixedStream(
+        xml: String,
+        expectedTokens: List<XmlEvent>,
+        expectedStanzas: List<List<XmlEvent>>,
+        plans: List<ChunkPlan>
+    ) {
+        val data = xml.toByteArray(Charsets.UTF_8)
+        val resetEvents = freshResetEvents()
+
+        for (plan in (listOf(ChunkPlan.WHOLE) + plans).distinct()) {
+            for (feed in listOf(ByteFeed(data, plan), CharFeed(xml, plan))) {
+                val where = label(feed)
+                val reader = env.createReader()
+                // drive probes subsequent reads for the same fatal condition.
+                val outcome = drive(reader, feed.open(), production)
+                checkShape(where, outcome.events, limits)
+                if (outcome !is ParseOutcome.Rejected ||
+                    outcome.condition != XmlStreamErrorCondition.RESTRICTED_XML
+                ) {
+                    throw InvariantViolation("$where: expected restricted-xml, got $outcome")
+                }
+                if (outcome.events != expectedTokens) {
+                    throw InvariantViolation("$where: " + describeDifference(expectedTokens, outcome.events))
+                }
+                if (deliveredStanzas(outcome.events).map { it.events } != expectedStanzas) {
+                    throw InvariantViolation("$where: completed stanzas differ from the valid prefix")
+                }
+                checkReset(reader, where, resetEvents)
+            }
         }
     }
 
@@ -334,12 +380,9 @@ internal class Checker(private val env: Env) {
         }
 
         // I6, against a fresh reader's parse of the fixed document
-        val fresh = parse(env, CharFeed(GOOD_DOCUMENT, ChunkPlan.WHOLE))
-        if (fresh !is ParseOutcome.Accepted) {
-            throw InvariantViolation("${baseLabel}: fixed document rejected: $fresh")
-        }
-        checkReset(baseFeed, fresh.events)
-        checkReset(ByteFeed(data, ChunkPlan.fixed(1)), fresh.events)
+        val resetEvents = freshResetEvents()
+        checkReset(baseFeed, resetEvents)
+        checkReset(ByteFeed(data, ChunkPlan.fixed(1)), resetEvents)
 
         // I7, I8
         if (base is ParseOutcome.Accepted && env.profile.exact) {

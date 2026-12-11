@@ -23,6 +23,7 @@ private const val ROOM = "test-room@conference.example.invalid"
 /** Each draw selects a bounded production or value. Input bytes never become XML markup. */
 internal object StanzaGrammar {
     private const val MAX_APPLICATION_STANZAS = 6
+    private const val MAX_MIXED_STANZAS_PER_SIDE = 4
 
     internal class Stream(
         private val wire: String,
@@ -57,6 +58,87 @@ internal object StanzaGrammar {
                 stream(listOf(rule), managed = true) { variant }.check(checker)
             }
         }
+    }
+
+    fun checkMixed(checker: Checker, plans: List<ChunkPlan>, pick: (Int) -> Int) {
+        val prefixSize = pick(MAX_MIXED_STANZAS_PER_SIDE + 1)
+        val suffixSize = 1 + pick(MAX_MIXED_STANZAS_PER_SIDE)
+        val prefix = List(prefixSize) { Rule.entries[pick(Rule.entries.size)] }
+        val suffix = List(suffixSize) { Rule.entries[pick(Rule.entries.size)] }
+        val forbidden = Forbidden.entries[pick(Forbidden.entries.size)]
+        val injection = Injection.entries[pick(Injection.entries.size)]
+        checkMixedStream(checker, prefix, suffix, forbidden, injection, plans, pick)
+    }
+
+    fun mixedStreamCases(checker: Checker): List<StructuredCase> = Forbidden.entries.flatMap { forbidden ->
+        Injection.entries.map { injection ->
+            StructuredCase("mixed-xmpp/${forbidden.name.lowercase()}/${injection.name.lowercase()}") {
+                val prefix = listOf(Rule.MESSAGE, Rule.MUC_PRESENCE, Rule.PING, Rule.CARBON)
+                val suffix = if (injection == Injection.AFTER_BODY) {
+                    listOf(Rule.PING)
+                } else {
+                    listOf(Rule.PING, Rule.MESSAGE, Rule.PRESENCE, Rule.OMEMO)
+                }
+                // Keep one framing per construct. Comments use single quotes and omit both
+                // separators and the declaration. PIs use double quotes, CRLF + tab and a declaration.
+                // The generative target draws these choices independently of the construct.
+                checkMixedStream(checker, prefix, suffix, forbidden, injection, ChunkPlan.STANDARD) { bound ->
+                    if (forbidden == Forbidden.COMMENT) 0 else minOf(5, bound - 1)
+                }
+            }
+        }
+    }
+
+    private enum class Forbidden(val wire: String) {
+        COMMENT("<!-- fixture -->"),
+        PROCESSING_INSTRUCTION("<?fixture data?>")
+    }
+
+    private enum class Injection(val beforeMarkup: String) {
+        BEFORE_BODY("<body>"),
+        AFTER_BODY_TEXT("</body>"),
+        AFTER_BODY("</message>")
+    }
+
+    private fun checkMixedStream(
+        checker: Checker,
+        prefixRules: List<Rule>,
+        suffixRules: List<Rule>,
+        forbidden: Forbidden,
+        injection: Injection,
+        plans: List<ChunkPlan>,
+        pick: (Int) -> Int
+    ) {
+        val quote = if (pick(2) == 0) '\'' else '"'
+        val separator = listOf("", "\n", "\r\n\t")[pick(3)]
+        val declaration = pick(2) != 0
+        val prefix = prefixRules.mapIndexed { index, rule -> stanza(rule, "before-$index", pick) }
+        val suffix = suffixRules.mapIndexed { index, rule -> stanza(rule, "after-$index", pick) }
+        // Force text on both sides of an entity and include a supplementary character.
+        val mixedBody = Node("body", text = "Before & 😀 ${bodyText(pick)}")
+        val invalid = message("blocked", SENDER, RECIPIENT, listOf(mixedBody))
+        val invalidWire = invalid.wire(CLIENT, quote).replaceFirst(
+            injection.beforeMarkup, forbidden.wire + injection.beforeMarkup
+        )
+        val stanzas = prefix.map { it.wire(CLIENT, quote) } + invalidWire +
+            suffix.map { it.wire(CLIENT, quote) }
+        val xml = xmppStreamWire(
+            stanzas.joinToString(separator, prefix = separator, postfix = separator),
+            declaration, quote
+        )
+
+        val invalidTokens = invalid.events()
+        val partial = when (injection) {
+            Injection.BEFORE_BODY -> invalidTokens.take(1) // <message>
+            // readText calls nextChecked before publishing any buffered text. The forbidden
+            // token throws before </body>, so no part of the body text reaches the caller.
+            Injection.AFTER_BODY_TEXT -> invalidTokens.take(2) // <message><body>
+            // </body> ends the text run. The reader returns one coalesced TEXT, then </body>.
+            Injection.AFTER_BODY -> invalidTokens.dropLast(1) // Everything before </message>
+        }
+        val complete = prefix.map { it.events() }
+        val expected = listOf(XMPP_STREAM_START) + complete.flatten() + partial
+        checker.checkMixedStream(xml, expected, complete, plans)
     }
 
     private enum class Rule(val route: InboundStanzaRoute) {

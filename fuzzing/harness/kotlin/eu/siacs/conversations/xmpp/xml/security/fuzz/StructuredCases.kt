@@ -625,6 +625,7 @@ internal fun structuredCases(checker: Checker, profile: Profile, env: Env): List
     if (profile === Profile.NORMAL) {
         cases.addAll(validXmppCases(checker))
         cases.addAll(StanzaGrammar.compatibilityCases(checker))
+        cases.addAll(StanzaGrammar.mixedStreamCases(checker))
     }
 
     return cases
