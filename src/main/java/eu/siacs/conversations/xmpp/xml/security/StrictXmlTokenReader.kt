@@ -242,13 +242,22 @@ class StrictXmlTokenReader internal constructor(
         }
 
         val elementName = parser.name
+        val elementPrefix = parser.prefix
+        val elementNamespace = parser.namespace
 
         // The platform parser accepts "a:b:c" (local name "b:c"), "a:" and "a:3x"; all violate
         // Namespaces in XML and would be ambiguous as prefixed names.
         requireNcName(elementName)
-        requireNcName(parser.prefix)
+        requireNcName(elementPrefix)
+
+        // Implicit bindings are not covered by the declaration checks above. Namespaces in
+        // XML reserves xmlns for namespace declarations; it must never name an element.
+        if (elementPrefix == "xmlns" || elementNamespace == XMLNS_NAMESPACE) {
+            reject(XmlStreamErrorCondition.NOT_WELL_FORMED)
+        }
+
         budget.addChars(elementName.length)
-        budget.addChars(parser.prefix?.length ?: 0)
+        budget.addChars(elementPrefix?.length ?: 0)
 
         val tag = Tag.start(elementName)
         val seen = if (parser.attributeCount > 1) {
@@ -288,7 +297,7 @@ class StrictXmlTokenReader internal constructor(
         }
 
         // The URI string is shared with its declaration, which was charged above.
-        parser.namespace?.let {
+        elementNamespace?.let {
             requireLegalText(it)
             tag.setAttribute("xmlns", it)
         }

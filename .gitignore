@@ -34,3 +34,17 @@ signing.properties
 Crash_*.java
 /fuzzing/findings-*/
 /fuzzing/corpus-run-*/
+
+# Private fuzzing artifacts
+.codegraph/
+/fuzzing/reports/
+/fuzzing/private/
+/fuzzing/findings/
+/fuzzing/corpus-run/
+/fuzzing/**/*.log
+crash-*
+timeout-*
+oom-*
+leak-*
+slow-unit-*
+hs_err_pid*.log

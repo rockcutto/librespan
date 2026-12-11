@@ -53,6 +53,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+      # Gradle reports a skipped test as a pass; the security suite may neither skip nor shrink.
+      - name: Verify the XML security tests ran and none was skipped
+        run: python3 .github/scripts/verify-security-test-reports.py build/test-results
+
   instrumentation:
     name: Android device tests (API ${{ matrix.api-level }})
     runs-on: ubuntu-latest

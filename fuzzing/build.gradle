@@ -67,11 +67,24 @@ tasks.register('writeFuzzClasspath') {
     }
 }
 
-// Replays saved inputs once through the fuzz drivers. Not a fuzzing run.
+// Replays the public fixtures once through the fuzz drivers. Not a fuzzing run. The directory
+// must match corpus/PUBLIC_FIXTURES.sha256 exactly.
 tasks.register('replayCorpus', JavaExec) {
     dependsOn 'classes'
     classpath = sourceSets.main.runtimeClasspath
     mainClass = 'eu.siacs.conversations.xmpp.xml.security.fuzz.CorpusReplay'
     systemProperty 'replay.mutations', (project.findProperty('mutations') ?: '300')
-    args file('corpus').absolutePath
+    systemProperty 'replay.publicCorpus', file('corpus').absolutePath
+}
+
+// Replays the private regression corpus, which lives outside the repository:
+//   LIBRESPAN_PRIVATE_SECURITY_CORPUS=/path ./gradlew -p fuzzing replayPrivate
+// or -PprivateCorpus=/path. Fails when the directory is missing, empty or inside the repository.
+tasks.register('replayPrivate', JavaExec) {
+    dependsOn 'classes'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'eu.siacs.conversations.xmpp.xml.security.fuzz.PrivateReplay'
+    systemProperty 'replay.repoRoot', rootDir.parentFile.absolutePath
+    def corpus = project.findProperty('privateCorpus') ?: System.getenv('LIBRESPAN_PRIVATE_SECURITY_CORPUS')
+    if (corpus != null) args corpus.toString()
 }

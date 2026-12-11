@@ -138,6 +138,18 @@ android {
         unitTests.includeAndroidResources = true
         unitTests.all {
             systemProperty "robolectric.dependency.repo.url", "https://repo.maven.apache.org/maven2"
+
+            // Private security regressions replay reproducers kept outside the repository. They
+            // are a separate suite: excluded from every public run, and the only thing run with
+            // -PprivateSecurityTests (see PrivateSecurityRegressionTest).
+            if (project.hasProperty('privateSecurityTests')) {
+                filter.includeTestsMatching '*PrivateSecurityRegressionTest'
+                // The corpus comes from the environment, which Gradle does not track: without
+                // this a repeated run would be reported UP-TO-DATE instead of replaying it.
+                outputs.upToDateWhen { false }
+            } else {
+                filter.excludeTestsMatching '*PrivateSecurityRegressionTest'
+            }
         }
     }
 

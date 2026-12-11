@@ -113,6 +113,73 @@ internal fun structuredCases(checker: Checker, profile: Profile, env: Env): List
         s.expectEverywhere("namespaces", xml, Expect.ACCEPT)
     }
 
+    // Namespace declaration validation also needs a check on the element's resolved name.
+    val reservedElementCases = listOf(
+        "root" to "<xmlns:blocked><tail/></xmlns:blocked>",
+        "root-with-default" to "<xmlns:blocked xmlns='u'><tail/></xmlns:blocked>",
+        "stanza" to "<s><xmlns:blocked/><tail/></s>",
+        "nested" to "<s><m><xmlns:blocked/><tail/></m></s>",
+        "after-valid-stanza" to "<s><m/><xmlns:blocked/><tail/></s>"
+    )
+    for ((name, xml) in reservedElementCases) {
+        case("xmlns-element-rejected/$name") {
+            val data = utf8(xml)
+            for (plan in listOf(ChunkPlan.WHOLE) + ChunkPlan.STANDARD) {
+                for (feed in listOf(ByteFeed(data, plan), CharFeed(xml, plan))) {
+                    val outcome = checker.parseChecked(feed)
+                    if (!matches(Expect.NOT_WELL_FORMED, outcome)) {
+                        fail("${env.parserName}/$name/${feed.description}: expected not-well-formed, got $outcome")
+                    }
+                    if (outcome.events.any {
+                            it.kind == EventKind.START && (it.name == "blocked" || it.name == "tail")
+                        }) {
+                        fail("${env.parserName}/$name/${feed.description}: published the invalid element or its tail")
+                    }
+                    if (name == "after-valid-stanza" && deliveredStanzas(outcome.events).size != 1) {
+                        fail("${env.parserName}/${feed.description}: lost the preceding valid stanza")
+                    }
+                }
+            }
+            // Includes the fatal-error latch and fragmentation checks; no invariant is skipped.
+            checker.checkInput(data)
+        }
+    }
+
+    case("xml-like-prefixes-remain-valid") {
+        // Only the exact reserved prefix is forbidden on elements, not every prefix starting xml.
+        s.expectEverywhere(
+            "xml-like-prefixes",
+            "<s xmlns:xmlish='u' xmlns:XML='v'><xmlish:m XML:k='v'/></s>",
+            Expect.ACCEPT
+        )
+        s.expectEverywhere(
+            "mixed-case-prefix",
+            "<s xmlns:Xmlns='u'><Xmlns:m/></s>",
+            Expect.ACCEPT
+        )
+    }
+
+    // The reserved XML namespace must keep its xml: prefix when tokens are serialized.
+    // These shared cases run against both standalone kxml2 and the Android platform parser.
+    val xmlNamespaceCases = listOf(
+        "root" to "<xml:r><m/><xml:m/><m/></xml:r>",
+        "inherited-default" to
+            "<r xmlns='urn:a'><xml:m><a/><b xmlns=''/><c/></xml:m><d/></r>",
+        "default-on-xml-root" to
+            "<xml:r xmlns='urn:a'><m/><n xmlns=''/><o/></xml:r>",
+        "nested-same-local-name" to
+            "<r xmlns='urn:a'><xml:m><m><xml:m/></m></xml:m><m/></r>",
+        "attributes" to
+            "<r xmlns:p='urn:p'><xml:m xml:lang='en' xml:space='preserve' p:k='v'/></r>",
+        "empty-default-scope" to
+            "<r xmlns='urn:a'><xml:m><a xmlns=''><xml:b><c/></xml:b></a><d/></xml:m><e/></r>"
+    )
+    for ((name, xml) in xmlNamespaceCases) {
+        case("xml-namespace-roundtrip/$name") {
+            s.expectEverywhere("xml-namespace/$name", xml, Expect.ACCEPT)
+        }
+    }
+
     // --- Encoding --------------------------------------------------------------------------
 
     case("malformed-utf8-at-every-offset") {

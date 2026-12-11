@@ -8,21 +8,25 @@ package eu.siacs.conversations.xmpp.xml.security.fuzz
  * Tokens carry local element names, the resolved namespace of each element as an `xmlns`
  * attribute and attribute names in `prefix:local` form. The serializer re-declares a namespace
  * only where it changes and binds every attribute prefix to a placeholder URI; the placeholder
- * is not part of the token list, so the round trip is exact.
+ * is not part of the token list, so the round trip is exact. Elements in the reserved XML
+ * namespace use the implicit xml: prefix, which does not change the default namespace.
  */
 internal fun serialize(events: List<XmlEvent>): String {
     val out = StringBuilder()
     val namespaces = ArrayList<String?>()
+    val elementPrefixes = ArrayList<String>()
 
     for (event in events) {
         when (event.kind) {
             EventKind.START -> {
                 val parent = namespaces.lastOrNull()
                 val own = event.attributes["xmlns"]
+                val xmlElement = own == "http://www.w3.org/XML/1998/namespace"
+                val elementPrefix = if (xmlElement) "xml:" else ""
 
-                out.append('<').append(event.name)
+                out.append('<').append(elementPrefix).append(event.name)
 
-                if (own != null && own != parent) {
+                if (!xmlElement && own != null && own != parent) {
                     out.append(" xmlns=\"").append(escapeAttribute(own)).append('"')
                 }
 
@@ -47,11 +51,14 @@ internal fun serialize(events: List<XmlEvent>): String {
                 }
 
                 out.append('>')
-                namespaces.add(own ?: parent)
+                // The resolved element namespace is not necessarily a default declaration.
+                namespaces.add(if (xmlElement) parent else own ?: parent)
+                elementPrefixes.add(elementPrefix)
             }
 
             EventKind.END -> {
-                out.append("</").append(event.name).append('>')
+                val elementPrefix = elementPrefixes.removeAt(elementPrefixes.size - 1)
+                out.append("</").append(elementPrefix).append(event.name).append('>')
                 if (namespaces.isNotEmpty()) namespaces.removeAt(namespaces.size - 1)
             }
 

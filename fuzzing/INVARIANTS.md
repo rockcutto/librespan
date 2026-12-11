@@ -63,7 +63,7 @@ disagreement between fragmentations is accept versus `resource-constraint`.
 
 ## Commands
 
-Deterministic (not fuzzing): `sh ./gradlew -p fuzzing replayCorpus [-Pmutations=N]`.
+Deterministic (not fuzzing): `sh ./gradlew -p fuzzing replayCorpus [-Pmutations=N]` (public fixtures only; see below).
 Android parser: `sh ./gradlew :testConversationsFreeDebugUnitTest --tests '*ChunkedInvariantsTest*'`.
 
 Dictionary: `fuzzing/dict/xmpp-xml.dict` (every entry is at most 64 bytes, the libFuzzer word limit; a longer
@@ -84,7 +84,7 @@ the parsers do not implement either.
 different steps, so a malformed document is rejected at a different point (restricted-xml after 4 tokens
 versus unsupported-encoding after 0). The determinism check I1 then fails and the finding does not
 reproduce on a quiet heap (Jazzer finding 33eac80e9bad1124, seed
-`corpus/chunked/regression_finding_002_parser_buffer_size`). Runs made before this change used the
+the private reproducer `regression_finding_002_parser_buffer_size`; its public form is `ReadAheadCase`). Runs made before this change used the
 unpinned parser, so their coverage depended on heap state and should be repeated.
 
 **Why 8192.** It is the buffer of the parser production uses. Verified from AOSP source and by
@@ -122,9 +122,64 @@ the three chunked targets and `CorpusReplay`) construct only `FixedBufferKXmlPar
 **Remaining risk.** Both the kxml2 `srcBuf` and the Android `buffer` are private fields reached by
 reflection. A parser update that renames them breaks the fuzz build loudly. On the Android side the two
 tests that need the field (`invariantsHoldWithVariedAndroidBufferSizes`,
-`jazzerFinding002ReproducerHoldsForEveryAndroidParserBuffer`) **fail**, not skip, when `buffer` is missing,
+`readAheadMovesTheRejectionPointButNeverTheOutcomeClass`) **fail**, not skip, when `buffer` is missing,
 is not a `char[]`, or no longer starts at `PLATFORM_PARSER_BUFFER_CHARS` (8192); the failure message says
 to re-check AOSP `KXmlParser` and this file. `invariantsHoldWithDefaultAndroidBuffer`, the structured
 cases and the mutation run use no reflection, so the Android parser is checked even when the hook breaks.
 The harness `FragmentingInputStream.available()` is pinned to 0 (`FragmentationTest`), because
 `StreamDecoder` reads ahead when it is not.
+
+## Public and private tests
+
+**Public** (what CI runs, reproducible from a clean checkout): the standard test suite under `src/test`, excluding `PrivateSecurityRegressionTest`, the shared
+harness, and the fixtures listed in `fuzzing/corpus/PUBLIC_FIXTURES.sha256` (`corpus/xml`,
+`corpus/chunked`, 31 files at the time of writing). The manifest is exact: `PublicFixtureManifestTest`,
+`FuzzCorpusReplayTest`, `ChunkedInvariantsTest` and `replayCorpus` fail if a file is missing, differs, or
+is present but not listed, so a private reproducer dropped into the public corpus is a red build, not a
+test that passes on one machine only. To change the set, change the files and the manifest together
+(`cd fuzzing/corpus && sha256sum -c PUBLIC_FIXTURES.sha256` checks it). Public failures print full
+diagnostics; nothing in the public tests redacts output, because nothing private is read.
+
+**Private** (reproducers of security findings, never committed): a directory outside the repository,
+for example `~/fuzz-results/librespan-xml/private-regressions`, with
+
+    xml/       raw documents (Jazzer artifacts of the Normal and Tiny targets)
+    chunked/   [plan length][plan bytes][xml] files (artifacts of the chunked targets)
+
+Replay it on the standalone parser and on the Android parser:
+
+    export LIBRESPAN_PRIVATE_SECURITY_CORPUS=~/fuzz-results/librespan-xml/private-regressions
+    sh ./gradlew -p fuzzing replayPrivate
+    sh ./gradlew :testConversationsFreeDebugUnitTest -PprivateSecurityTests
+
+Both fail, they never skip, when the variable is unset, the directory is missing, empty, laid out wrongly
+or inside the repository. `PrivateSecurityRegressionTest` is excluded from every normal run by
+build.gradle and is the only class run with `-PprivateSecurityTests` (the task is never up to date,
+because the corpus is read from the environment). Save new Jazzer artifacts there, not under `fuzzing/`;
+the `.gitignore` entries for `findings-*`, `corpus-run-*` and `Crash_*.java` are only a safety net.
+
+**No silent skips.** Gradle reports `@Ignore` and `Assume` as success, so CI runs
+`.github/scripts/verify-security-test-reports.py` after the JVM tests: every test class in
+`eu.siacs.conversations.xmpp.xml.security` and `eu.siacs.conversations.xml`, plus
+`XmppReconnectLifecycleTest`, must have run, with no failure and no skipped test; a fixed list of key
+classes must be present; the private suite must not appear in a public run.
+Reports for both Debug and Release are mandatory.
+This check does not guarantee detection of every deleted test method.
+
+**Public equivalents of private reproducers.** `ReadAheadCase` (the read-ahead property of Jazzer finding
+33eac80e9bad1124) and the structured cases `xmlns-element-rejected/*` and `xml-namespace-roundtrip/*`
+cover the defect classes of the private reproducers. They are not the same inputs; full equivalence of their regression coverage has not been established.
+
+## Security disclosure policy
+
+LibreSpan maintains an open security architecture and follows
+responsible vulnerability disclosure.
+
+- Security architecture, invariants, general regression tests
+  and fuzzing infrastructure are public.
+- Newly discovered vulnerabilities and original reproducer inputs
+  remain private until remediation and disclosure review.
+- Public regression fixtures require review before publication.
+- Public CI retains standard diagnostics and failure reporting.
+- CodeQL and other security checks remain enabled.
+- Private testing must not weaken public test coverage.

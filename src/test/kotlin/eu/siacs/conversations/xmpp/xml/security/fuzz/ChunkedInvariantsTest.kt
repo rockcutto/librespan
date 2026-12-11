@@ -28,51 +28,15 @@ class ChunkedInvariantsTest {
     private fun env(profile: Profile) =
         Env("android", { Xml.newPullParser() }, profile)
 
-    /**
-     * The platform parser reads through a char buffer that starts at 8192 (AOSP libcore
-     * `KXmlParser.buffer`). Shrinking it changes how far the parser reads ahead, the dimension that
-     * made kxml2 2.3.0 non-deterministic. This reaches a private platform field by reflection, and
-     * a missing field is a failure, never a skip: if it cannot be found, the claim that
-     * `FixedBufferKXmlParser` mirrors production is no longer backed by a test.
-     */
-    private fun androidBufferField(): java.lang.reflect.Field {
-        val field = try {
-            Class.forName("com.android.org.kxml2.io.KXmlParser").getDeclaredField("buffer")
-                .apply { isAccessible = true }
-        } catch (e: ReflectiveOperationException) {
-            throw AssertionError(
-                "KXmlParser.buffer not found - the Android parser changed its internal layout. " +
-                    "FixedBufferKXmlParser (8192) on the JVM may no longer reflect production " +
-                    "read-ahead. Re-check libcore KXmlParser and update fuzzing/INVARIANTS.md.",
-                e
-            )
-        }
+    private fun androidEnv(profile: Profile, bufferSize: Int? = null) =
+        AndroidParserEnvs.env(profile, bufferSize)
 
-        assertEquals("KXmlParser.buffer changed type", CharArray::class.java, field.type)
-        val initial = (field.get(Xml.newPullParser()) as CharArray).size
-        assertEquals(
-            "KXmlParser default buffer is no longer ${PLATFORM_PARSER_BUFFER_CHARS}; " +
-                "PLATFORM_PARSER_BUFFER_CHARS and INVARIANTS.md must follow",
-            PLATFORM_PARSER_BUFFER_CHARS,
-            initial
-        )
-        return field
-    }
-
-    private fun androidEnv(profile: Profile, bufferSize: Int? = null): Env {
-        val field = if (bufferSize != null) androidBufferField() else null
-
-        return Env("android/buf${bufferSize ?: "default"}", {
-            Xml.newPullParser().also { parser ->
-                if (field != null) field.set(parser, CharArray(bufferSize!!))
-            }
-        }, profile)
-    }
-
+    /** The public fixtures of [directory], exactly as listed in the manifest. */
     private fun corpus(directory: String): List<File> {
-        val files = File("fuzzing/corpus/$directory").listFiles()
-        assertTrue("corpus $directory missing", files != null && files.isNotEmpty())
-        return files!!.sortedBy { it.name }
+        val files = PublicFixtures.verify(File("fuzzing/corpus"))
+            .filter { it.parentFile.name == directory }
+        assertTrue("no public fixtures in $directory", files.isNotEmpty())
+        return files.sortedBy { it.name }
     }
 
     /** Collects every failure so one defect does not hide the others. */
@@ -199,18 +163,15 @@ class ChunkedInvariantsTest {
     }
 
     @Test
-    fun jazzerFinding002ReproducerHoldsForEveryAndroidParserBuffer() {
-        // Heap-dependent kxml2 buffer: rejected as restricted-xml after 4 events with 128 chars,
-        // as unsupported-encoding after 0 events with 8192. Both are fatal rejections.
-        val input = ChunkedInput.decode(
-            File("fuzzing/corpus/chunked/regression_finding_002_parser_buffer_size").readBytes()
-        )
-
-        for (profile in listOf(Profile.NORMAL, Profile.COUNTING)) {
-            val reference = Checker(androidEnv(profile))
-            for (size in listOf(16, 128, 8192)) {
-                reference.checkAgainst(input.xml, androidEnv(profile, size))
-            }
+    fun readAheadMovesTheRejectionPointButNeverTheOutcomeClass() {
+        // Self-contained form of Jazzer finding 33eac80e9bad1124 (see ReadAheadCase): restricted-xml
+        // after several tokens with a small read buffer, unsupported-encoding after none with the
+        // default one. Both are fatal rejections and must be accepted as a pair.
+        for (size in listOf(16, 128)) {
+            ReadAheadCase.check(
+                reference = androidEnv(Profile.NORMAL),
+                small = androidEnv(Profile.NORMAL, size)
+            )
         }
     }
 }

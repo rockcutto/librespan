@@ -7,6 +7,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import eu.siacs.conversations.xmpp.xml.security.fuzz.PublicFixtures
 import java.io.File
 import java.io.InputStreamReader
 
@@ -37,10 +38,13 @@ class FuzzCorpusReplayTest {
 
     @Test
     fun everySeedHasTheDocumentedOutcome() {
-        val seeds = File("fuzzing/corpus/xml").listFiles()
-        assertTrue("corpus directory missing", seeds != null && seeds.size >= 20)
+        // The fixtures are exactly the ones in the public manifest, so a clean checkout replays
+        // the same inputs as any developer machine.
+        val seeds = PublicFixtures.verify(File("fuzzing/corpus"))
+            .filter { it.parentFile.name == "xml" }
+        assertTrue("no public xml fixtures", seeds.isNotEmpty())
 
-        for (seed in seeds!!.sortedBy { it.name }) {
+        for (seed in seeds.sortedBy { it.name }) {
             val reader = StrictXmlTokenReader(Xml.newPullParser())
             reader.setInput(InputStreamReader(seed.inputStream(), Charsets.UTF_8))
 
