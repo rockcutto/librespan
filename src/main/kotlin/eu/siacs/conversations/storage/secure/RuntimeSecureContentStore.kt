@@ -186,6 +186,36 @@ class RuntimeSecureContentStore private constructor(
             .map { SecureContentObject(it.metadata) }
     }
 
+    /** A synchronous gallery page reuses metadata keys only for this operation. */
+    fun beginAttachmentPage(accountUuid: String): AttachmentRead {
+        val epoch = ensureCryptoReady()
+        requireRegisteredAccount(accountUuid)
+        return AttachmentRead(accountUuid, epoch)
+    }
+
+    inner class AttachmentRead internal constructor(
+        private val account: String,
+        private val epoch: Long?,
+    ) : AutoCloseable {
+        private val scope = metadataStore.beginReadScope(account)
+
+        fun checkCurrent() {
+            if (!keyMaterialStore.isCryptoEpochValid(epoch) || !isRegisteredAccount(account)) {
+                throw AccountProtectedSecureContentMetadataStore.SnapshotRevoked()
+            }
+        }
+
+        fun byMessage(messageUuid: String): List<SecureContentObject> {
+            require(messageUuid.isNotBlank())
+            checkCurrent()
+            val matches = scope.byMessage(messageUuid).map { SecureContentObject(it.metadata) }
+            checkCurrent()
+            return matches
+        }
+
+        override fun close() = scope.close()
+    }
+
     override fun findByAccount(accountUuid: String): List<SecureContentObject> {
         try {
             ensureCryptoReady()
@@ -194,7 +224,11 @@ class RuntimeSecureContentStore private constructor(
         }
         require(accountUuid.isNotBlank()) { "accountUuid must not be blank" }
         if (!isRegisteredAccount(accountUuid)) return emptyList()
-        return metadataStore.findByAccount(accountUuid).map { SecureContentObject(it.metadata) }
+        return try {
+            metadataStore.findByAccount(accountUuid).map { SecureContentObject(it.metadata) }
+        } catch (_: AccountProtectedSecureContentMetadataStore.SnapshotRevoked) {
+            emptyList()
+        }
     }
 
     override fun committedStorageSizeBytes(accountUuid: String): Long? {
@@ -206,8 +240,13 @@ class RuntimeSecureContentStore private constructor(
         require(accountUuid.isNotBlank()) { "accountUuid must not be blank" }
         if (!isRegisteredAccount(accountUuid)) return null
 
+        val records = try {
+            metadataStore.findByAccount(accountUuid)
+        } catch (_: AccountProtectedSecureContentMetadataStore.SnapshotRevoked) {
+            return null
+        }
         var total = 0L
-        for (record in metadataStore.findByAccount(accountUuid)) {
+        for (record in records) {
             if (record.metadata.state != SecureContentState.COMMITTED) continue
             val locator = record.storageLocator ?: continue
             val size = blobStore.committedSize(blobStore.reference(locator)) ?: continue

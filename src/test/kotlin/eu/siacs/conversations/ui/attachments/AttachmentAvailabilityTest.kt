@@ -36,7 +36,10 @@ class AttachmentAvailabilityTest {
             assertEquals(this@AttachmentAvailabilityTest.account, account)
             assertEquals(chat, jid)
             cursors.add(beforeTimeSent to beforeMessageUuid)
-            return rows.dropWhile { beforeMessageUuid != null && it.timeSent >= beforeTimeSent }
+            return rows.dropWhile {
+                beforeMessageUuid != null && (it.timeSent > beforeTimeSent ||
+                    (it.timeSent == beforeTimeSent && it.messageUuid >= beforeMessageUuid))
+            }
                 .take(limit)
         }
     }
@@ -102,6 +105,42 @@ class AttachmentAvailabilityTest {
         assertNull(repository { emptyList() }
             .getAttachmentAvailability(account, chat) { lookups.isEmpty() })
         assertEquals(1, lookups.size)
+    }
+
+    @Test
+    fun galleryContinuesAfterUuidTieAndDoesNotEnumerateAccount() {
+        val ids = List(3) { UUID.randomUUID().toString() }.sortedDescending()
+        ids.forEach { rows.add(AttachmentMessageRecord(it, "chat", null, null, Message.TYPE_FILE, 42L)) }
+        val repo = repository { listOf(media(it)) }
+        val first = repo.loadPage(account, chat, AttachmentEntry.Category.MEDIA, null, 2)
+        assertEquals(ids.take(2), first.entries.map { it.messageUuid })
+        assertEquals(ids.take(2), lookups)
+        val second = repo.loadPage(account, chat, AttachmentEntry.Category.MEDIA, first.nextCursor, 2)
+        assertEquals(ids.drop(2), second.entries.map { it.messageUuid })
+        assertEquals(ids, lookups)
+        assertEquals(42L to ids[1], cursors.last())
+        assertEquals(false, second.hasMore)
+    }
+
+    @Test
+    fun unavailablePageDoesNotAdvancePastUnreadableMetadata() {
+        val first = addRow()
+        val second = addRow()
+        val third = addRow()
+        val anchor = AttachmentPage.Cursor(rows.first().timeSent, first)
+        var fail = true
+        val repo = repository {
+            if (it == third && fail) throw IOException()
+            listOf(media(it))
+        }
+        val failed = repo.loadPage(account, chat, AttachmentEntry.Category.MEDIA, anchor, 2)
+        assertEquals(true, failed.unavailable)
+        assertEquals(anchor, failed.nextCursor)
+        assertEquals(0, failed.entries.size)
+        fail = false
+        val retry = repo.loadPage(account, chat, AttachmentEntry.Category.MEDIA, anchor, 2)
+        assertEquals(listOf(second, third), retry.entries.map { it.messageUuid })
+        assertEquals(cursors.first(), cursors.last())
     }
 
     private fun addRow(): String = UUID.randomUUID().toString().also {

@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -49,12 +50,49 @@ class SecureMessageSearchIndexCodecTest {
     }
 
     @Test
-    fun oneCharacterPrefixPreservesLegacyPrefixSearch() {
+    fun oneAndTwoCharacterPrefixesAreExcluded() {
         val terms = codec.indexTerms("account-a", "alpha")
-        val prefix = codec.prefixQueryTerm("account-a", "a")
+        assertNull(codec.prefixQueryTerm("account-a", "a"))
+        assertNull(codec.prefixQueryTerm("account-a", "al"))
+        assertTrue(codec.prefixQueryTerms("account-a", "a").isEmpty())
+        assertTrue(codec.prefixQueryTerms("account-a", "al").isEmpty())
+        assertNotNull(codec.prefixQueryTerm("account-a", "alp"))
+        assertTrue(terms.contains(codec.prefixQueryTerm("account-a", "alp")))
+    }
 
-        assertNotNull(prefix)
-        assertTrue(terms.contains(prefix))
+    @Test
+    fun indexEmitsOnlyThreePlusCharacterPrefixes() {
+        val terms = codec.indexTerms("account-a", "hello")
+        // 1 coverage marker + 1 exact token + 2 prefixes ("hel", "hell").
+        assertEquals(4, terms.size)
+        assertTrue(terms.contains(codec.exactQueryTerm("account-a", "hello")))
+        assertTrue(terms.contains(codec.prefixQueryTerm("account-a", "hel")))
+        assertTrue(terms.contains(codec.prefixQueryTerm("account-a", "hell")))
+        assertNull(codec.prefixQueryTerm("account-a", "h"))
+        assertNull(codec.prefixQueryTerm("account-a", "he"))
+    }
+
+    @Test
+    fun shortQueryTermsAreEmptyWithoutThrowing() {
+        assertEquals(0, codec.prefixQueryTerms("account-a", "a").size)
+        assertEquals(0, codec.prefixQueryTerms("account-a", "ab").size)
+        assertEquals(1, codec.prefixQueryTerms("account-a", "abc").size)
+    }
+
+    @Test
+    fun shortExactTokensRemainIndexed() {
+        val terms = codec.indexTerms("account-a", "a and b")
+        assertTrue(terms.contains(codec.exactQueryTerm("account-a", "a")))
+        assertTrue(terms.contains(codec.exactQueryTerm("account-a", "b")))
+    }
+
+    @Test
+    fun cyrillicThreeCharacterPrefixIsIndexedAndQueryable() {
+        val terms = codec.indexTerms("account-a", "привет")
+        val query = codec.prefixQueryTerm("account-a", "при")
+        assertNotNull(query)
+        assertTrue(terms.contains(query))
+        assertNull(codec.prefixQueryTerm("account-a", "пр"))
     }
 
     @Test

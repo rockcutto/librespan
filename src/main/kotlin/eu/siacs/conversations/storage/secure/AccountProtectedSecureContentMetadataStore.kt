@@ -44,7 +44,22 @@ internal class AccountProtectedSecureContentMetadataStore(
     private val messageRelationIndex = SecureContentMessageRelationIndex()
     private var fullSnapshotLoaded = false
     private var cacheGeneration = 0L
-    private var committedRevision = 0L
+    internal class SnapshotRevoked : IOException("Secure metadata snapshot was revoked")
+
+    // Guarded by this store's monitor. Only durable publications are tracked.
+    // A scan retains at most the last change per identity, including deletions.
+    private class Scan {
+        val changes = LinkedHashMap<Pair<String, String>, SecureContentMetadataRecord?>()
+    }
+
+    private val scans = HashSet<Scan>()
+
+    private fun notePublication(record: SecureContentMetadataRecord, deleted: Boolean = false) {
+        if (scans.isEmpty()) return
+        val identity = record.accountUuid to record.contentId
+        for (scan in scans) scan.changes[identity] = if (deleted) null else record
+    }
+
     // Every editor ultimately writes the same Android preference file. Keep the write and any
     // rollback ordered so another editor cannot commit the failed editor's in-memory values.
     // Readers never take this lock.
@@ -103,7 +118,6 @@ internal class AccountProtectedSecureContentMetadataStore(
             } finally {
                 synchronized(this) {
                     if (durable) {
-                        committedRevision++
                         if (generation == cacheGeneration) publish() else resetAuthenticatedState()
                     }
                     if (durable || restored) {
@@ -134,39 +148,51 @@ internal class AccountProtectedSecureContentMetadataStore(
     @Synchronized
     internal fun resetAuthenticatedState() {
         cacheGeneration++
+        scans.forEach { it.changes.clear() }
+        scans.clear()
         authenticatedCache.rebuild(emptyList())
         messageRelationIndex.rebuild(emptyList())
         fullSnapshotLoaded = false
     }
 
     internal fun reloadAuthenticatedSnapshot() {
-        val (version, entries) = synchronized(this) {
-            (cacheGeneration to committedRevision) to stableEntries()
-        }
-        val scanStarted = System.nanoTime()
-        val records = readAllAuthenticatedRecords(entries)
-        SecureColdStartPerfTrace.stage(
-            "store_metadata_scan",
-            System.nanoTime() - scanStarted,
-        )
-        SecureColdStartPerfTrace.increment("store_metadata_records", records.size.toLong())
-        synchronized(this) {
-            if (version != (cacheGeneration to committedRevision)) {
-                throw IOException("Secure content metadata changed during enumeration")
-            }
-            authenticatedCache.rebuild(records)
-            val indexStarted = System.nanoTime()
-            messageRelationIndex.rebuild(records)
-            SecureColdStartPerfTrace.stage(
-                "store_message_index_rebuild",
-                System.nanoTime() - indexStarted,
-            )
-            fullSnapshotLoaded = true
-        }
+        withFullSnapshot(force = true) { Unit }
     }
 
-    private fun ensureFullSnapshotLoaded() {
-        if (!synchronized(this) { fullSnapshotLoaded }) reloadAuthenticatedSnapshot()
+    private fun <T> withFullSnapshot(force: Boolean = false, read: () -> T): T {
+        val scan = Scan()
+        val entries = synchronized(this) {
+            if (!force && fullSnapshotLoaded) return read()
+            stableEntries().also { scans.add(scan) }
+        }
+        try {
+            // Decrypt outside both the publication monitor and the writer lock.
+            val scanStarted = System.nanoTime()
+            val records = readAllAuthenticatedRecords(entries)
+            SecureColdStartPerfTrace.stage("store_metadata_scan", System.nanoTime() - scanStarted)
+            SecureColdStartPerfTrace.increment("store_metadata_records", records.size.toLong())
+            val indexDuration: Long
+            val result = synchronized(this) {
+                // resetAuthenticatedState detaches all scans of the previous epoch.
+                if (!scans.remove(scan)) throw SnapshotRevoked()
+                authenticatedCache.rebuild(records)
+                for ((identity, current) in scan.changes) {
+                    if (current == null) authenticatedCache.remove(identity.first, identity.second)
+                    else authenticatedCache.put(current)
+                }
+                val indexStarted = System.nanoTime()
+                messageRelationIndex.rebuild(
+                    if (scan.changes.isEmpty()) records else authenticatedCache.allRecords(),
+                )
+                indexDuration = System.nanoTime() - indexStarted
+                fullSnapshotLoaded = true
+                read()
+            }
+            SecureColdStartPerfTrace.stage("store_message_index_rebuild", indexDuration)
+            return result
+        } finally {
+            synchronized(this) { scans.remove(scan) }
+        }
     }
 
     override fun create(
@@ -189,6 +215,7 @@ internal class AccountProtectedSecureContentMetadataStore(
             } != false) { "Secure media relation index is unreadable" }
             check(commit(editor, changedKeys(record.accountUuid, record.contentId, record.messageUuid)) {
                 authenticatedCache.put(record)
+                notePublication(record)
                 messageRelationIndex.add(record)
             }) { "Unable to persist secure content metadata" }
             record
@@ -244,9 +271,11 @@ internal class AccountProtectedSecureContentMetadataStore(
         accountUuid: String,
         contentId: String,
         readScope: SecureContentMetadataAeadReadScope,
+        expectedGeneration: Long? = null,
     ): SecureContentMetadataRecord? {
         val key = recordKey(accountUuid, contentId)
         val before = synchronized(this) {
+            if (expectedGeneration != null && expectedGeneration != cacheGeneration) throw SnapshotRevoked()
             authenticatedCache.find(accountUuid, contentId)?.let { return it }
             snapshot(key)
         }
@@ -268,12 +297,37 @@ internal class AccountProtectedSecureContentMetadataStore(
     ) : AutoCloseable {
         private var closed = false
         private var reads = 0
+        private val generation = synchronized(this@AccountProtectedSecureContentMetadataStore) {
+            cacheGeneration
+        }
 
         fun find(contentId: String): SecureContentMetadataRecord? =
             synchronized(this@MetadataReadScope) {
                 check(!closed) { "Secure metadata read scope is closed" }
                 reads++
                 findInternal(accountUuid, contentId, readScope)
+            }
+
+        fun byMessage(messageUuid: String): List<SecureContentMetadataRecord> =
+            synchronized(this@MetadataReadScope) {
+                check(!closed) { "Secure metadata read scope is closed" }
+                // Until the service's one-time migration completes, a missing relation
+                // is inconclusive. Reuse the authenticated snapshot for legacy stores.
+                val legacy = synchronized(this@AccountProtectedSecureContentMetadataStore) {
+                    if (generation != cacheGeneration) throw SnapshotRevoked()
+                    (stableValue(RELATION_INDEX_VERSION_KEY) as Int) < RELATION_INDEX_VERSION
+                }
+                if (legacy) {
+                    return@synchronized withFullSnapshot {
+                        if (generation != cacheGeneration) throw SnapshotRevoked()
+                        messageRelationIndex.contentIds(accountUuid, messageUuid).map { id ->
+                            authenticatedCache.find(accountUuid, id)
+                                ?.takeIf { it.messageUuid == messageUuid }
+                                ?: throw IOException("Secure media relation metadata is unreadable")
+                        }
+                    }
+                }
+                findRelated(accountUuid, messageUuid, readScope, generation)
             }
 
         override fun close() {
@@ -300,6 +354,20 @@ internal class AccountProtectedSecureContentMetadataStore(
         accountUuid: String,
         messageUuid: String,
     ): List<SecureContentMetadataRecord> {
+        val readScope = SecureContentMetadataAeadReadScope(::aeadForRead)
+        return try {
+            findRelated(accountUuid, messageUuid, readScope)
+        } finally {
+            SecureColdStartPerfTrace.increment("store_relation_aead_resolves", readScope.resolveCount.toLong())
+        }
+    }
+
+    private fun findRelated(
+        accountUuid: String,
+        messageUuid: String,
+        readScope: SecureContentMetadataAeadReadScope,
+        expectedGeneration: Long? = null,
+    ): List<SecureContentMetadataRecord> {
         val contentIds = synchronized(this) {
             val persistedCandidates =
                 readRelationCandidates(accountUuid, messageUuid)
@@ -312,18 +380,13 @@ internal class AccountProtectedSecureContentMetadataStore(
         }
         if (contentIds.isEmpty()) return emptyList()
 
-        val readScope = SecureContentMetadataAeadReadScope(::aeadForRead)
         return try {
             contentIds.map { contentId ->
-                findInternal(accountUuid, contentId, readScope)
+                findInternal(accountUuid, contentId, readScope, expectedGeneration)
                     ?.takeIf { it.messageUuid == messageUuid }
                     ?: throw IOException("Secure media relation metadata is unreadable")
             }
         } finally {
-            SecureColdStartPerfTrace.increment(
-                "store_relation_aead_resolves",
-                readScope.resolveCount.toLong(),
-            )
             SecureColdStartPerfTrace.increment(
                 "store_relation_candidates",
                 contentIds.size.toLong(),
@@ -331,13 +394,8 @@ internal class AccountProtectedSecureContentMetadataStore(
         }
     }
 
-    override fun findByAccount(accountUuid: String): List<SecureContentMetadataRecord> {
-        ensureFullSnapshotLoaded()
-        return synchronized(this) {
-            check(fullSnapshotLoaded) { "Secure metadata snapshot was revoked" }
-            authenticatedCache.findByAccount(accountUuid)
-        }
-    }
+    override fun findByAccount(accountUuid: String): List<SecureContentMetadataRecord> =
+        withFullSnapshot { authenticatedCache.findByAccount(accountUuid) }
 
     override fun updateState(
         accountUuid: String,
@@ -380,6 +438,7 @@ internal class AccountProtectedSecureContentMetadataStore(
                 if (before != snapshot(key)) return false
                 commit(editor, changedKeys(accountUuid, contentId)) {
                     authenticatedCache.put(updated)
+                    notePublication(updated)
                 }
             }
         } catch (_: Exception) {
@@ -400,6 +459,7 @@ internal class AccountProtectedSecureContentMetadataStore(
             commit(editor, changedKeys(accountUuid, contentId, existing.messageUuid)) {
                 authenticatedCache.remove(accountUuid, contentId)
                 messageRelationIndex.remove(existing)
+                notePublication(existing, deleted = true)
             }
         }
     }
@@ -485,13 +545,8 @@ internal class AccountProtectedSecureContentMetadataStore(
      * Explicit full enumeration only. Normal startup/recovery and exact content reads must not call
      * this method because its cost grows with the entire Secure Content store.
      */
-    internal fun allRecords(): List<SecureContentMetadataRecord> {
-        ensureFullSnapshotLoaded()
-        return synchronized(this) {
-            check(fullSnapshotLoaded) { "Secure metadata snapshot was revoked" }
-            authenticatedCache.allRecords()
-        }
-    }
+    internal fun allRecords(): List<SecureContentMetadataRecord> =
+        withFullSnapshot { authenticatedCache.allRecords() }
 
     private fun readAllAuthenticatedRecords(
         entries: Map<String, *>,

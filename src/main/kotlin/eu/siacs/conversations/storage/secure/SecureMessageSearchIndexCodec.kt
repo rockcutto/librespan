@@ -112,7 +112,7 @@ class SecureMessageSearchIndexCodec(
 
     /** Digests every normalized token in a user term using prefix semantics. */
     fun prefixQueryTerms(accountUuid: String, userTerm: String): Set<String> =
-        queryTokens(userTerm).mapTo(linkedSetOf()) { normalized ->
+        queryTokens(userTerm).mapNotNullTo(linkedSetOf()) { normalized ->
             prefixQueryToken(accountUuid, normalized)
         }
 
@@ -128,9 +128,9 @@ class SecureMessageSearchIndexCodec(
         return prefixQueryToken(accountUuid, normalized)
     }
 
-    private fun prefixQueryToken(accountUuid: String, normalized: String): String {
+    private fun prefixQueryToken(accountUuid: String, normalized: String): String? {
         val codePointCount = normalized.codePointCount(0, normalized.length)
-        require(codePointCount >= MIN_PREFIX_CODE_POINTS)
+        if (codePointCount < MIN_PREFIX_CODE_POINTS) return null
         val anchorLength = PREFIX_CODE_POINT_LENGTHS.last { it <= codePointCount }
         return digest(
             accountUuid,
@@ -187,8 +187,8 @@ class SecureMessageSearchIndexCodec(
         private const val EXACT_DOMAIN = "exact"
         private const val PREFIX_DOMAIN = "prefix"
         private const val SHA256_BYTES = 32
-        private const val MIN_PREFIX_CODE_POINTS = 1
-        private val PREFIX_CODE_POINT_LENGTHS = intArrayOf(1, 2, 3, 4, 6, 8, 12, 16)
+        private const val MIN_PREFIX_CODE_POINTS = 3
+        private val PREFIX_CODE_POINT_LENGTHS = intArrayOf(3, 4, 6, 8, 12, 16)
         private val TOKEN_PATTERN = Regex("[\\p{L}\\p{N}]+")
     }
 }

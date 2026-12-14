@@ -8,11 +8,7 @@ import com.google.common.base.Strings;
 
 import java.io.File;
 import java.util.ArrayList;
-import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
@@ -21,6 +17,7 @@ import eu.siacs.conversations.Config;
 import eu.siacs.conversations.persistance.AttachmentMessageRecord;
 import eu.siacs.conversations.persistance.DatabaseBackend;
 import eu.siacs.conversations.persistance.FileBackend;
+import eu.siacs.conversations.storage.secure.RuntimeSecureContentStore;
 import eu.siacs.conversations.storage.secure.SecureContentObject;
 import eu.siacs.conversations.storage.secure.SecureContentStore;
 import eu.siacs.conversations.storage.secure.SecureMessageMediaCoordinator;
@@ -67,8 +64,29 @@ public final class AttachmentBrowserRepository {
             throw new IllegalArgumentException("attachment page limit must be positive");
         }
 
-        final SecureContentStore store = storeProvider.get();
-        final SecureIndex secureIndex = buildSecureIndex(accountUuid, store);
+        final SecureContentStore store;
+        final RuntimeSecureContentStore.AttachmentRead scope;
+        try {
+            store = storeProvider.get();
+            scope = Config.SECURE_CONTENT_MEDIA_ROLLOUT && store instanceof RuntimeSecureContentStore runtime
+                    ? runtime.beginAttachmentPage(accountUuid) : null;
+        } catch (final Exception unavailable) {
+            return AttachmentPage.unavailable(cursor);
+        }
+        try (scope) {
+            final AttachmentPage page = scanPage(accountUuid, jid, category, cursor, limit, store, scope);
+            if (scope != null) scope.checkCurrent();
+            return page;
+        } catch (final Exception unavailable) {
+            // Never commit a partial cursor or fall back to plaintext on a failed lookup.
+            return AttachmentPage.unavailable(cursor);
+        }
+    }
+
+    private AttachmentPage scanPage(final String accountUuid, final Jid jid,
+            final AttachmentEntry.Category category, @Nullable final AttachmentPage.Cursor cursor,
+            final int limit, final SecureContentStore store,
+            @Nullable final RuntimeSecureContentStore.AttachmentRead scope) {
         final ArrayList<AttachmentEntry> entries = new ArrayList<>(limit);
 
         AttachmentPage.Cursor scanCursor = cursor;
@@ -76,6 +94,7 @@ public final class AttachmentBrowserRepository {
         int batches = 0;
 
         while (entries.size() < limit && batches++ < MAX_RAW_BATCHES_PER_PAGE) {
+            if (scope != null) scope.checkCurrent();
             final List<AttachmentMessageRecord> records =
                     databaseBackend.getAttachmentMessageRecords(
                             accountUuid,
@@ -92,7 +111,7 @@ public final class AttachmentBrowserRepository {
             for (final AttachmentMessageRecord record : records) {
                 consumed++;
                 scanCursor = new AttachmentPage.Cursor(record.timeSent, record.messageUuid);
-                final AttachmentEntry entry = resolve(accountUuid, record, secureIndex, store);
+                final AttachmentEntry entry = resolve(accountUuid, record, scope, store);
                 if (entry != null && entry.category == category) {
                     entries.add(entry);
                     if (entries.size() >= limit) {
@@ -150,21 +169,8 @@ public final class AttachmentBrowserRepository {
             if (!Config.SECURE_CONTENT_MEDIA_ROLLOUT) {
                 return findAvailableLegacyFile(accountUuid, record.relativeFilePath) != null;
             }
-            SecureContentObject match = null;
-            for (final SecureContentObject candidate :
-                    storeProvider.get().findByMessage(accountUuid, record.messageUuid)) {
-                if (!isSecureMediaObject(candidate)) {
-                    continue;
-                }
-                if (match != null
-                        || !candidate.isReaderVisible()
-                        || !accountUuid.equals(candidate.getAccountUuid())
-                        || !record.messageUuid.equals(candidate.getMessageUuid())) {
-                    return false;
-                }
-                match = candidate;
-            }
-            return match != null;
+            return uniqueMedia(accountUuid, record.messageUuid,
+                    storeProvider.get().findByMessage(accountUuid, record.messageUuid)) != null;
         } catch (final Exception unreadable) {
             // A failed lookup cannot confirm the presence or absence of this attachment.
             return null;
@@ -176,48 +182,31 @@ public final class AttachmentBrowserRepository {
                 && object.getMessageUuid() != null;
     }
 
-    private SecureIndex buildSecureIndex(final String accountUuid, final SecureContentStore store) {
-        final Map<String, SecureContentObject> byMessage = new HashMap<>();
-        final Set<String> blocked = new HashSet<>();
-        if (!Config.SECURE_CONTENT_MEDIA_ROLLOUT) {
-            return new SecureIndex(byMessage, blocked);
+    @Nullable
+    private static SecureContentObject uniqueMedia(final String account, final String message,
+            final List<SecureContentObject> candidates) {
+        SecureContentObject match = null;
+        for (final SecureContentObject candidate : candidates) {
+            if (!isSecureMediaObject(candidate)) continue;
+            if (match != null || !candidate.isReaderVisible()
+                    || !account.equals(candidate.getAccountUuid())
+                    || !message.equals(candidate.getMessageUuid())) return null;
+            match = candidate;
         }
-        try {
-            for (final SecureContentObject object : store.findByAccount(accountUuid)) {
-                if (!isSecureMediaObject(object)) {
-                    continue;
-                }
-                final String messageUuid = object.getMessageUuid();
-                if (!object.isReaderVisible()
-                        || blocked.contains(messageUuid)
-                        || byMessage.containsKey(messageUuid)) {
-                    byMessage.remove(messageUuid);
-                    blocked.add(messageUuid);
-                    continue;
-                }
-                byMessage.put(messageUuid, object);
-            }
-        } catch (final RuntimeException error) {
-            // Store enumeration failure must never authorize legacy fallback for messages that may
-            // already have secure media. Fail the page closed instead.
-            blocked.add("*");
-            byMessage.clear();
-        }
-        return new SecureIndex(byMessage, blocked);
+        return match;
     }
 
     @Nullable
     private AttachmentEntry resolve(
             final String accountUuid,
             final AttachmentMessageRecord record,
-            final SecureIndex secureIndex,
+            @Nullable final RuntimeSecureContentStore.AttachmentRead scope,
             final SecureContentStore store) {
-        if (secureIndex.blocked.contains("*") || secureIndex.blocked.contains(record.messageUuid)) {
-            return null;
-        }
-
+        final SecureContentObject secure = !Config.SECURE_CONTENT_MEDIA_ROLLOUT ? null
+                : uniqueMedia(accountUuid, record.messageUuid, scope == null
+                        ? store.findByMessage(accountUuid, record.messageUuid)
+                        : scope.byMessage(record.messageUuid));
         final FileParams params = parseFileParams(record.body);
-        final SecureContentObject secure = secureIndex.byMessage.get(record.messageUuid);
         if (secure != null) {
             final String storedMime = secure.getMetadata().getMimeType();
             final String storedName = secure.getMetadata().getFileName();
@@ -359,17 +348,5 @@ public final class AttachmentBrowserRepository {
         private int width;
         private int height;
         private int durationMillis;
-    }
-
-    private static final class SecureIndex {
-        private final Map<String, SecureContentObject> byMessage;
-        private final Set<String> blocked;
-
-        private SecureIndex(
-                final Map<String, SecureContentObject> byMessage,
-                final Set<String> blocked) {
-            this.byMessage = byMessage;
-            this.blocked = blocked;
-        }
     }
 }

@@ -38,6 +38,8 @@ import eu.siacs.conversations.entities.Contact;
 import eu.siacs.conversations.entities.DownloadableFile;
 import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.entities.Message;
+import eu.siacs.conversations.persistance.DatabaseBackend;
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.storage.secure.SecureContentStore;
 import eu.siacs.conversations.storage.secure.SecureContentTransferGateway;
@@ -76,6 +78,30 @@ public class MediaBrowserActivity extends XmppActivity {
     private boolean hasMore = true;
     private boolean loading;
     private int loadGeneration;
+    private boolean connected;
+    private boolean resumePage;
+    private boolean dirty;
+    private long presentation = -1;
+    private Account owner;
+    private DatabaseBackend observed;
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final DatabaseBackend.AttachmentChangeListener changes = (account, bare) ->
+            main.post(() -> {
+                if (isDestroyed() || accountUuid == null
+                        || (account != null && !account.equals(accountUuid))
+                        || (bare != null && !bare.equals(Jid.of(jid).asBareJid()))) return;
+                dirty = true;
+                // A completed relation migration can make previously missing rows visible.
+                if (connected && account == null && bare == null) resetAndLoad();
+            });
+    private final Runnable invalidated = () -> main.post(() -> {
+        if (isDestroyed()) return;
+        listAdapter.stopAudio();
+        resetAndLoad();
+    });
+    private final Runnable available = () -> main.post(() -> {
+        if (!isDestroyed() && connected && resumePage && !loading) loadNextPage();
+    });
 
     @Override
     protected void onCreate(final Bundle savedInstanceState) {
@@ -96,6 +122,8 @@ public class MediaBrowserActivity extends XmppActivity {
         mediaAdapter.setOnAttachmentLongClickListener(this::showMediaAttachmentActions);
         listAdapter = new AttachmentListAdapter(this);
         listAdapter.setOnAttachmentActionListener(this::showAttachmentActions);
+        SecureContentCryptoSessionRuntimeV1.addPresentationInvalidationListener(invalidated);
+        SecureContentCryptoSessionRuntimeV1.addPublicationAvailabilityListener(available);
 
         binding.tabs.addTab(binding.tabs.newTab().setText(R.string.attachments_media));
         binding.tabs.addTab(binding.tabs.newTab().setText(R.string.attachments_files));
@@ -112,7 +140,8 @@ public class MediaBrowserActivity extends XmppActivity {
 
                     @Override
                     public void onTabReselected(final TabLayout.Tab tab) {
-                        binding.media.scrollToPosition(0);
+                        if (resumePage) loadNextPage();
+                        else binding.media.scrollToPosition(0);
                     }
                 });
 
@@ -152,6 +181,10 @@ public class MediaBrowserActivity extends XmppActivity {
 
     @Override
     protected void onStop() {
+        connected = false;
+        loadGeneration++;
+        resumePage |= loading;
+        loading = false;
         if (listAdapter != null) {
             listAdapter.stopAudio();
         }
@@ -160,6 +193,12 @@ public class MediaBrowserActivity extends XmppActivity {
 
     @Override
     protected void onDestroy() {
+        connected = false;
+        loadGeneration++;
+        if (observed != null) observed.removeAttachmentChangeListener(changes);
+        SecureContentCryptoSessionRuntimeV1.removePresentationInvalidationListener(invalidated);
+        SecureContentCryptoSessionRuntimeV1.removePublicationAvailabilityListener(available);
+        main.removeCallbacksAndMessages(null);
         if (listAdapter != null) {
             listAdapter.release();
         }
@@ -169,14 +208,34 @@ public class MediaBrowserActivity extends XmppActivity {
     @Override
     protected void onBackendConnected() {
         final Intent intent = getIntent();
-        accountUuid = intent == null ? null : intent.getStringExtra("account");
-        jid = intent == null ? null : intent.getStringExtra("jid");
-        if (accountUuid == null || jid == null) {
+        final String account = intent == null ? null : intent.getStringExtra("account");
+        final String target = intent == null ? null : intent.getStringExtra("jid");
+        final Account current = account == null ? null : xmppConnectionService.findAccountByUuid(account);
+        if (current == null || target == null) {
             finish();
             return;
         }
+        connected = true;
+        final DatabaseBackend database = xmppConnectionService.databaseBackend;
+        if (owner == current && account.equals(accountUuid) && target.equals(jid)
+                && observed == database && !dirty && presentationCurrent()) {
+            if (resumePage) loadNextPage();
+            return;
+        }
+        if (observed != database) {
+            if (observed != null) observed.removeAttachmentChangeListener(changes);
+            observed = database;
+            observed.addAttachmentChangeListener(changes);
+        }
+        owner = current;
+        accountUuid = account;
+        jid = target;
         mediaAdapter.setAccountUuid(accountUuid);
         resetAndLoad();
+    }
+
+    private boolean presentationCurrent() {
+        return SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(presentation);
     }
 
     private void switchCategory(final AttachmentEntry.Category selected) {
@@ -188,7 +247,6 @@ public class MediaBrowserActivity extends XmppActivity {
             listAdapter.stopAudio();
         }
         category = selected;
-        loadGeneration++;
         configureCategoryUi();
         resetAndLoad();
     }
@@ -212,6 +270,11 @@ public class MediaBrowserActivity extends XmppActivity {
     }
 
     private void resetAndLoad() {
+        loadGeneration++;
+        dirty = false;
+        resumePage = true;
+        presentation = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+        binding.empty.setVisibility(View.GONE);
         cursor = null;
         hasMore = true;
         loading = false;
@@ -230,9 +293,11 @@ public class MediaBrowserActivity extends XmppActivity {
     }
 
     private void loadNextPage() {
-        if (loading || !hasMore || accountUuid == null || jid == null) {
+        if (!connected || !presentationCurrent() || loading || !hasMore
+                || accountUuid == null || jid == null || isFinishing() || isDestroyed()) {
             return;
         }
+        resumePage = false;
         loading = true;
         binding.loading.setVisibility(View.VISIBLE);
         final int generation = loadGeneration;
@@ -246,7 +311,8 @@ public class MediaBrowserActivity extends XmppActivity {
                 page ->
                         runOnUiThread(
                                 () -> {
-                                    if (generation != loadGeneration
+                                    if (!connected || !presentationCurrent()
+                                            || generation != loadGeneration
                                             || requestedCategory != category
                                             || isFinishing()
                                             || isDestroyed()) {
@@ -254,6 +320,22 @@ public class MediaBrowserActivity extends XmppActivity {
                                     }
                                     loading = false;
                                     binding.loading.setVisibility(View.GONE);
+                                    if (xmppConnectionService.findAccountByUuid(accountUuid) != owner) {
+                                        finish();
+                                        return;
+                                    }
+                                    if (page.unavailable) {
+                                        resumePage = true;
+                                        new MaterialAlertDialogBuilder(this)
+                                                .setMessage(R.string.error_io_exception)
+                                                .setPositiveButton(android.R.string.ok,
+                                                        (dialog, which) -> {
+                                                            if (generation == loadGeneration) loadNextPage();
+                                                        })
+                                                .setNegativeButton(android.R.string.cancel, null)
+                                                .show();
+                                        return;
+                                    }
                                     cursor = page.nextCursor;
                                     hasMore = page.hasMore;
                                     appendPage(page.entries);

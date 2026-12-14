@@ -10,11 +10,22 @@ public final class AttachmentPage {
     public final List<AttachmentEntry> entries;
     @Nullable public final Cursor nextCursor;
     public final boolean hasMore;
+    public final boolean unavailable;
+
+    static AttachmentPage unavailable(@Nullable final Cursor cursor) {
+        return new AttachmentPage(Collections.emptyList(), cursor, true, true);
+    }
 
     public AttachmentPage(
             final List<AttachmentEntry> entries,
             @Nullable final Cursor nextCursor,
             final boolean hasMore) {
+        this(entries, nextCursor, hasMore, false);
+    }
+
+    private AttachmentPage(final List<AttachmentEntry> entries, @Nullable final Cursor nextCursor,
+            final boolean hasMore, final boolean unavailable) {
+        this.unavailable = unavailable;
         this.entries = Collections.unmodifiableList(entries);
         this.nextCursor = nextCursor;
         this.hasMore = hasMore;
