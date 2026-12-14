@@ -237,6 +237,11 @@ public class XmppConnection implements Runnable {
             return pending.get() != 0;
         }
 
+        /** Number of queued (not yet running) SCS actions; diagnostics for the FIN gate. */
+        int queueDepth() {
+            return executor.getQueue().size();
+        }
+
         void execute(Runnable action) {
             pending.incrementAndGet();
             try {
@@ -1902,18 +1907,69 @@ public class XmppConnection implements Runnable {
         }
     }
 
-    /** Preserve FIN ordering for the registered MAM callback while letting the reader continue. */
-    public static void afterPendingScsWrites(Runnable fin) {
+    /**
+     * Preserve FIN ordering for the registered MAM callback while letting the reader continue.
+     *
+     * <p>The FIN only waits for its own page's mandatory durable work, signalled by
+     * {@code relevantWork}. When the page still has open results, the FIN registers on the page's
+     * barrier (via {@code deferFin}) and wakes as soon as the last result closes, instead of
+     * draining unrelated archive queries from the shared worker queue. Stream-management slot
+     * ordering is still enforced by {@link InboundSmSequence}, which advances only the contiguous
+     * handled prefix, so completing this FIN slot ahead of an unrelated lower slot cannot over-ack.
+     */
+    public static void afterPendingScsWrites(
+            Runnable fin,
+            java.util.function.BooleanSupplier relevantWork,
+            java.util.function.IntSupplier pendingCount,
+            java.util.function.Consumer<Runnable> deferFin) {
+        final long arrived = SystemClock.elapsedRealtime();
         final InboundIq iq = INBOUND_IQ.get();
-        if (iq == null || !iq.connection.scsInboundWorker.hasPending()) {
+        final boolean defer = shouldDeferFin(iq != null, relevantWork.getAsBoolean());
+        final int pending = pendingCount.getAsInt();
+        final int queueDepth = iq == null ? -1 : iq.connection.scsInboundWorker.queueDepth();
+        if (!defer) {
             fin.run();
+            ContentPersistenceDiagnostics.recordMamFinGate(SystemClock.elapsedRealtime() - arrived,
+                    false, pending, queueDepth, 0);
             return;
         }
         iq.deferred = true;
-        iq.connection.queueScsInbound(iq.slot, () -> {
-            fin.run();
-            iq.connection.markInboundMessageHandled();
-        }, () -> {});
+        iq.connection.deferFinUntilPageDrained(iq, fin, deferFin, arrived, pending, queueDepth);
+    }
+
+    /**
+     * The FIN is deferred only when an SM slot is held for it <em>and</em> its own page still has
+     * in-flight durable work. A page with no in-flight work processes its FIN immediately even if
+     * the shared worker is still draining other, unrelated archive queries.
+     */
+    static boolean shouldDeferFin(boolean registeredInboundIq, boolean relevantWorkInFlight) {
+        return registeredInboundIq && relevantWorkInFlight;
+    }
+
+    private void deferFinUntilPageDrained(
+            final InboundIq iq, final Runnable fin, final java.util.function.Consumer<Runnable> deferFin,
+            final long arrived, final int pending, final int queueDepth) {
+        final InboundWork work;
+        synchronized (this) {
+            work = ownsInboundMessage()
+                    ? new InboundWork(connectionAttemptGeneration, inboundSmEpoch, iq.slot) : null;
+        }
+        if (work == null) return; // connection superseded; the stale FIN owns nothing
+        deferFin.accept(() -> {
+            // Runs on the SCS worker thread that closes the page's last result. Re-bind the FIN's
+            // SM slot for the duration so markInboundMessageHandled completes the correct slot.
+            inboundWork.set(work);
+            try {
+                if (ownsInboundWork(work)) {
+                    fin.run();
+                    markInboundMessageHandled();
+                }
+            } finally {
+                inboundWork.remove();
+                ContentPersistenceDiagnostics.recordMamFinGate(SystemClock.elapsedRealtime() - arrived,
+                        true, pending, queueDepth, 0);
+            }
+        });
     }
 
     private void queueScsInbound(int slot, Runnable action, Runnable release) {

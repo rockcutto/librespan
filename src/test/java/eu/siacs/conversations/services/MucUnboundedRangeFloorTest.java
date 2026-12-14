@@ -161,4 +161,23 @@ public class MucUnboundedRangeFloorTest {
         }
         assertFalse(MessageArchiveService.isIdentityRejection(null));
     }
+
+    @Test
+    public void persistenceFailuresAreDistinctFromIdentityRejections() {
+        for (var reason : new MamDiagnostics.Reason[]{MamDiagnostics.Reason.SQL_WRITE_FAILED,
+                MamDiagnostics.Reason.SQL_INSERT_REJECTED, MamDiagnostics.Reason.SCS_UNAVAILABLE,
+                MamDiagnostics.Reason.SCS_STORE_UNRESOLVED, MamDiagnostics.Reason.OMEMO_PERSISTENCE,
+                MamDiagnostics.Reason.MODERATION_NOT_DURABLE, MamDiagnostics.Reason.RETRACTION_WRITE,
+                MamDiagnostics.Reason.EDIT_NOT_DURABLE}) {
+            assertTrue(reason.name(), MessageArchiveService.isPersistenceFailure(reason));
+            assertFalse(reason.name(), MessageArchiveService.isIdentityRejection(reason));
+        }
+        for (var reason : new MamDiagnostics.Reason[]{MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY,
+                MamDiagnostics.Reason.MUC_ID_MULTIPLE_CLIENT_MATCHES, MamDiagnostics.Reason.MUC_ID_ROOM_CONFLICT,
+                MamDiagnostics.Reason.GAP_IDENTITY_CONFLICT, MamDiagnostics.Reason.CHECKPOINT,
+                MamDiagnostics.Reason.BOUNDARY, MamDiagnostics.Reason.CURSOR_REJECTED}) {
+            assertFalse(reason.name(), MessageArchiveService.isPersistenceFailure(reason));
+        }
+        assertFalse(MessageArchiveService.isPersistenceFailure(null));
+    }
 }

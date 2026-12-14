@@ -1934,6 +1934,12 @@
     <string name="muc_users_banned">Заблокированные</string>
     <string name="muc_history_syncing">Загрузка истории…</string>
     <string name="muc_history_incomplete">История неполная</string>
+    <plurals name="muc_history_retry_waiting_edits">
+        <item quantity="one">Повторить восстановление (%d правка ждёт оригинала)</item>
+        <item quantity="few">Повторить восстановление (%d правки ждут оригиналов)</item>
+        <item quantity="many">Повторить восстановление (%d правок ждут оригиналов)</item>
+        <item quantity="other">Повторить восстановление (%d правки ждут оригиналов)</item>
+    </plurals>
     <string name="muc_deferred_history">Загрузить пропущенную историю</string>
     <string name="muc_deferred_history_before">До %1$s</string>
     <string name="muc_deferred_history_between">%1$s — %2$s</string>

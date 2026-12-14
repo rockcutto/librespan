@@ -21,6 +21,145 @@ import org.robolectric.shadows.ShadowSystemClock;
 @Config(manifest = Config.NONE, sdk = 34)
 public class MucReconnectGapRecoveryTest {
     @Test
+    public void gapLookupCapFallsBackToContentRecovery() throws Exception {
+        final var h = capGapLookup();
+        assertFalse(h.service.rows.containsKey("archive-11"));
+        assertFalse(h.query(4).isGapCursorLookup());
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(4).getPagingOrder());
+        assertEquals(h.floorTime + 10_000, h.query(4).getStart());
+        assertNull(h.cursor(4, "after"));
+        assertEquals(0, h.f.room.mucArchiveSegmentCount());
+
+        h.parser.accept(h.live(13, h.floorTime + 13_000));
+        final var resident = h.service.rows.get("archive-13");
+        final int before = h.service.writes;
+        h.result(4, 11); // Seen during lookup, now imported through ordinary MAM.
+        h.result(4, 13); // Already received live.
+        h.finishMessages(4, false, 11, 13);
+        assertEquals("archive-13", h.cursor(5, "after"));
+        assertSame(resident, h.service.rows.get("archive-13"));
+        assertEquals(before + 1, h.service.writes);
+        assertNotNull(h.f.room.getMucReconnectGap());
+
+        h.result(5, 20);
+        h.result(5, 30);
+        h.finishMessages(5, true, 20, 30);
+        assertNull(h.f.room.getMucReconnectGap());
+        assertTrue(h.service.rows.containsKey("archive-20"));
+        assertTrue(h.service.rows.containsKey("archive-30"));
+        assertFalse(h.f.room.hasMucArchiveProof(MAM, 0));
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("event=GAP_CONTENT_RECOVERY trigger=CAP gap_lookup_attempts=1"));
+            assertTrue(MamDiagnostics.recoveryReport().contains("event=GAP_STOP reason=GAP_DEGRADED_COVERAGE covered=false"));
+        }
+    }
+
+    @Test
+    public void gapLookupRetryUsesPersistedAttemptCount() throws Exception {
+        final var h = capGapLookup();
+        final var before = MamTestHarness.restore(h.service.saved, h.f.account)
+                .getMucReconnectGap().gapContentRecovery(MAM, 0);
+        assertEquals(1, before.gapLookupAttempts());
+        assertTrue(before.lastGapCapAt() > 0);
+
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.archiveTimeOffset = null;
+        reopened.join();
+        assertEquals(1, reopened.service.mamRequests.size());
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, reopened.query(0).getPagingOrder());
+        assertNull(reopened.cursor(0, "after"));
+        assertEquals(before.floor(), reopened.query(0).getStart());
+        reopened.result(0, 11);
+        reopened.finishMessages(0, false, 11, 11);
+        assertEquals(before, reopened.f.room.getMucReconnectGap().gapContentRecovery(MAM, 0));
+
+        final var again = new MamTestHarness(reopened.service.saved, reopened.f.account, reopened.service.rows);
+        again.join(); // A trusted clock on restart does not invalidate the forward checkpoint.
+        assertEquals(before, again.f.room.getMucReconnectGap().gapContentRecovery(MAM, 0));
+        assertEquals("archive-11", again.cursor(0, "after"));
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, again.query(0).getPagingOrder());
+        again.result(0, 12);
+        again.finish(0, true, "wrong-boundary", "archive-12");
+        assertNotNull(again.f.room.getMucReconnectGap());
+        assertEquals("archive-11", again.f.room.getMucReconnectGap()
+                .progress(before.floor(), MAM, true).after());
+    }
+
+    @Test
+    public void gapContentRecoveryUsesNewerAnchorAfterClear() throws Exception {
+        final var h = capGapLookup(true);
+        assertEquals(h.floorTime + 10_000, h.query(4).getStart());
+        assertEquals(h.query(4).getStart(), h.f.room.getMucReconnectGap().gapContentRecovery(MAM, 0).floor());
+    }
+
+    private static MamTestHarness capGapLookup() throws Exception {
+        return capGapLookup(false);
+    }
+
+    private static MamTestHarness capGapLookup(boolean historyClear) throws Exception {
+        return capGapLookup(historyClear, 0);
+    }
+
+    @Test
+    public void gapWindowHonorsPolicyAndRejectsFutureOrMissingAnchors() {
+        final long now = 1_800_000_000_000L;
+        final long limit = now - Duration.ofDays(7).toMillis();
+        assertEquals(limit, MessageArchiveService.gapContentFloor(0, now + 1, now, 0));
+        assertEquals(limit, MessageArchiveService.gapContentFloor(0, 0, now, 1));
+        assertEquals(now - 1, MessageArchiveService.gapContentFloor(now - 1, now - 2, now, 0));
+        assertEquals(now - 3, MessageArchiveService.gapContentFloor(0, 1, now, now - 3));
+    }
+
+    @Test
+    public void oldGapIsBoundedAfterCapAndRestartWithoutRetention() throws Exception {
+        final long age = Duration.ofDays(7).toMillis();
+        final long before = System.currentTimeMillis();
+        final var h = capGapLookup(false, Duration.ofDays(7 * 365).toMillis());
+        assertTrue(h.query(4).getStart() >= before - age);
+        assertTrue(h.query(4).getStart() <= System.currentTimeMillis() - age);
+        final var marker = h.f.room.getMucReconnectGap();
+        // Simulate an older client which persisted a seven-year fallback.
+        assertTrue(h.f.room.persistMucGapContentRecovery(marker, MAM, 0,
+                new eu.siacs.conversations.entities.Conversation.MucGapContentRecovery(
+                        1, before, marker.anchor().getTimestamp()), h.service::writeMucRecoveryAnchorRow));
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.archiveTimeOffset = null;
+        reopened.join();
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, reopened.query(0).getPagingOrder());
+        assertTrue(reopened.query(0).getStart() >= before - age);
+        reopened.result(0, 11);
+        reopened.finishMessages(0, true, 11, 11);
+        assertNull(reopened.f.room.getMucReconnectGap());
+        assertTrue(reopened.service.rows.containsKey("archive-11"));
+        assertFalse(reopened.f.room.hasMucArchiveProof(MAM, 0));
+    }
+
+    private static MamTestHarness capGapLookup(boolean historyClear, long anchorAge) throws Exception {
+        final var h = new MamTestHarness();
+        h.service.archiveTimeOffset = null;
+        if (historyClear) h.f.room.setLastClearHistory(h.floorTime + 5_000, null);
+        final var anchor = new Message(h.f.room, "anchor", Message.ENCRYPTION_NONE);
+        anchor.setCounterpart(eu.siacs.conversations.xmpp.Jid.of("room@conference.example/peer"));
+        anchor.setTime(h.floorTime + 10_000 - anchorAge);
+        anchor.setServerMsgId("archive-10");
+        anchor.setRoomStanzaId("archive-10");
+        h.service.rows.put("archive-10", anchor);
+        assertTrue(h.f.room.persistMucReconnectGap(h.f.room.getMucRecoveryState(),
+                new MamReference(anchor.getTimeSent(), "archive-10", MAM), h.service::writeMucRecoveryAnchorRow));
+        h.join();
+        assertEquals("archive-10", h.cursor(0, "after"));
+        h.service.mamCallbacks.get(0).accept(MamTestHarness.itemNotFound());
+        h.drain();
+        final int[] ids = {30, 20, 11};
+        for (int i = 0; i < ids.length; ++i) {
+            assertTrue(h.query(i + 1).isGapCursorLookup());
+            h.result(i + 1, ids[i]);
+            h.finishMessages(i + 1, false, ids[i], ids[i]);
+        }
+        return h;
+    }
+
+    @Test
     public void rejectedGapCursorCanBeProvenAgainWithoutServerUtc() throws Exception {
         final var h = new MamTestHarness();
         h.service.archiveTimeOffset = null;
@@ -281,7 +420,7 @@ public class MucReconnectGapRecoveryTest {
     }
 
     @Test
-    public void rejectedGapCursorLeavesBothMarkersAndLetsTheOlderPassRun() throws Exception {
+    public void rejectedGapCursorRecoversContentBeforeResumingTheOlderRange() throws Exception {
         final var h = new MamTestHarness();
         h.join();
         h.result(0, 1);
@@ -295,8 +434,16 @@ public class MucReconnectGapRecoveryTest {
         assertEquals(MessageArchiveService.PagingOrder.REVERSE, h.query(3).getPagingOrder());
         gapEvidence(h, 3, "archive-10");
         h.finish(3, true, "archive-10", "archive-10");
-        assertEquals("archive-1", h.cursor(4, "after"));
+        assertNull(h.cursor(4, "after"));
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, h.query(4).getPagingOrder());
         assertEquals("archive-10", h.f.room.getMucReconnectGap().anchor().getReference());
+        assertOldCursor(h);
+
+        h.result(4, 11);
+        h.finishMessages(4, true, 11, 11);
+        assertTrue(h.service.rows.containsKey("archive-11"));
+        assertNull(h.f.room.getMucReconnectGap());
+        assertEquals("archive-1", h.cursor(5, "after"));
         assertOldCursor(h);
     }
 
@@ -385,10 +532,12 @@ public class MucReconnectGapRecoveryTest {
         gapEvidence(restarted, 0, "translated-10");
         restarted.finish(0, true, "archive-10", "translated-10");
 
-        assertEquals("archive-1", restarted.cursor(1, "after"));
-        final var rejected = restarted.f.room.getMucReconnectGap().progress(System.currentTimeMillis(), MAM);
-        assertEquals("translated-10", rejected.after());
-        assertTrue(rejected.rejectedAfter());
+        assertEquals(MessageArchiveService.PagingOrder.NORMAL, restarted.query(1).getPagingOrder());
+        assertNull(restarted.cursor(1, "after"));
+        final var marker = restarted.f.room.getMucReconnectGap();
+        assertTrue(marker.rejectedCursors(MAM).contains("translated-10"));
+        assertTrue(marker.rejectedCursors(MAM).contains("archive-10"));
+        assertEquals(0, marker.gapContentRecovery(MAM, 0).gapLookupAttempts());
         assertEquals(0, restarted.service.writes);
         assertOldCursor(restarted);
     }

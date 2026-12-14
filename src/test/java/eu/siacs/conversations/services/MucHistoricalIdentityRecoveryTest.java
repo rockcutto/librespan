@@ -5,6 +5,8 @@ import static org.junit.Assert.*;
 
 import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.parser.MessageParser;
+import eu.siacs.conversations.security.cryptolock.PublicationPrivacyTestSupport;
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.storage.secure.IncomingMucEditResult;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.xml.Namespace;
@@ -17,6 +19,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
 
 @RunWith(RobolectricTestRunner.class)
@@ -468,6 +471,140 @@ public class MucHistoricalIdentityRecoveryTest {
         } else {
             assertEquals("", MamDiagnostics.recoveryReport());
         }
+    }
+
+    @Test
+    public void oobMessageWithClientOnlyIdentityDoesNotStopRecovery() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = true;
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        final var stored = live(h, 10);
+        stored.setServerMsgId(null);
+        stored.setRoomStanzaId(null);
+        stored.setOccupantId("private-occupant-value");
+        final var replay = h.envelope(h.id(1), 11, h.floorTime + 11_000);
+        final var original = inner(replay);
+        original.setId("message-10");
+        original.setFrom(Jid.of("room@conference.example/renamed"));
+        original.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", "private-origin-value");
+        final var occupant = new OccupantId();
+        occupant.setAttribute("id", "private-occupant-value");
+        original.addExtension(occupant);
+        // A file/OOB result is MESSAGE_TYPE, not a hard identity rejection.
+        original.removeChild(original.findChild("body"));
+        original.addChild("x", Namespace.OOB).addChild("url").setContent("https://example.test/file.dat");
+        h.parser.accept(replay);
+        h.finishMessages(1, true, 11, 11);
+        assertNull(MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState());
+    }
+
+    @Test
+    public void repeatedOobArchiveUidIsDeduplicatedAfterReconnect() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = true;
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        final var stored = live(h, 10);
+        stored.setServerMsgId(null);
+        stored.setRoomStanzaId(null);
+        stored.setOccupantId("private-occupant-value");
+        // First OOB archive result is durably inserted, but the recovery stays open.
+        h.parser.accept(oobReplay(h, 1, 11));
+        h.finishMessages(1, false, 11, 11);
+        assertNotNull(h.service.rows.get("archive-11"));
+
+        // Reconnect and re-read the same archive UID: it must deduplicate, not insert again.
+        final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        reopened.service.advertiseOccupantId = true;
+        reopened.join();
+        final int rows = reopened.service.rows.size();
+        reopened.parser.accept(oobReplay(reopened, 0, 11));
+        reopened.finishMessages(0, true, 11, 11);
+        assertEquals(0, reopened.service.writes);
+        assertEquals(rows, reopened.service.rows.size());
+    }
+
+    private static im.conversations.android.xmpp.model.stanza.Message oobReplay(
+            MamTestHarness h, int page, int n) {
+        final var replay = h.envelope(h.id(page), n, h.floorTime + n * 1000L);
+        final var original = inner(replay);
+        original.setId("message-10");
+        original.setFrom(Jid.of("room@conference.example/renamed"));
+        original.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", "private-origin-value");
+        final var occupant = new OccupantId();
+        occupant.setAttribute("id", "private-occupant-value");
+        original.addExtension(occupant);
+        original.removeChild(original.findChild("body"));
+        original.addChild("x", Namespace.OOB).addChild("url").setContent("https://example.test/file.dat");
+        return replay;
+    }
+
+    @Test
+    public void ownReflectionWithWeakIdentityDoesNotStopRecovery() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = true;
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        final var selfNick = h.f.room.getMucOptions().getSelf().getFullJid();
+        final var stored = live(h, 10);
+        stored.setServerMsgId(null);
+        stored.setRoomStanzaId(null);
+        stored.setOccupantId("private-occupant-value");
+        stored.setCounterpart(selfNick);
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.service.correctionPayloads.put(stored.getUuid(), stored);
+        h.service.correctionBodies.put(stored.getUuid(), "synthetic 10");
+        stored.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+        // Own reflection (MESSAGE_TYPE) with a client-only weak identity must not reject the page.
+        final var replay = h.envelope(h.id(1), 11, h.floorTime + 10_000);
+        final var original = inner(replay);
+        original.setId("message-10");
+        original.setFrom(selfNick);
+        original.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", "private-origin-value");
+        final var occupant = new OccupantId();
+        occupant.setAttribute("id", "private-occupant-value");
+        original.addExtension(occupant);
+        h.parser.accept(replay);
+        h.finishMessages(1, true, 11, 11);
+        assertNull(MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState());
+    }
+
+    @Test
+    public void weakIdentityTextWithLocationPayloadIsLogicalDuplicate() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = true;
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        final var stored = live(h, 10);
+        stored.setServerMsgId(null);
+        stored.setRoomStanzaId(null);
+        stored.setOccupantId("private-occupant-value");
+        stored.setType(Message.TYPE_TEXT);
+        stored.setBody("geo:37.0,-122.0");
+        // Model the resident as SCS-protected so its stored content can be verified.
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.service.correctionPayloads.put(stored.getUuid(), stored);
+        h.service.correctionBodies.put(stored.getUuid(), "geo:37.0,-122.0");
+        stored.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+        // Same sender, content and timestamp, but a client-only (weak) identity.
+        final var replay = h.envelope(h.id(1), 11, h.floorTime + 10_000);
+        final var original = inner(replay);
+        original.setId("message-10");
+        original.setFrom(Jid.of("room@conference.example/peer"));
+        original.findChild("body").setContent("geo:37.0,-122.0");
+        original.addChild("origin-id", Namespace.STANZA_IDS).setAttribute("id", "private-origin-value");
+        final var occupant = new OccupantId();
+        occupant.setAttribute("id", "private-occupant-value");
+        original.addExtension(occupant);
+        h.parser.accept(replay);
+        h.finishMessages(1, true, 11, 11);
+        assertNull(MamTestHarness.restore(h.service.saved, h.f.account).getMucRecoveryState());
+        assertNull("the weak duplicate must not be stored", h.service.rows.get("archive-11"));
     }
 
     @Test
@@ -1001,9 +1138,1112 @@ public class MucHistoricalIdentityRecoveryTest {
         }
     }
 
+    @Test
+    public void latePersistedOriginalRetriesFromThePreviouslyCommittedCursor() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        assertEquals(0, h.service.protectedEditCalls);
+
+        h.parser.accept(archivedEditOriginal(h, 1));
+        final var target = h.service.rows.get("archive-10");
+        assertNotNull(target);
+        final int writes = h.service.writes;
+
+        h.finishMessages(1, true, 11, 10);
+        assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+        assertFalse(target.edited());
+
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.parser.accept(archivedCorrection(h, 2, 11));
+        h.parser.accept(archivedEditOriginal(h, 2));
+        h.finishMessages(2, true, 11, 10);
+        assertEquals(1, h.service.protectedEditCalls);
+        assertEquals(writes, h.service.writes);
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void lateConfirmationOfStoredOrderPermitsOneRetryWithoutClearingTheCursor() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final var target = live(h, 10);
+        target.setOccupantId("correction-occupant");
+        target.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+        assertTrue(target.recordIncomingCorrection("message-11", null, 0, "room/archive-11"));
+        h.service.incomingEditOutcome = IncomingMucEditResult.STORED_ORDER_UNKNOWN;
+        h.parser.accept(archivedCorrection(h, 1, 12));
+
+        // The harness substitutes publication. Simulate the durable metadata update made by a later result.
+        assertEquals(IncomingMucEditResult.METADATA_CONFIRMED, target.prepareIncomingCorrection(
+                "message-11", "archive-11", h.floorTime + 11_000, "room/archive-11", true));
+        h.service.incomingEditOutcome = IncomingMucEditResult.METADATA_CONFIRMED;
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, true, 12, 11);
+        assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+
+        // Even if the retried page still cannot apply the revision, it owns no second correction retry.
+        final int scheduled = h.service.mamRecoveryTasks.size();
+        h.service.incomingEditOutcome = IncomingMucEditResult.STORED_ORDER_UNKNOWN;
+        h.parser.accept(archivedCorrection(h, 2, 12));
+        h.finishMessages(2, true, 12, 12);
+        assertEquals(scheduled, h.service.mamRecoveryTasks.size());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+    }
+
+    @Test
+    public void noCorrectionRetryWithoutTheDependencyOrWithAnUnstableFin() throws Exception {
+        for (boolean storedTarget : new boolean[]{false, true}) {
+            final var h = correctionRecoveryWithCheckpoint();
+            h.parser.accept(archivedCorrection(h, 1, 11));
+            if (storedTarget) live(h, 10);
+            final int scheduled = h.service.mamRecoveryTasks.size();
+            if (storedTarget) {
+                h.finishUnstable(1, "archive-11", "archive-11");
+            } else {
+                h.finishMessages(1, true, 11, 11);
+            }
+            assertEquals(scheduled, h.service.mamRecoveryTasks.size());
+            assertEquals(2, h.service.mamRequests.size());
+            assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+        }
+    }
+
+    @Test
+    public void readyCorrectionDoesNotRetryAPageWithAnUnrelatedWriteFailure() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.parser.accept(archivedEditOriginal(h, 1));
+        assertNotNull(h.service.rows.get("archive-10"));
+        h.service.failureAt = h.service.calls + 1;
+        h.result(1, 12);
+        assertEquals(1, h.service.failures);
+
+        final int scheduled = h.service.mamRecoveryTasks.size();
+        h.finishMessages(1, true, 11, 12);
+        assertEquals(scheduled, h.service.mamRecoveryTasks.size());
+        assertEquals(2, h.service.mamRequests.size());
+        assertPreviousCorrectionCheckpoint(h);
+    }
+
+    @Test
+    public void twoLateOriginalsWithTheSameClientIdKeepTheCorrectionBlocked() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.parser.accept(archivedEditOriginal(h, 1));
+        final var sameAuthor = reusedClientId(h, 1, 9);
+        inner(sameAuthor).getExtension(OccupantId.class).setAttribute("id", "correction-occupant");
+        h.parser.accept(sameAuthor);
+        final var first = h.service.rows.get("archive-10");
+        final var second = h.service.rows.get("archive-9");
+        assertNotNull(first);
+        assertNotNull(second);
+        assertNotEquals(first.getUuid(), second.getUuid());
+
+        final int scheduled = h.service.mamRecoveryTasks.size();
+        h.finishMessages(1, true, 11, 9);
+        assertEquals(scheduled, h.service.mamRecoveryTasks.size());
+        assertEquals(2, h.service.mamRequests.size());
+        assertPreviousCorrectionCheckpoint(h);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("event=EDIT_DEPENDENCY_AMBIGUOUS_TARGET"));
+        }
+    }
+
+    @Test
+    public void privacyChangeDuringDependencyReadPreventsCorrectionRetry() throws Exception {
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+        try {
+            final var h = correctionRecoveryWithCheckpoint();
+            h.parser.accept(archivedCorrection(h, 1, 11));
+            h.parser.accept(archivedEditOriginal(h, 1));
+            assertNotNull(h.service.rows.get("archive-10"));
+            final long originalGeneration = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+            final var read = new AtomicBoolean();
+            h.service.afterPersistedCheck = () -> {
+                read.set(true);
+                changePublicationGeneration();
+            };
+
+            final int scheduled = h.service.mamRecoveryTasks.size();
+            h.finishMessages(1, true, 11, 10);
+            assertTrue(read.get());
+            assertFalse(SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(originalGeneration));
+            assertEquals(scheduled, h.service.mamRecoveryTasks.size());
+            assertEquals(2, h.service.mamRequests.size());
+            assertPreviousCorrectionCheckpoint(h);
+        } finally {
+            PublicationPrivacyTestSupport.restoreIfSuspended();
+        }
+    }
+
+    @Test
+    public void privacyChangeAfterStagingDoesNotAdoptTheNewGeneration() throws Exception {
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+        try {
+            final var h = correctionRecoveryWithCheckpoint();
+            h.service.modelProtectedCorrectionPayloads = true;
+            final long generation = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+            final var sender = Jid.of("room@conference.example/peer");
+            final var edit = new Message(h.f.room, "correction", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+            edit.setCounterpart(sender);
+            edit.setOccupantId("correction-occupant");
+            final var identity = new MessageArchiveService.CorrectionReplayIdentity(sender, "message-10",
+                    h.floorTime + 11_000, "archive-11", edit.getOccupantId(), null);
+            h.service.afterCorrectionStaging = () -> changePublicationGeneration();
+            final var admission = h.query(1).awaitCorrectionDependency(
+                    "archive-11", identity, edit, null, null, () -> true);
+
+            assertFalse(SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation));
+            assertEquals(MessageArchiveService.CorrectionAdmission.NOT_DURABLE, admission);
+            final var persisted = h.service.pendingCorrections.get("archive-11");
+            assertNotNull(persisted);
+            assertTrue(h.service.correctionBodies.containsKey(persisted.payloadUuid()));
+            h.finish(1, true, null, null);
+            assertEquals(2, h.service.mamRequests.size());
+            assertPreviousCorrectionCheckpoint(h);
+        } finally {
+            PublicationPrivacyTestSupport.restoreIfSuspended();
+        }
+    }
+
+    @Test
+    public void correctionLookupCannotImportEvidenceAfterPrivacyChanges() throws Exception {
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+        try {
+            final var h = correctionRecoveryWithCheckpoint();
+            retryFromUiAfterBlockedCorrection(h, 11);
+            assertEquals("archive-11", h.cursor(3, "before"));
+            changePublicationGeneration();
+            h.parser.accept(archivedEditOriginal(h, 3));
+            h.finishMessages(3, true, 10, 10);
+
+            assertNull(h.service.rows.get("archive-10"));
+            assertEquals(4, h.service.mamRequests.size());
+            assertPreviousCorrectionCheckpoint(h);
+        } finally {
+            PublicationPrivacyTestSupport.restoreIfSuspended();
+        }
+    }
+
+    @Test
+    public void privacyChangeAfterCorrectionReplayFinPreventsCheckpointWrite() throws Exception {
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+        try {
+            final var h = correctionRecoveryWithCheckpoint();
+            receiveCorrectionBeforeItsOriginal(h, 1);
+            assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+            h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+            h.parser.accept(archivedCorrection(h, 2, 11));
+            assertEquals(1, h.service.protectedEditCalls);
+            h.service.holdRecoveryWrites = true;
+            h.finishMessages(2, true, 11, 11);
+            assertEquals(1, h.service.heldRecoveryWrites.size());
+
+            changePublicationGeneration();
+            h.service.heldRecoveryWrites.remove(0).run();
+            h.drain();
+            assertPreviousCorrectionCheckpoint(h);
+        } finally {
+            PublicationPrivacyTestSupport.restoreIfSuspended();
+        }
+    }
+
+    @Test
+    public void privacyChangeAndLateFinPreserveRecordedMissingCorrectionDiagnostic() throws Exception {
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+        try {
+            final var h = correctionRecoveryWithCheckpoint();
+            receiveCorrectionBeforeItsOriginal(h, 1);
+            assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+            h.result(2, 13);
+            assertNotNull(h.service.rows.get("archive-13"));
+
+            h.finishMessages(2, true, 13, 13);
+            changePublicationGeneration();
+            // A second FIN from the old generation cannot replace the already reported stop.
+            h.finishMessages(2, true, 13, 13);
+            assertPreviousCorrectionCheckpoint(h);
+            assertEquals(3, h.service.mamRequests.size());
+            if (eu.siacs.conversations.BuildConfig.DEBUG) {
+                final String report = MamDiagnostics.recoveryReport();
+                assertTrue(report, report.contains("event=STOP reason=EDIT_REPLAY_INCOMPLETE complete=false"));
+            }
+        } finally {
+            PublicationPrivacyTestSupport.restoreIfSuspended();
+        }
+    }
+
+    private static void changePublicationGeneration() {
+        SecureContentCryptoSessionRuntimeV1.suspendForPrivacy(RuntimeEnvironment.getApplication());
+        PublicationPrivacyTestSupport.restoreIfSuspended();
+    }
+
+    @Test
+    public void omittedCorrectionPreventsBothCursorAdvanceAndRecoveryCompletion() throws Exception {
+        for (boolean complete : new boolean[]{false, true}) {
+            final var h = correctionRecoveryWithCheckpoint();
+            receiveCorrectionBeforeItsOriginal(h, 1);
+            assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+
+            h.result(2, 13);
+            final var response = MamTestHarness.fin(complete, "archive-13", "archive-13");
+            response.findChild("fin", MAM).setAttribute("stable", "true");
+            h.service.mamCallbacks.get(2).accept(response);
+            h.drain();
+
+            assertEquals(0, h.service.protectedEditCalls);
+            assertEquals(3, h.service.mamRequests.size());
+            assertPreviousCorrectionCheckpoint(h);
+        }
+    }
+
+    @Test
+    public void persistedCorrectionUidBlocksAFreshFinAfterProcessRestart() throws Exception {
+        for (boolean complete : new boolean[]{false, true}) {
+            final var h = correctionRecoveryWithCheckpoint();
+            h.parser.accept(archivedCorrection(h, 1, 11));
+            h.finishMessages(1, false, 11, 11);
+            assertTrue(h.service.pendingCorrections.containsKey("archive-11"));
+            final var restarted = restoreCorrectionRecovery(h);
+            restarted.join();
+            assertEquals("archive-1", restarted.cursor(0, "after"));
+            restarted.result(0, 13);
+            restarted.finishMessages(0, complete, 13, 13);
+            assertPreviousCorrectionCheckpoint(restarted);
+            assertTrue(restarted.service.pendingCorrections.containsKey("archive-11"));
+            assertEquals(1, restarted.service.mamRequests.size());
+        }
+    }
+
+    @Test
+    public void unsupportedOutOfBandCorrectionRejectsThePageWithoutCreatingAnObligation() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final var correction = archivedCorrection(h, 1, 11);
+        final String url = "https://example.test/file.zip";
+        inner(correction).findChild("body").setContent(url);
+        final var oob = new im.conversations.android.xmpp.model.oob.OutOfBandData();
+        oob.addChild("url").setContent(url);
+        inner(correction).addExtension(oob);
+        h.parser.accept(correction);
+        h.finishMessages(1, true, 11, 11);
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertTrue(h.service.correctionPayloads.isEmpty());
+        assertPreviousCorrectionCheckpoint(h);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=EDIT_PAYLOAD_UNSUPPORTED"));
+        }
+    }
+
+    @Test
+    public void nicknameAloneCannotCreateADurableCorrectionObligation() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final var correction = archivedCorrection(h, 1, 11);
+        inner(correction).removeChild(inner(correction).getExtension(OccupantId.class));
+        h.parser.accept(correction);
+        h.finishMessages(1, true, 11, 11);
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertPreviousCorrectionCheckpoint(h);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=EDIT_AUTHOR_UNVERIFIED"));
+        }
+    }
+
+    @Test
+    public void archivedBareAuthorCanEstablishAnObligationWithoutOccupantId() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final var correction = archivedCorrection(h, 1, 11);
+        inner(correction).removeChild(inner(correction).getExtension(OccupantId.class));
+        inner(correction).addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
+                .setAttribute("jid", "author@example.test/device");
+        h.parser.accept(correction);
+        h.finishMessages(1, true, 11, 11);
+        final var obligation = h.service.pendingCorrections.get("archive-11");
+        assertNotNull(obligation);
+        assertEquals(Jid.of("author@example.test"), obligation.realSender());
+        assertNull(obligation.occupantId());
+        assertPreviousCorrectionCheckpoint(h);
+    }
+
+    @Test
+    public void verifiedReplayAppliesPlaintextCorrectionAfterTheStoreWasUnavailable() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, false, 11, 11);
+        assertTrue(h.service.pendingCorrections.containsKey("archive-11"));
+        assertTrue(h.service.correctionPayloads.isEmpty());
+        final var restarted = restoreCorrectionRecovery(h);
+        restarted.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        restarted.join();
+        restarted.parser.accept(archivedEditOriginal(restarted, 0));
+        restarted.parser.accept(archivedCorrection(restarted, 0, 11, h.floorTime + 11_000));
+        restarted.finishMessages(0, true, 10, 11);
+        assertEquals(1, restarted.service.protectedEditCalls);
+        assertTrue(restarted.service.pendingCorrections.isEmpty());
+        assertNull(restarted.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void obligationSettledAfterTheQueryLoadedItStillAcknowledgesTheSameCorrection() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, false, 11, 11);
+        final var restarted = restoreCorrectionRecovery(h);
+        restarted.join();
+        final var pending = restarted.service.pendingCorrections.remove("archive-11");
+        assertNotNull(pending);
+        restarted.service.settledCorrections.put(pending.uid(), pending);
+        restarted.parser.accept(archivedCorrection(restarted, 0, 11, h.floorTime + 11_000));
+        restarted.finishMessages(0, true, 11, 11);
+        assertEquals(0, restarted.service.protectedEditCalls);
+        assertNull(restarted.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void lookupNetworkRetryConsumesTheSameBudgetAsBothScanDirections() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final var target = live(h, 10);
+        target.setOccupantId("correction-occupant");
+        target.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+        assertTrue(target.recordIncomingCorrection("message-15", null, 0, "room/archive-15"));
+        h.service.incomingEditOutcome = IncomingMucEditResult.STORED_ORDER_UNKNOWN;
+        retryFromUiAfterBlockedCorrection(h, 12);
+        assertEquals("archive-12", h.cursor(3, "before"));
+
+        retryAfterNetworkIdle(h);
+        assertEquals("archive-12", h.cursor(4, "before"));
+        for (int i = 0; i < 8; i++) {
+            final int archiveId = 9 - i;
+            h.result(4 + i, archiveId);
+            h.finishMessages(4 + i, false, archiveId, archiveId);
+        }
+        assertEquals("archive-12", h.cursor(12, "after"));
+        for (int i = 0; i < 7; i++) {
+            final int archiveId = 21 + i;
+            h.result(12 + i, archiveId);
+            h.finishMessages(12 + i, false, archiveId, archiveId);
+        }
+        assertEquals(19, h.service.mamRequests.size());
+        assertPreviousCorrectionCheckpoint(h);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertTrue(MamDiagnostics.recoveryReport().contains("reason=EDIT_LOOKUP_LIMIT"));
+        }
+    }
+
+    @Test
+    public void checkpointTransactionRechecksObligationsAfterFin() throws Exception {
+        final var blocked = correctionRecoveryWithCheckpoint();
+        blocked.parser.accept(archivedCorrection(blocked, 1, 11));
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.holdRecoveryWrites = true;
+        h.result(1, 13);
+        h.finishMessages(1, true, 13, 13);
+        assertEquals(1, h.service.heldRecoveryWrites.size());
+
+        h.service.pendingCorrections.putAll(blocked.service.pendingCorrections);
+        h.service.heldRecoveryWrites.remove(0).run();
+        h.drain();
+        assertPreviousCorrectionCheckpoint(h);
+        assertEquals(1, h.service.pendingCorrections.size());
+    }
+
+    @Test
+    public void manualRetryAfterRestartAppliesStagedCorrectionWithoutDownloadingItAgain() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.modelProtectedCorrectionPayloads = true;
+        final var correction = archivedCorrection(h, 1, 11);
+        final String body = "stored correction text";
+        inner(correction).findChild("body").setContent(body);
+        h.parser.accept(correction);
+        h.finishMessages(1, false, 11, 11);
+        assertEquals(1, h.service.correctionPayloads.size());
+        assertNull(h.service.rows.get("archive-11"));
+
+        final var restarted = restoreCorrectionRecovery(h);
+        restarted.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        restarted.join();
+        restarted.finish(0, true, null, null);
+        assertPreviousCorrectionCheckpoint(restarted);
+
+        assertTrue(restarted.service.retryMucHistoryRecovery(restarted.f.room));
+        restarted.drain();
+        assertEquals("archive-11", restarted.cursor(1, "before"));
+        restarted.parser.accept(archivedEditOriginal(restarted, 1));
+        restarted.finishMessages(1, true, 10, 10);
+        assertEquals(body, restarted.service.appliedCorrectionBody);
+        assertTrue(restarted.service.pendingCorrections.isEmpty());
+        assertEquals("archive-1", restarted.cursor(2, "after"));
+        restarted.result(2, 13);
+        restarted.finishMessages(2, true, 13, 13);
+        assertNull(restarted.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void manualRetryConfirmsStoredOrderAndSettlesStagedOlderCorrection() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final var target = live(h, 10);
+        target.setOccupantId("correction-occupant");
+        target.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+        assertTrue(target.recordIncomingCorrection("message-15", null, 0, "room/archive-15"));
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.service.incomingEditOutcome = IncomingMucEditResult.STORED_ORDER_UNKNOWN;
+        h.parser.accept(archivedCorrection(h, 1, 12));
+        h.finishMessages(1, true, 12, 12);
+
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        assertEquals("archive-12", h.cursor(2, "before"));
+        h.finish(2, true, null, null);
+        assertEquals("archive-12", h.cursor(3, "after"));
+        h.service.modelArchivedEditConfirmation = true;
+        h.service.incomingEditOutcome = IncomingMucEditResult.SUPERSEDED;
+        final var conflicting = archivedCorrection(h, 3, 15);
+        conflicting.findChild("result", MAM).setAttribute("id", "unrelated-revision-uid");
+        inner(conflicting).getExtension(OccupantId.class).setAttribute("id", "different-occupant");
+        h.parser.accept(conflicting);
+        assertEquals(0, h.service.archivedEditConfirmations);
+        assertEquals(0L, target.latestCorrectionArchiveTime());
+
+        h.parser.accept(archivedCorrection(h, 3, 15));
+        h.finish(3, true, "unrelated-revision-uid", "archive-15");
+        assertEquals(h.floorTime + 15_000, target.latestCorrectionArchiveTime());
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertEquals("archive-1", h.cursor(4, "after"));
+        h.result(4, 16);
+        h.finishMessages(4, true, 16, 16);
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void alreadySettledCorrectionIsRecognizedAfterRestartBeforeCheckpoint() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        receiveCorrectionBeforeItsOriginal(h, 1);
+        assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.parser.accept(archivedCorrection(h, 2, 11));
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertTrue(h.service.settledCorrections.containsKey("archive-11"));
+
+        final var restarted = restoreCorrectionRecovery(h);
+        restarted.service.incomingEditOutcome = IncomingMucEditResult.RETRYABLE_FAILURE;
+        restarted.join();
+        restarted.parser.accept(archivedCorrection(restarted, 0, 11, h.floorTime + 11_000));
+        assertEquals(0, restarted.service.protectedEditCalls);
+        restarted.finishMessages(0, true, 11, 11);
+        assertNull(restarted.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void settlementAfterQueryStartedIsAcknowledgedWithoutPersistenceFailure() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, false, 11, 11);
+        final var restarted = restoreCorrectionRecovery(h);
+        restarted.join();
+        final var correction = restarted.service.pendingCorrections.remove("archive-11");
+        assertNotNull(correction);
+        restarted.service.settledCorrections.put(correction.uid(), correction);
+
+        restarted.parser.accept(archivedCorrection(restarted, 0, 11, h.floorTime + 11_000));
+        restarted.finishMessages(0, true, 11, 11);
+        assertNull(restarted.f.room.getMucRecoveryState());
+        assertEquals(0, restarted.service.protectedEditCalls);
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            assertFalse(MamDiagnostics.recoveryReport().contains("reason=EDIT_NOT_DURABLE"));
+        }
+    }
+
+    @Test
+    public void archiveReplayCannotReuseTheSameUidWithDifferentAuthorProof() throws Exception {
+        for (boolean changeOccupant : new boolean[]{false, true}) {
+            final var h = correctionRecoveryWithCheckpoint();
+            final var initial = archivedCorrection(h, 1, 11);
+            inner(initial).addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
+                    .setAttribute("jid", "author@example.test");
+            h.parser.accept(initial);
+            h.finishMessages(1, false, 11, 11);
+            final var restarted = restoreCorrectionRecovery(h);
+            restarted.join();
+            final var replay = archivedCorrection(restarted, 0, 11, h.floorTime + 11_000);
+            inner(replay).addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
+                    .setAttribute("jid", changeOccupant ? "author@example.test" : "other@example.test");
+            if (changeOccupant) inner(replay).getExtension(OccupantId.class).setAttribute("id", "different");
+            restarted.parser.accept(replay);
+            restarted.finishMessages(0, true, 11, 11);
+            assertPreviousCorrectionCheckpoint(restarted);
+            assertEquals(0, restarted.service.protectedEditCalls);
+            assertTrue(restarted.service.pendingCorrections.containsKey("archive-11"));
+            if (eu.siacs.conversations.BuildConfig.DEBUG) {
+                assertTrue(MamDiagnostics.recoveryReport().contains("reason=EDIT_EVIDENCE_CONFLICT"));
+            }
+        }
+    }
+
+    @Test
+    public void moderationSettlesBeforeContentRetirementAndRetriesAFailedRetirement() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, false, 11, 11);
+        final var correction = h.service.pendingCorrections.get("archive-11");
+        h.service.moderations.put("archive-11", new eu.siacs.conversations.persistance.DatabaseBackend.Moderation(
+                "moderator", null, h.floorTime + 12_000));
+        h.service.failCorrectionRetirement = true;
+        assertTrue(h.service.applyStoredMamCorrection(h.f.room, correction, () -> true));
+        assertTrue(h.service.withdrawnCorrections.containsKey(correction.uid()));
+        assertTrue(h.service.correctionPayloads.containsKey(correction.payloadUuid()));
+        assertEquals(0, h.service.protectedEditCalls);
+
+        final var restarted = restoreCorrectionRecovery(h);
+        restarted.join();
+        assertFalse(restarted.service.correctionBodies.containsKey(correction.payloadUuid()));
+        assertFalse(restarted.service.correctionPayloads.containsKey(correction.payloadUuid()));
+        restarted.parser.accept(archivedCorrection(restarted, 0, 11, h.floorTime + 11_000));
+        restarted.finishMessages(0, true, 11, 11);
+        assertNull(restarted.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void hiddenCorrectionRetractionRequiresTheArchivedOccupantEvidence() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, false, 11, 11);
+        final var correction = h.service.pendingCorrections.get("archive-11");
+        final var wrong = new eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction(
+                "wrong", correction.roomStanzaId(), correction.sender().toString(), "another-occupant", h.floorTime + 12_000);
+        h.service.pendingCorrectionRetractions.put(correction.roomStanzaId(), java.util.List.of(wrong));
+        assertFalse(h.service.applyStoredMamCorrection(h.f.room, correction, () -> true));
+        assertTrue(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+        final var valid = new eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction(
+                "valid", correction.roomStanzaId(), correction.sender().toString(), correction.occupantId(), h.floorTime + 12_000);
+        h.service.pendingCorrectionRetractions.put(correction.roomStanzaId(), java.util.List.of(wrong, valid));
+        assertTrue(h.service.applyStoredMamCorrection(h.f.room, correction, () -> true));
+        assertFalse(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+        assertFalse(h.service.correctionPayloads.containsKey(correction.payloadUuid()));
+        assertTrue(h.service.withdrawnCorrections.containsKey(correction.uid()));
+        assertEquals(0, h.service.protectedEditCalls);
+    }
+
+    @Test
+    public void nonAnonymousRoomWithoutOccupantIdsRetiresHiddenCorrectionByFullJid() throws Exception {
+        final var h = stageCorrectionWithArchivedRealAuthor(true);
+        final var correction = h.service.pendingCorrections.get("archive-11");
+        final var room = h.f.room;
+        final var wrong = new eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction(
+                "wrong", correction.roomStanzaId(), "room@conference.example/someone",
+                null, h.floorTime + 12_000);
+        h.service.pendingCorrectionRetractions.put(correction.roomStanzaId(), java.util.List.of(wrong));
+        assertFalse(h.service.applyStoredMamCorrection(room, correction, () -> true));
+        assertTrue(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+
+        final var valid = new eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction(
+                "valid", correction.roomStanzaId(), correction.sender().toString(), null, h.floorTime + 12_000);
+        h.service.pendingCorrectionRetractions.put(correction.roomStanzaId(), java.util.List.of(valid));
+        assertTrue(h.service.applyStoredMamCorrection(room, correction, () -> true));
+        assertTrue(h.service.withdrawnCorrections.containsKey(correction.uid()));
+        assertFalse(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+        assertEquals(0, h.service.protectedEditCalls);
+    }
+
+    @Test
+    public void anonymousRoomWithoutOccupantIdsLeavesFullJidRetractionUnverified() throws Exception {
+        final var h = stageCorrectionWithArchivedRealAuthor(false);
+        final var correction = h.service.pendingCorrections.get("archive-11");
+        final var request = new eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction(
+                "unverified", correction.roomStanzaId(), correction.sender().toString(), null, h.floorTime + 12_000);
+        h.service.pendingCorrectionRetractions.put(correction.roomStanzaId(), java.util.List.of(request));
+
+        assertFalse(h.service.applyStoredMamCorrection(h.f.room, correction, () -> true));
+        assertTrue(h.service.pendingCorrections.containsKey(correction.uid()));
+        assertFalse(h.service.withdrawnCorrections.containsKey(correction.uid()));
+        assertTrue(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+        assertEquals(0, h.service.protectedEditCalls);
+    }
+
+    @Test
+    public void replaySettlesAWithdrawnCorrectionBeforeItCanChangeTheLateOriginal() throws Exception {
+        final var staged = stageCorrectionWithArchivedRealAuthor(true);
+        final var correction = staged.service.pendingCorrections.get("archive-11");
+        final var h = restoreCorrectionRecovery(staged);
+        h.service.advertiseOccupantId = false;
+        h.service.advertiseNonAnonymous = true;
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.join();
+        final var original = h.envelope(h.id(0), 10, h.floorTime + 10_000);
+        setArchiveAuthorJid(original, "author@example.test");
+        h.parser.accept(original);
+        assertNotNull(h.service.rows.get("archive-10"));
+
+        final var request = new eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction(
+                "valid", correction.roomStanzaId(), correction.sender().toString(), null, staged.floorTime + 12_000);
+        h.service.pendingCorrectionRetractions.put(correction.roomStanzaId(), java.util.List.of(request));
+        final var replay = archivedCorrection(h, 0, 11, correction.archiveTime());
+        inner(replay).removeChild(inner(replay).getExtension(OccupantId.class));
+        setArchiveAuthorJid(replay, "author@example.test");
+        h.parser.accept(replay);
+        h.finishMessages(0, true, 10, 11);
+
+        assertEquals(0, h.service.protectedEditCalls);
+        assertTrue(h.service.withdrawnCorrections.containsKey(correction.uid()));
+        assertFalse(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    private static MamTestHarness stageCorrectionWithArchivedRealAuthor(boolean nonAnonymous) throws Exception {
+        final var h = correctionRecoveryWithCheckpoint(false, nonAnonymous);
+        assertEquals(nonAnonymous, h.f.room.getMucOptions().nonanonymous());
+        assertFalse(h.f.room.getMucOptions().occupantId());
+        h.service.modelProtectedCorrectionPayloads = true;
+        final var envelope = archivedCorrection(h, 1, 11);
+        final var original = inner(envelope);
+        original.removeChild(original.getExtension(OccupantId.class));
+        setArchiveAuthorJid(envelope, "author@example.test");
+        h.parser.accept(envelope);
+        h.finishMessages(1, false, 11, 11);
+        final var correction = h.service.pendingCorrections.get("archive-11");
+        assertNotNull(correction);
+        assertNull(correction.occupantId());
+        assertEquals(Jid.of("author@example.test"), correction.realSender());
+        assertTrue(h.service.correctionBodies.containsKey(correction.payloadUuid()));
+        return h;
+    }
+
+    @Test
+    public void emptyAndMissingCorrectionBodiesAreIneligibleForStaging() throws Exception {
+        final var h = new MamTestHarness();
+        final var empty = new Message(h.f.room, "", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+        final var missing = new Message(h.f.room, "", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED) {
+            @Override public synchronized String getBody() { return null; }
+        };
+        assertFalse(XmppConnectionService.canStageMamCorrection(empty));
+        assertFalse(XmppConnectionService.canStageMamCorrection(missing));
+    }
+
+    @Test
+    public void retentionRetiresOnlyCorrectionsStrictlyBelowThePolicyFloor() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.parser.accept(archivedCorrection(h, 1, 12));
+        h.finishMessages(1, false, 11, 12);
+        final var expired = h.service.pendingCorrections.get("archive-11");
+        assertNotNull(expired);
+        assertTrue(h.service.correctionBodies.containsKey(expired.payloadUuid()));
+        h.service.expireMamCorrectionPayloads(h.f.room, h.floorTime + 12_000, () -> true);
+        assertFalse(h.service.correctionBodies.containsKey(expired.payloadUuid()));
+        assertFalse(h.service.pendingCorrections.containsKey(expired.uid()));
+        assertTrue(h.service.pendingCorrections.containsKey("archive-12"));
+        assertFalse(h.service.settledCorrections.containsKey(expired.uid()));
+        assertPreviousCorrectionCheckpoint(h);
+    }
+
+    @Test
+    public void expiredCorrectionStopsBlockingTheFirstRecoveryAfterRestart() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.modelProtectedCorrectionPayloads = true;
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.finishMessages(1, true, 11, 11);
+        final var correction = h.service.pendingCorrections.get("archive-11");
+        assertNotNull(correction);
+        assertEquals(1, h.f.room.getMucCorrectionsWaitingForOriginal());
+        assertPreviousCorrectionCheckpoint(h);
+
+        final var reopened = restoreCorrectionRecovery(h);
+        reopened.service.archiveRetentionSeconds = 60;
+        reopened.service.archiveWallTime = () -> h.floorTime + 80_000;
+        reopened.join();
+        assertEquals(0, reopened.f.room.getMucCorrectionsWaitingForOriginal());
+        assertFalse(reopened.service.pendingCorrections.containsKey(correction.uid()));
+        assertFalse(reopened.service.correctionBodies.containsKey(correction.payloadUuid()));
+        reopened.parser.accept(reopened.envelope(reopened.id(0), 25, h.floorTime + 25_000));
+        reopened.finishMessages(0, true, 25, 25);
+        assertNull(reopened.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void correctionBelowPolicyFloorDoesNotChangePersistedOriginal() throws Exception {
+        final var h = correctionRecoveryWithRetention();
+        final var original = live(h, 10);
+        original.setOccupantId("correction-occupant");
+        final long floor = h.query(0).getMucRetentionFloor();
+        h.parser.accept(archivedCorrection(h, 0, 11, floor - 1));
+        h.finishMessages(0, true, 11, 11);
+
+        assertEquals("synthetic 10", original.getBody());
+        assertFalse(original.edited());
+        assertEquals(0, h.service.protectedEditCalls);
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void correctionBelowPolicyFloorWithoutOriginalDoesNotCreateObligation() throws Exception {
+        final var h = correctionRecoveryWithRetention();
+        final long floor = h.query(0).getMucRetentionFloor();
+        h.parser.accept(archivedCorrection(h, 0, 11, floor - 1));
+        h.finishMessages(0, true, 11, 11);
+
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertTrue(h.service.correctionPayloads.isEmpty());
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void correctionAtPolicyFloorUsesNormalDependencyAdmission() throws Exception {
+        final var h = correctionRecoveryWithRetention();
+        final long floor = h.query(0).getMucRetentionFloor();
+        h.parser.accept(archivedCorrection(h, 0, 11, floor));
+        h.finishMessages(0, true, 11, 11);
+
+        assertEquals(floor, h.service.pendingCorrections.get("archive-11").archiveTime());
+        assertNotNull(h.f.room.getMucRecoveryState());
+    }
+
+    private static MamTestHarness correctionRecoveryWithRetention() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = true;
+        h.service.archiveRetentionSeconds = 60;
+        h.service.archiveWallTime = () -> h.floorTime + 60_000;
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.join();
+        assertEquals(h.floorTime, h.query(0).getMucRetentionFloor());
+        return h;
+    }
+
+    @Test
+    public void lookupRejectsConflictingAuthorAndFindsRenamedOriginalByMamUid() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.service.modelProtectedCorrectionPayloads = true;
+        final var correction = archivedCorrection(h, 1, 11);
+        setArchiveAuthorJid(correction, "author@example.test");
+        h.parser.accept(correction);
+        h.finishMessages(1, false, 11, 11);
+        assertTrue(h.service.pendingCorrections.containsKey("archive-11"));
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        assertEquals("archive-11", h.cursor(2, "before"));
+
+        final var wrong = archivedEditOriginal(h, 2);
+        inner(wrong).getExtension(OccupantId.class).setAttribute("id", "impostor");
+        setArchiveAuthorJid(wrong, "author@example.test");
+        h.parser.accept(wrong);
+        assertNull(h.service.rows.get("archive-10"));
+
+        final var wrongBareJid = archivedEditOriginal(h, 2);
+        wrongBareJid.findChild("result", MAM).setAttribute("id", "conflicting-bare-jid");
+        setArchiveAuthorJid(wrongBareJid, "someone-else@example.test");
+        h.parser.accept(wrongBareJid);
+        assertNull(h.service.rows.get("conflicting-bare-jid"));
+
+        final var original = archivedEditOriginal(h, 2);
+        original.findChild("result", MAM).setAttribute("id", "renamed-original-uid");
+        inner(original).setFrom(Jid.of("room@conference.example/previous-nickname"));
+        inner(original).removeChild(inner(original).findChild("stanza-id", Namespace.STANZA_IDS));
+        setArchiveAuthorJid(original, "author@example.test/previous-device");
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.parser.accept(original);
+        h.finish(2, true, "archive-10", "renamed-original-uid");
+
+        final var stored = h.service.rows.get("renamed-original-uid");
+        assertNotNull(stored);
+        assertNull(stored.getRoomStanzaId());
+        assertEquals("renamed-original-uid", stored.getMucMamArchiveUid());
+        assertEquals(1, h.service.protectedEditCalls);
+        assertTrue(h.service.pendingCorrections.isEmpty());
+        assertEquals("archive-1", h.cursor(3, "after"));
+    }
+
+    private static void setArchiveAuthorJid(im.conversations.android.xmpp.model.stanza.Message archive, String author) {
+        inner(archive).addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
+                .setAttribute("jid", author);
+    }
+
+    private static MamTestHarness restoreCorrectionRecovery(MamTestHarness h) throws Exception {
+        final var restarted = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        restarted.service.advertiseOccupantId = true;
+        restarted.service.pendingCorrections.putAll(h.service.pendingCorrections);
+        restarted.service.settledCorrections.putAll(h.service.settledCorrections);
+        restarted.service.withdrawnCorrections.putAll(h.service.withdrawnCorrections);
+        restarted.service.modelProtectedCorrectionPayloads = h.service.modelProtectedCorrectionPayloads;
+        restarted.service.correctionPayloads.putAll(h.service.correctionPayloads);
+        restarted.service.correctionBodies.putAll(h.service.correctionBodies);
+        return restarted;
+    }
+
+    @Test
+    public void reusedArchiveUidCannotConfirmADifferentStanza() throws Exception {
+        for (boolean correction : new boolean[]{false, true}) {
+            final var h = correctionRecoveryWithCheckpoint();
+            receiveCorrectionBeforeItsOriginal(h, 1);
+            assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+
+            final var replacement = h.envelope(h.id(2), 11, h.floorTime + 11_000);
+            if (correction) inner(replacement).addExtension(new Replace("message-1"));
+            h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+            h.parser.accept(replacement);
+            h.finishMessages(2, true, 11, 11);
+
+            assertEquals(0, h.service.protectedEditCalls);
+            assertNull(h.service.rows.get("archive-11"));
+            assertPreviousCorrectionCheckpoint(h);
+        }
+    }
+
+    @Test
+    public void confirmingOnlyOneOfTwoBlockedCorrectionsCannotFinishRecovery() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        h.parser.accept(archivedCorrection(h, 1, 11));
+        h.parser.accept(archivedCorrection(h, 1, 12));
+        h.parser.accept(archivedEditOriginal(h, 1));
+        h.finishMessages(1, false, 11, 10);
+        assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.parser.accept(archivedCorrection(h, 2, 11));
+        h.finishMessages(2, true, 11, 11);
+
+        assertEquals(1, h.service.protectedEditCalls);
+        assertPreviousCorrectionCheckpoint(h);
+    }
+
+    @Test
+    public void correctionObligationsSurviveATimeoutOfTheReplay() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        receiveCorrectionBeforeItsOriginal(h, 1);
+        assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+        retryAfterNetworkIdle(h);
+        assertEquals("archive-1", h.cursor(3, "after"));
+
+        h.result(3, 13);
+        h.finishMessages(3, true, 13, 13);
+
+        assertEquals(0, h.service.protectedEditCalls);
+        assertPreviousCorrectionCheckpoint(h);
+    }
+
+    @Test
+    public void rejectedReplayCursorKeepsTheCheckpointAndStopsThePass() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        receiveCorrectionBeforeItsOriginal(h, 1);
+        assertCorrectionRetryStartsAtPreviousCheckpoint(h);
+
+        h.service.mamCallbacks.get(2).accept(MamTestHarness.itemNotFound());
+        h.drain();
+
+        assertEquals(3, h.service.mamRequests.size());
+        assertPreviousCorrectionCheckpoint(h);
+        assertFalse(h.f.room.getMucRecoveryState().rejectedCursors(MAM).contains("archive-1"));
+    }
+
+    @Test
+    public void correctionRetryHasItsOwnAttemptAfterBothNetworkRetries() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        retryAfterNetworkIdle(h);
+        retryAfterNetworkIdle(h);
+        assertEquals("archive-1", h.cursor(3, "after"));
+
+        receiveCorrectionBeforeItsOriginal(h, 3);
+        assertPreviousCorrectionCheckpoint(h);
+        assertEquals(4, h.service.mamRequests.size());
+        runLastRecoveryTimer(h);
+        assertEquals("archive-1", h.cursor(4, "after"));
+
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.parser.accept(archivedCorrection(h, 4, 11));
+        h.finishMessages(4, true, 11, 11);
+
+        assertEquals(1, h.service.protectedEditCalls);
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void manualRecoveryFindsAnOlderOriginalAndReplaysTheBlockedPage() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final int segments = h.f.room.mucArchiveSegmentCount();
+        retryFromUiAfterBlockedCorrection(h, 11);
+        assertEquals("archive-11", h.cursor(3, "before"));
+
+        h.result(3, 9);
+        h.parser.accept(archivedEditOriginal(h, 3));
+        h.finishMessages(3, false, 9, 10);
+
+        assertPreviousCorrectionCheckpoint(h);
+        assertEquals(segments, h.f.room.mucArchiveSegmentCount());
+        assertEquals("archive-1", h.cursor(4, "after"));
+        assertNull(h.service.rows.get("archive-9"));
+        assertTrue(h.service.rows.get("archive-10").isRead());
+        h.service.incomingEditOutcome = IncomingMucEditResult.ACCEPTED;
+        h.parser.accept(archivedCorrection(h, 4, 11));
+        h.finishMessages(4, true, 11, 11);
+        assertEquals(1, h.service.protectedEditCalls);
+        assertNull(h.f.room.getMucRecoveryState());
+    }
+
+    @Test
+    public void manualGapRecoveryFindsTheExactStoredRevisionInLaterHistory() throws Exception {
+        final var h = new MamTestHarness();
+        final var target = startStoredRevisionLookup(h);
+        h.service.modelArchivedEditConfirmation = true;
+        h.parser.accept(archivedCorrection(h, 3, 13)); // A different revision is irrelevant to the lookup.
+        h.parser.accept(archivedCorrection(h, 3, 15));
+        h.finishMessages(3, true, 13, 15);
+        assertEquals(1, h.service.archivedEditConfirmations);
+        assertEquals(h.floorTime + 15_000, target.latestCorrectionArchiveTime());
+        assertEquals("stored revision", target.getBody());
+        assertNotNull(h.f.room.getMucReconnectGap());
+        assertEquals(0, h.f.room.mucArchiveSegmentCount());
+        assertEquals("recent-tail", h.cursor(4, "after"));
+
+        h.service.incomingEditOutcome = IncomingMucEditResult.SUPERSEDED;
+        h.parser.accept(archivedCorrection(h, 4, 12));
+        h.finishMessages(4, true, 12, 12);
+        assertNull(h.f.room.getMucReconnectGap());
+    }
+
+    @Test
+    public void ambiguousMetadataLookupLeavesTheReconnectGapOpen() throws Exception {
+        final var h = new MamTestHarness();
+        final var target = startStoredRevisionLookup(h);
+        // This fixture supplies the attached target as the only DB row. Metadata confirmation
+        // requires a detached durable row and reports AMBIGUOUS_TARGET through the real service.
+        h.parser.accept(archivedCorrection(h, 3, 15));
+        h.finishMessages(3, true, 15, 15);
+        assertEquals(4, h.service.mamRequests.size());
+        assertNotNull(h.f.room.getMucReconnectGap());
+        assertEquals(0, h.f.room.mucArchiveSegmentCount());
+        assertEquals(0L, target.latestCorrectionArchiveTime());
+        if (eu.siacs.conversations.BuildConfig.DEBUG) {
+            final String report = MamDiagnostics.recoveryReport();
+            assertTrue(report, report.contains("event=GAP_STOP reason=EDIT_TARGET_UNKNOWN covered=false"));
+        }
+    }
+
+    private static Message startStoredRevisionLookup(MamTestHarness h) {
+        h.service.advertiseOccupantId = true;
+        h.service.archiveTimeOffset = null;
+        final var anchor = new eu.siacs.conversations.xmpp.mam.MamReference(h.floorTime, "recent-tail", MAM);
+        assertTrue(h.f.room.persistMucReconnectGap(h.f.room.getMucRecoveryState(), anchor,
+                h.service::writeMucRecoveryAnchorRow));
+        assertTrue(h.f.room.clearMucRecovery(h.f.room.getMucRecoveryState(), h.service::writeMucRecoveryAnchorRow));
+        h.join();
+        assertEquals("recent-tail", h.cursor(0, "after"));
+        final var target = live(h, 10);
+        target.setOccupantId("correction-occupant");
+        target.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+        target.setBody("stored revision");
+        assertTrue(target.recordIncomingCorrection("message-15", null, 0, "room/archive-15"));
+        h.service.incomingEditOutcome = IncomingMucEditResult.STORED_ORDER_UNKNOWN;
+        h.parser.accept(archivedCorrection(h, 0, 12));
+        h.finishMessages(0, true, 12, 12);
+
+        assertEquals(XmppConnectionService.HistoryActionResult.STARTED,
+                h.service.retryMucHistoryRecoveryResult(h.f.room));
+        h.drain();
+        assertEquals("recent-tail", h.cursor(1, "after"));
+        h.parser.accept(archivedCorrection(h, 1, 12));
+        h.finishMessages(1, true, 12, 12);
+        assertEquals("archive-12", h.cursor(2, "before"));
+
+        h.finish(2, true, null, null);
+        assertEquals("archive-12", h.cursor(3, "after"));
+        return target;
+    }
+
+    @Test
+    public void exhaustedEvidenceLookupDoesNotAdvanceCheckpointOrImportUnrelatedHistory() throws Exception {
+        final var h = correctionRecoveryWithCheckpoint();
+        final int segments = h.f.room.mucArchiveSegmentCount();
+        retryFromUiAfterBlockedCorrection(h, 11);
+        h.result(3, 8);
+        final var wrongAuthor = archivedEditOriginal(h, 3);
+        inner(wrongAuthor).getExtension(OccupantId.class).setAttribute("id", "different-occupant");
+        h.parser.accept(wrongAuthor);
+        h.finishMessages(3, false, 8, 10);
+        assertEquals("archive-8", h.cursor(4, "before"));
+        h.result(4, 7);
+        h.finishMessages(4, true, 7, 7);
+
+        assertEquals(5, h.service.mamRequests.size());
+        assertNull(h.service.rows.get("archive-10"));
+        assertNull(h.service.rows.get("archive-8"));
+        assertNull(h.service.rows.get("archive-7"));
+        assertEquals(segments, h.f.room.mucArchiveSegmentCount());
+        assertPreviousCorrectionCheckpoint(h);
+    }
+
+    private static void retryFromUiAfterBlockedCorrection(MamTestHarness h, int edit) {
+        h.parser.accept(archivedCorrection(h, 1, edit));
+        h.finishMessages(1, false, edit, edit);
+        assertPreviousCorrectionCheckpoint(h);
+        assertEquals(2, h.service.mamRequests.size());
+        assertTrue(h.service.retryMucHistoryRecovery(h.f.room));
+        h.drain();
+        assertEquals("archive-1", h.cursor(2, "after"));
+        h.parser.accept(archivedCorrection(h, 2, edit));
+        h.finishMessages(2, false, edit, edit);
+    }
+
+    private static MamTestHarness correctionRecoveryWithCheckpoint() throws Exception {
+        return correctionRecoveryWithCheckpoint(true, false);
+    }
+
+    private static MamTestHarness correctionRecoveryWithCheckpoint(boolean occupantId, boolean nonAnonymous)
+            throws Exception {
+        final var h = new MamTestHarness();
+        h.service.advertiseOccupantId = occupantId;
+        h.service.advertiseNonAnonymous = nonAnonymous;
+        h.join();
+        h.result(0, 1);
+        h.finishMessages(0, false, 1, 1);
+        assertEquals("archive-1", h.cursor(1, "after"));
+        return h;
+    }
+
+    private static void assertCorrectionRetryStartsAtPreviousCheckpoint(MamTestHarness h) {
+        assertPreviousCorrectionCheckpoint(h);
+        assertEquals(2, h.service.mamRequests.size());
+        runLastRecoveryTimer(h);
+        assertEquals("archive-1", h.cursor(2, "after"));
+        assertNotEquals(h.id(1), h.id(2));
+    }
+
+    private static void receiveCorrectionBeforeItsOriginal(MamTestHarness h, int page) {
+        h.parser.accept(archivedCorrection(h, page, 11));
+        h.parser.accept(archivedEditOriginal(h, page));
+        h.finishMessages(page, false, 11, 10);
+    }
+
+    private static void assertPreviousCorrectionCheckpoint(MamTestHarness h) {
+        assertNotNull(h.f.room.getMucRecoveryState());
+        assertEquals("archive-1", h.f.room.getMucRecoveryState().progress(System.currentTimeMillis(), MAM).after());
+    }
+
+    private static void retryAfterNetworkIdle(MamTestHarness h) {
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(21));
+        runLastRecoveryTimer(h);
+        runLastRecoveryTimer(h);
+    }
+
+    private static void runLastRecoveryTimer(MamTestHarness h) {
+        h.service.mamRecoveryTasks.remove(h.service.mamRecoveryTasks.size() - 1).run();
+        h.drain();
+    }
+
+    private static im.conversations.android.xmpp.model.stanza.Message archivedEditOriginal(MamTestHarness h, int page) {
+        final var original = h.envelope(h.id(page), 10, h.floorTime + 10_000);
+        final var occupant = new OccupantId();
+        occupant.setAttribute("id", "correction-occupant");
+        inner(original).addExtension(occupant);
+        return original;
+    }
+
     private static im.conversations.android.xmpp.model.stanza.Message archivedCorrection(
             MamTestHarness h, int page, int n) {
-        final var archive = h.envelope(h.id(page), n, h.floorTime + n * 1000L);
+        return archivedCorrection(h, page, n, h.floorTime + n * 1000L);
+    }
+
+    private static im.conversations.android.xmpp.model.stanza.Message archivedCorrection(
+            MamTestHarness h, int page, int n, long archiveTime) {
+        final var archive = h.envelope(h.id(page), n, archiveTime);
         final var original = inner(archive);
         original.addExtension(new Replace("message-10"));
         final var occupant = new OccupantId();

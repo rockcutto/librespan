@@ -4151,10 +4151,14 @@ public class ConversationFragment extends XmppFragment
             } else {
                 menuUnmute.setVisible(false);
             }
-            menu.findItem(R.id.action_retry_muc_history).setVisible(
+            final MenuItem retryHistory = menu.findItem(R.id.action_retry_muc_history);
+            retryHistory.setVisible(
                     activity != null && activity.xmppConnectionService != null
                     && activity.xmppConnectionService.getMucHistoryRecoveryState(conversation)
                         == XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE);
+            final int waitingEdits = conversation.getMucCorrectionsWaitingForOriginal();
+            retryHistory.setTitle(waitingEdits == 0 ? getString(R.string.muc_history_retry)
+                    : getResources().getQuantityString(R.plurals.muc_history_retry_waiting_edits, waitingEdits, waitingEdits));
             menu.findItem(R.id.action_deferred_muc_history).setVisible(
                     conversation.getMode() == Conversation.MODE_MULTI && !conversation.getMucDeferredHistory().isEmpty());
             ConversationMenuConfigurator.configureAttachmentMenu(conversation, menu);

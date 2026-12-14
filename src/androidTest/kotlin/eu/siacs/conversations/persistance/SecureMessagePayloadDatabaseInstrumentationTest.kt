@@ -44,6 +44,7 @@ import org.junit.After
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -71,6 +72,159 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
     fun tearDown() {
         databaseBackend.close()
         context.deleteDatabase(DATABASE_NAME)
+    }
+
+    @Test
+    fun pendingMamCorrectionSurvivesReopenAndBlocksCheckpointWhilePayloadIsHidden() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val namespace = "urn:xmpp:mam:2"
+        databaseBackend.writableDatabase.execSQL("UPDATE conversations SET status=? WHERE uuid=?",
+            arrayOf(Conversation.STATUS_AVAILABLE, room.uuid))
+        val anchor = MamReference(1L, "previous", namespace)
+        assertTrue(room.persistMucRecoveryAnchor(anchor, databaseBackend::updateConversationForMam))
+        val correction = MamCorrectionObligation(namespace, "correction", Jid.of("room@example/peer"),
+            "original", 20L, "room-correction", "occupant", null, null, null, freshId("pending"))
+        assertEquals(MamCorrectionObligation.Registration(correction, false),
+            databaseBackend.recordMamCorrection(room, correction) { true })
+        val registry = registeredRegistry(account)
+        val payload = mamReplay(room, "retained correction body").also {
+            it.uuid = correction.payloadUuid()
+            it.serverMsgId = null
+        }
+        assertFalse(databaseBackend.createProtectedTextMessage(payload, account))
+        SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(RuntimeSecureContentStore(context, registry), databaseBackend),
+            databaseBackend,
+        ).publishMamCorrection(payload) { true }
+
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        assertEquals(listOf(correction), databaseBackend.getPendingMamCorrections(room, namespace))
+        val hidden = requireNotNull(databaseBackend.getMamCorrectionPayload(room, correction))
+        assertTrue(hidden.isDeferredArchiveHidden)
+        assertTrue(hidden.body.isEmpty())
+        databaseBackend.readableDatabase.rawQuery("SELECT body FROM messages WHERE uuid=?", arrayOf(hidden.uuid)).use {
+            assertTrue(it.moveToFirst())
+            assertEquals("", it.getString(0))
+        }
+        assertTrue(databaseBackend.getMessagesByLocalUuids(room, listOf(hidden.uuid)).isEmpty())
+        assertTrue(eu.siacs.conversations.storage.secure.DatabaseSecureMessageSearchIndex(databaseBackend)
+            .findUnindexedProtectedPayloads(account, 10).none { it.messageUuid == hidden.uuid })
+        val checkpointWriter = java.util.function.Predicate<Conversation.AttributeWrite> { write ->
+            databaseBackend.updateConversationForMam(write.requireNoMamCorrectionObligations())
+        }
+        assertFalse(room.clearMucRecovery(room.mucRecoveryState, checkpointWriter))
+        assertFalse(databaseBackend.settleMamCorrection(room, namespace, "absent") { true })
+        assertTrue(databaseBackend.settleMamCorrection(room, namespace, correction.uid()) { true })
+        assertEquals(MamCorrectionObligation.Registration(correction, true),
+            databaseBackend.recordMamCorrection(room, correction) { true })
+        assertTrue(room.clearMucRecovery(room.mucRecoveryState, checkpointWriter))
+    }
+
+    @Test
+    fun reRegisteringCorrectionRetainsKnownRoomSidAndVerifiesAReplacementAgainstTheStoredHead() {
+        val (room, target, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val namespace = "urn:xmpp:mam:2"
+        val realAuthor = Jid.of("author@example")
+        val correction = MamCorrectionObligation(namespace, "correction", target.counterpart,
+            "original", 20L, "room-correction", null, realAuthor, target.uuid, "known", freshId("payload"))
+        assertEquals(MamCorrectionObligation.Registration(correction, false),
+            databaseBackend.recordMamCorrection(room, correction) { true })
+
+        fun reRegister(sid: String?) = databaseBackend.recordMamCorrection(room, MamCorrectionObligation(
+            namespace, correction.uid(), correction.sender(), correction.target(), correction.archiveTime(),
+            correction.roomStanzaId(), null, realAuthor, target.uuid, sid, freshId("retry"),
+        )) { true }
+
+        assertEquals(MamCorrectionObligation.Registration(correction, false), reRegister(null))
+        databaseBackend.close()
+        databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+        assertEquals(listOf(correction), databaseBackend.getPendingMamCorrections(room, namespace))
+        assertNull(reRegister("different"))
+        assertEquals(listOf(correction), databaseBackend.getPendingMamCorrections(room, namespace))
+
+        assertTrue(target.recordIncomingCorrection("new-edit", null, 0L, "room/different"))
+        val proof = ContentValues().apply {
+            put(Message.REMOTE_MSG_ID, correction.target())
+            put(Message.TRUE_COUNTERPART, realAuthor.toString())
+            put(Message.EDITED, target.contentValues.getAsString(Message.EDITED))
+        }
+        assertEquals(1, databaseBackend.writableDatabase.update(
+            Message.TABLENAME, proof, "uuid=?", arrayOf(target.uuid),
+        ))
+        val updated = requireNotNull(reRegister("different")).obligation()
+        assertEquals("different", updated.storedEditSid())
+        assertEquals(correction.payloadUuid(), updated.payloadUuid())
+        assertEquals(listOf(updated), databaseBackend.getPendingMamCorrections(room, namespace))
+    }
+
+    @Test
+    fun checkpointRetiresOnlyExpiredObligationsAndPreservesWithdrawalProof() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val namespace = "urn:xmpp:mam:2"
+        databaseBackend.writableDatabase.execSQL("UPDATE conversations SET status=? WHERE uuid=?",
+            arrayOf(Conversation.STATUS_AVAILABLE, room.uuid))
+        assertTrue(room.persistMucRecoveryAnchor(MamReference(1L, "previous", namespace),
+            databaseBackend::updateConversationForMam))
+        val old = MamCorrectionObligation(namespace, "old", Jid.of("room@example/peer"),
+            "original", 19L, "room-old", "occupant", null, null, null, freshId("expired"))
+        val boundary = old.copyForTest("boundary", 20L, freshId("boundary"))
+        val withdrawn = old.copyForTest("withdrawn", 19L, freshId("withdrawn"))
+        for (correction in listOf(old, boundary, withdrawn)) {
+            assertEquals(MamCorrectionObligation.Registration(correction, false),
+                databaseBackend.recordMamCorrection(room, correction) { true })
+        }
+        assertTrue(databaseBackend.settleMamCorrection(room, namespace, withdrawn.uid(), true) { true })
+
+        val blocked = java.util.function.Predicate<Conversation.AttributeWrite> { write ->
+            databaseBackend.updateConversationForMam(write.requireNoMamCorrectionObligations(20L))
+        }
+        assertFalse(room.clearMucRecovery(room.mucRecoveryState, blocked))
+        assertEquals(listOf(old, boundary), databaseBackend.getPendingMamCorrections(room, namespace))
+        assertTrue(room.clearMucRecovery(room.mucRecoveryState) { write ->
+            databaseBackend.updateConversationForMam(write.requireNoMamCorrectionObligations(21L))
+        })
+        assertTrue(databaseBackend.getPendingMamCorrections(room, namespace).isEmpty())
+        assertTrue(databaseBackend.getSettledMamCorrections(room, namespace).isEmpty())
+        assertEquals(withdrawn, databaseBackend.getWithdrawnMamCorrection(room, namespace, withdrawn.uid()))
+    }
+
+    private fun MamCorrectionObligation.copyForTest(uid: String, timestamp: Long, payload: String) =
+        MamCorrectionObligation(namespace(), uid, sender(), target(), timestamp, "room-$uid", occupantId(),
+            realSender(), targetUuid(), storedEditSid(), payload)
+
+    @Test
+    fun correctionJournalReadsPastFirstPageWithTiedArchiveTimes() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val namespace = "urn:xmpp:mam:2"
+        val corrections = (1..130).map { number ->
+            MamCorrectionObligation(namespace, "entry-$number", Jid.of("room@example/peer"),
+                "original", 20L, "room-$number", "occupant", null, null, null, freshId("entry"))
+        }
+        for (correction in corrections) {
+            assertNotNull(databaseBackend.recordMamCorrection(room, correction) { true })
+            val payload = mamReplay(room, "hidden").also {
+                it.uuid = correction.payloadUuid()
+                it.serverMsgId = null
+            }
+            assertTrue(databaseBackend.createMamCorrectionPayload(payload, room.account.uuid) { true })
+        }
+        assertEquals(corrections.toSet(), databaseBackend.getPendingMamCorrections(room, namespace).toSet())
+        for (correction in corrections) {
+            assertTrue(databaseBackend.settleMamCorrection(room, namespace, correction.uid()) { true })
+        }
+        assertEquals(corrections.toSet(), databaseBackend.getSettledMamCorrections(room, namespace).toSet())
+        assertEquals(corrections.toSet(), databaseBackend.expireMamCorrections(room, 21L) { true }.toSet())
+        assertTrue(databaseBackend.getSettledMamCorrections(room, namespace).isEmpty())
     }
 
     @Test

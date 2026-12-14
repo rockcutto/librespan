@@ -171,6 +171,9 @@ public final class ContentPersistenceDiagnostics {
         // Independent, bounded context for transactions shorter than the slow-span threshold.
         static final AtomicLong sqlTransactions = new AtomicLong();
         static final AtomicReferenceArray<Finished> sqlHistory = new AtomicReferenceArray<>(64);
+        // Bounded FIN-gate decisions; one line per FIN, capturing the wait and its drivers.
+        static final AtomicLong finGateCount = new AtomicLong();
+        static final AtomicReferenceArray<Finished> finGateHistory = new AtomicReferenceArray<>(64);
         static volatile DatabaseConfiguration databaseConfiguration;
         static volatile DatabaseRuntime databaseRuntime;
         static volatile Heartbeat heartbeat;
@@ -686,6 +689,29 @@ public final class ContentPersistenceDiagnostics {
         }
     }
 
+    /**
+     * Records one MAM FIN-gate decision into the bounded report ring. Called exactly once per FIN,
+     * after it is actually processed (inline or on the worker), so wait_ms is the true receive→
+     * process gap and last_write_to_fin_ms captures any residual scheduling delay.
+     */
+    public static void recordMamFinGate(long waitMs, boolean deferred, int pending, int queueDepth,
+            long lastWriteToFinMs) {
+        if (!BuildConfig.DEBUG) return;
+        try {
+            final long index = State.finGateCount.getAndIncrement();
+            final var record = new Finished(index, SystemClock.elapsedRealtime(),
+                    "mam_fin_gate path=" + (deferred ? "DEFERRED" : "INLINE")
+                            + " fin_wait_ms=" + waitMs
+                            + " pending=" + pending
+                            + " scs_queue_depth=" + queueDepth
+                            + " last_write_to_fin_ms=" + lastWriteToFinMs);
+            State.finGateHistory.accumulateAndGet((int) (index % State.finGateHistory.length()), record,
+                    (previous, next) -> previous == null || previous.index < next.index ? next : previous);
+        } catch (RuntimeException | LinkageError unavailable) {
+            State.drops.incrementAndGet();
+        }
+    }
+
     private static void appendHeartbeatReport(StringBuilder out, long uptime) {
         final var tick = State.heartbeat;
         out.append("PROCESS_HEARTBEAT interval_ms=1000 gap_threshold_ms=").append(HEARTBEAT_GAP_MS)
@@ -745,6 +771,12 @@ public final class ContentPersistenceDiagnostics {
         final var transactions = snapshot(State.sqlHistory);
         transactions.sort(Comparator.comparingLong(Finished::elapsed).reversed());
         for (final var record : transactions) if (!appendLine(out, record.line)) omitted++;
+        out.append("MAM FIN gate coverage=one_record_per_fin overwritten=")
+                .append(Math.max(0, State.finGateCount.get() - State.finGateHistory.length()))
+                .append('\n');
+        final var finGates = snapshot(State.finGateHistory);
+        finGates.sort(Comparator.comparingLong(Finished::elapsed).reversed());
+        for (final var record : finGates) if (!appendLine(out, record.line)) omitted++;
         return out.append("export_omitted=").append(omitted).append('\n').toString();
     }
 

@@ -22,6 +22,8 @@ public final class MamPersistenceBarrier {
     private int deferredPreview;
     private int filtered;
     private boolean sealed;
+    // One-shot completion signal: invoked when the page's last open result closes (pending == 0).
+    private Runnable onDrained;
 
     public MamPersistenceBarrier() {
         this(new Chain());
@@ -62,6 +64,28 @@ public final class MamPersistenceBarrier {
         synchronized (chain) {
             return pending != 0;
         }
+    }
+
+    int pendingCount() {
+        synchronized (chain) {
+            return pending;
+        }
+    }
+
+    /**
+     * Registers a one-shot callback fired when this page's last open result closes. Used by the
+     * FIN to wake immediately after its own mandatory writes finish instead of draining the whole
+     * shared SCS worker queue. Runs on the worker thread that closes the final result.
+     */
+    void onDrained(final Runnable callback) {
+        final Runnable fireNow;
+        synchronized (chain) {
+            if (onDrained != null) throw new IllegalStateException("single FIN completion owner");
+            onDrained = callback;
+            fireNow = pending == 0 ? onDrained : null;
+            if (fireNow != null) onDrained = null;
+        }
+        if (fireNow != null) fireNow.run();
     }
 
     boolean onlyDeferredPreview() {
@@ -114,6 +138,7 @@ public final class MamPersistenceBarrier {
 
         @Override
         public void close() {
+            final Runnable drained;
             synchronized (chain) {
                 if (closed) return;
                 closed = true;
@@ -125,7 +150,11 @@ public final class MamPersistenceBarrier {
                     filtered++;
                 }
                 --pending;
+                drained = pending == 0 ? onDrained : null;
+                if (drained != null) onDrained = null;
             }
+            // Fire outside the barrier monitor so the FIN never blocks other barrier readers.
+            if (drained != null) drained.run();
         }
     }
 }

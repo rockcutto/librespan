@@ -49,6 +49,23 @@ public class MamDiagnosticsTest {
         page.end(MamDiagnostics.Reason.TIMEOUT); page.parsed(start);
         assertTrue(logs.get(1).contains("processing=1"));
     }
+    @Test public void finWaitMeasuresReceiveToProcessingGap() {
+        AtomicLong clock = new AtomicLong(1_000_000);
+        List<String> logs = new ArrayList<>();
+        var page = MamDiagnostics.testing(clock::get, logs::add);
+        page.sent(false, 50);
+        clock.addAndGet(2_000_000); page.finReceived(); // FIN IQ received on the reader thread
+        clock.addAndGet(5_000_000); page.fin();          // processFin after the wait
+        page.end(MamDiagnostics.Reason.COMPLETE);
+        String end = logs.get(1);
+        assertTrue(end.contains("fin_wait_us=5000"));
+        assertTrue(end.contains("iq_to_fin_us=7000"));
+    }
+    @Test public void finWithoutFinReceivedLeavesWaitUnset() {
+        List<String> logs = new ArrayList<>(); var page = MamDiagnostics.testing(() -> 1000L, logs::add);
+        page.sent(false, 50); page.fin(); page.end(MamDiagnostics.Reason.COMPLETE);
+        assertTrue(logs.get(1).contains("fin_wait_us=-1"));
+    }
     @Test public void releaseFactoryDoesNotTouchClockOrEmitLogs() {
         // Covers the explicit disabled instance without depending on this JVM build's DEBUG value.
         try {

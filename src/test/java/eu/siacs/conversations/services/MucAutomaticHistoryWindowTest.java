@@ -407,7 +407,7 @@ public class MucAutomaticHistoryWindowTest {
     }
 
     @Test
-    public void cursorOnlyPassStopsAfterThreePagesAndResumesFromDurableCursor() throws Exception {
+    public void cursorOnlyPassAutoResumesAfterBudgetAndCompletesFromDurableCursor() throws Exception {
         final var h = expiredAnchor();
         h.service.archiveTimeOffset = null;
         h.join();
@@ -416,7 +416,10 @@ public class MucAutomaticHistoryWindowTest {
             h.result(page, page + 1);
             h.finishMessages(page, false, page + 1, page + 1);
         }
-        assertEquals(3, h.service.mamRequests.size());
+        // Three pages exhaust the pass budget. Confirmed progress resumes automatically from the
+        // durable cursor instead of going idle until a reconnect or manual retry.
+        assertEquals(4, h.service.mamRequests.size());
+        assertEquals("archive-3", h.cursor(3, "after"));
         assertEquals(3, h.service.rows.size());
         assertTrue(h.f.room.getMucDeferredHistory().isEmpty());
         assertNull(h.f.room.getMucRecoveryState().progress(0, MAM));
@@ -424,17 +427,82 @@ public class MucAutomaticHistoryWindowTest {
         assertEquals("archive-3", progress.after());
         assertTrue(progress.continuousFromAnchor());
 
+        h.result(3, 4);
+        h.finishMessages(3, true, 4, 4);
+        assertEquals(4, h.service.mamRequests.size());
+        assertTrue(h.service.rows.containsKey("archive-4"));
+        assertNull(h.f.room.getMucRecoveryState());
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
+                h.service.getMucHistoryRecoveryState(h.f.room));
+    }
+
+    @Test
+    public void repeatedCursorCycleAcrossAutomaticResumeStops() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        final int[] cycle = {1, 2, 3, 4};
+        // A server that replays the same four cursors must be detected as a boundary, not
+        // auto-resumed forever. Feed only while the recovery still has an unanswered request; the
+        // cap bounds the loop so a regression cannot hang the test.
+        for (int page = 0; page < 12 && page < h.service.mamRequests.size(); page++) {
+            final int n = cycle[page % cycle.length];
+            h.result(page, n);
+            h.finishMessages(page, false, n, n);
+        }
+        // The repeated cursor was rejected as a boundary: the recovery stopped well before the cap
+        // and scheduled no further automatic resume.
+        assertTrue("recovery must stop on a repeated cursor, saw " + h.service.mamRequests.size()
+                + " requests", h.service.mamRequests.size() <= 8);
+    }
+
+    @Test
+    public void cursorOnlyBudgetIsPerPassAcrossProcessRestart() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        for (int page = 0; page < 3; page++) {
+            assertEquals(page == 0 ? "deep-anchor" : "archive-" + page, h.cursor(page, "after"));
+            h.result(page, page + 1);
+            h.finishMessages(page, false, page + 1, page + 1);
+        }
+        // The pass budget is exhausted and an automatic resume is in flight. Simulate a process
+        // restart before its FIN: the durable cursor survives and a fresh pass gets a fresh budget.
+        assertEquals(4, h.service.mamRequests.size());
+        assertEquals("archive-3", h.f.room.getMucRecoveryState().progress(0, MAM, true).after());
+
         final var reopened = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
         reopened.service.archiveTimeOffset = null;
         reopened.join();
         assertEquals("archive-3", reopened.cursor(0, "after"));
-        reopened.result(0, 4);
-        reopened.finishMessages(0, true, 4, 4);
-        assertEquals(1, reopened.service.mamRequests.size());
-        assertTrue(reopened.service.rows.containsKey("archive-4"));
-        assertNull(reopened.f.room.getMucRecoveryState());
+        for (int page = 0; page < 3; page++) {
+            assertEquals("archive-" + (page + 3), reopened.cursor(page, "after"));
+            reopened.result(page, page + 4);
+            reopened.finishMessages(page, false, page + 4, page + 4);
+        }
+        // Three full pages in the fresh pass, then the budget yields again (4th auto-resumed page).
+        assertEquals(4, reopened.service.mamRequests.size());
+        assertEquals("archive-6", reopened.f.room.getMucRecoveryState().progress(0, MAM, true).after());
+    }
+
+    @Test
+    public void cursorOnlyLongArchiveAutoResumesAcrossMultiplePassBudgets() throws Exception {
+        final var h = expiredAnchor();
+        h.service.archiveTimeOffset = null;
+        h.join();
+        // Seven pages span three pass budgets (3 + 3 + 1). Each exhausted budget yields and
+        // auto-resumes from the durable cursor without any reconnect or manual retry.
+        final int total = 7;
+        for (int page = 0; page < total; page++) {
+            assertEquals(page == 0 ? "deep-anchor" : "archive-" + page, h.cursor(page, "after"));
+            h.result(page, page + 1);
+            h.finishMessages(page, page == total - 1, page + 1, page + 1);
+        }
+        assertEquals(total, h.service.mamRequests.size());
+        assertEquals(total, h.service.rows.size());
+        assertNull(h.f.room.getMucRecoveryState());
         assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
-                reopened.service.getMucHistoryRecoveryState(reopened.f.room));
+                h.service.getMucHistoryRecoveryState(h.f.room));
     }
 
     @Test
@@ -713,17 +781,20 @@ public class MucAutomaticHistoryWindowTest {
     }
 
     @Test
-    public void oldWithheldMessageKeepsWarningEvenOutsideAutomaticWindow() throws Exception {
+    public void oldWithheldMessageDoesNotKeepAutomaticSyncIncomplete() throws Exception {
         final var h = new MamTestHarness();
         h.join();
         h.finish(0, true, null, null);
+        // A withheld message 20 days old is outside the automatic window. It stays available for
+        // manual repair but the proven last 5 days report a successful automatic synchronization.
         h.f.room.setUnavailableDeferredMamArchive(new eu.siacs.conversations.entities.Conversation.DeferredMamStats(
                 1, h.floorTime - TimeUnit.DAYS.toMillis(20)));
         assertTrue(h.f.room.hasUnavailableDeferredMamArchive());
         assertEquals(XmppConnectionService.MucArchiveCoverage.COVERED_WITH_HISTORICAL_UNRESOLVED,
                 h.service.getMucArchiveCoverage(h.f.room));
-        assertEquals(XmppConnectionService.MucHistoryRecoveryState.INCOMPLETE,
+        assertEquals(XmppConnectionService.MucHistoryRecoveryState.NONE,
                 h.service.getMucHistoryRecoveryState(h.f.room));
+        // A withheld message inside the window still blocks the automatic indicator.
         h.f.room.setUnavailableDeferredMamArchive(new eu.siacs.conversations.entities.Conversation.DeferredMamStats(
                 2, h.floorTime));
         assertEquals(XmppConnectionService.MucArchiveCoverage.COVERED_WITH_UNRESOLVED,

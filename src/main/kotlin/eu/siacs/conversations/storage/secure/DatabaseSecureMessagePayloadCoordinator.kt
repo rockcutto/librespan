@@ -1605,6 +1605,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         plaintextUtf8: ByteArray,
     ) {
         val search = searchCoordinator ?: return
+        if (databaseBackend.isMamCorrectionPayload(reference.accountUuid, reference.messageUuid)) return
         search.replaceMessage(reference.accountUuid, reference.messageUuid, decodeIndexPlaintext(plaintextUtf8))
     }
 

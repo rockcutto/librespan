@@ -65,6 +65,7 @@ import eu.siacs.conversations.xml.Element;
 import eu.siacs.conversations.xml.LocalizedContent;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MucCorrectionAuthor;
 import eu.siacs.conversations.xmpp.XmppConnection;
 import eu.siacs.conversations.xmpp.MamArchiveIdentity;
 import eu.siacs.conversations.xmpp.MucModerationProtocol;
@@ -257,6 +258,14 @@ public class MessageParser extends AbstractParser
         Jid result =
                 item == null ? null : Jid.Invalid.getNullForInvalid(item.getAttributeAsJid("jid"));
         return result != null ? result : fallback;
+    }
+
+    private static Jid archivedMucAuthor(Element message) {
+        // Live presence can belong to a subsequent owner of the nickname.
+        final var user = message.findChildEnsureSingle("x", Namespace.MUC_USER);
+        final var item = user == null ? null : user.findChildEnsureSingle("item", Namespace.MUC_USER);
+        final var jid = item == null ? null : Jid.Invalid.getNullForInvalid(item.getAttributeAsJid("jid"));
+        return jid == null ? null : jid.asBareJid();
     }
 
     private static boolean clientMightSendHtml(Account account, Jid from) {
@@ -810,6 +819,7 @@ public class MessageParser extends AbstractParser
         long mamParseStarted = 0;
         Long archiveTimestamp = null;
         MamArchiveIdentity.RoomId historicalRoomId = null;
+        MessageArchiveService.CorrectionReplayIdentity correctionReplay = null;
         DatabaseBackend.DeferredMamArchive deferredArchive = null;
         try {
         mamParseStarted = query == null ? 0 : query.diagnostics.resultStarted();
@@ -823,9 +833,10 @@ public class MessageParser extends AbstractParser
             }
             timestamp = f.second;
             packet = f.first;
+            final var archiveReplace = packet.getExtension(Replace.class);
             final boolean mam2RoomCorrection = query.muc() && query.version == MessageArchiveService.Version.MAM_2
                     && packet.getType() == im.conversations.android.xmpp.model.stanza.Message.Type.GROUPCHAT
-                    && packet.getExtension(Replace.class) != null;
+                    && archiveReplace != null;
             if (query.muc()) {
                 archiveTimestamp = mam2RoomCorrection && !hasUniqueArchiveDelay(result) ? null : archiveDelayTime(result);
                 if (archiveTimestamp != null) timestamp = archiveTimestamp;
@@ -859,7 +870,10 @@ public class MessageParser extends AbstractParser
                 mamOutcome(query, mamResult, false, MamDiagnostics.Reason.BOUNDARY);
                 return;
             }
-            if (!query.acceptsHistoryTimestamp(archiveTimestamp)) {
+            final boolean correctionPolicySkip = mam2RoomCorrection && !Strings.isNullOrEmpty(archiveReplace.getId())
+                    && !query.isGapCursorLookup() && !query.isIdentityRepair()
+                    && archiveTimestamp != null && query.excludesArchivedCorrection(archiveTimestamp);
+            if (!correctionPolicySkip && !query.acceptsHistoryTimestamp(archiveTimestamp)) {
                 final boolean correctionTimeMissing = mam2RoomCorrection && (archiveTimestamp == null || archiveTimestamp <= 0);
                 mamOutcome(query, mamResult, false, correctionTimeMissing ? MamDiagnostics.Reason.EDIT_ARCHIVE_TIME_MISSING
                         : query.isDeferredHistoryPage() ? MamDiagnostics.Reason.BOUNDARY
@@ -885,6 +899,38 @@ public class MessageParser extends AbstractParser
                 mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_ROOM_CONFLICT);
                 return;
             }
+            if (correctionPolicySkip) {
+                // The admitted archive UID still participates in FIN validation. Retention excludes its payload.
+                skipMamCorrectionByPolicy(query, mamResult);
+                return;
+            }
+            if (mam2RoomCorrection && archiveReplace.getId() != null
+                    && archiveTimestamp != null && archiveTimestamp > 0) {
+                final var authorOccupant = packet.getOnlyExtension(OccupantId.class);
+                final var options = query.getConversation().getMucOptions();
+                correctionReplay = new MessageArchiveService.CorrectionReplayIdentity(
+                        packet.getFrom(), archiveReplace.getId(), archiveTimestamp,
+                        historicalRoomId == null ? null : historicalRoomId.id(),
+                        authorOccupant == null ? null : options.acceptedOccupantId(authorOccupant.getId()),
+                        archivedMucAuthor(packet));
+            }
+            final var withdrawnCorrection = correctionReplay == null ? null : query.withdrawnCorrectionIdentity(serverMsgId);
+            if (!query.acceptsCorrectionReplay(serverMsgId, correctionReplay)
+                    || withdrawnCorrection != null && !withdrawnCorrection.equals(correctionReplay)) {
+                mamOutcome(query, mamResult, false, MamDiagnostics.Reason.EDIT_EVIDENCE_CONFLICT);
+                return;
+            }
+            if (withdrawnCorrection != null
+                    || !query.isCorrectionLookup() && query.isSettledCorrection(serverMsgId, correctionReplay)) {
+                query.acknowledgeSettledCorrection(serverMsgId, correctionReplay);
+                mamOutcome(mamResult, true);
+                return;
+            }
+            if (query.isCorrectionLookup() && !isCorrectionLookupEvidence(query, packet,
+                    archiveReplace, historicalRoomId, archiveTimestamp)) {
+                mamOutcome(mamResult, true); // An evidence query does not import unrelated history.
+                return;
+            }
             if (query.isGapCursorLookup()) {
                 final String roomId = MucModerationProtocol.roomStanzaId(packet, query.getWith());
                 mamOutcome(query, mamResult, query.acceptGapCursorEvidence(serverMsgId, roomId, packet.getFrom()),
@@ -905,6 +951,11 @@ public class MessageParser extends AbstractParser
             if (query.isRecoveryPreview() && !isSafeRecentRecoveryOriginal(query.getConversation(), packet)) {
                 // Apply corrections, receipts, retractions and OMEMO only in the chronological pass.
                 deferMamPreview(query, mamResult, serverMsgId);
+                return;
+            }
+            if (correctionReplay != null && finishCorrectionStaging(query, mamResult,
+                    query.retireWithdrawnCorrectionReplay(serverMsgId,
+                            () -> ownsInboundStream.getAsBoolean() && query.ownsMucResult() && mamResult.isOpen()))) {
                 return;
             }
             if (handleErrorMessage(account, packet)) {
@@ -1704,8 +1755,14 @@ public class MessageParser extends AbstractParser
                 }
                 final Jid fallback = mucOptions.getTrueCounterpart(counterpart);
                 Jid trueCounterpart;
-                if (message.getEncryption() == Message.ENCRYPTION_AXOLOTL) {
+                if (correctionReplay != null) {
+                    message.setOccupantId(correctionReplay.occupantId());
+                    trueCounterpart = correctionReplay.realSender();
+                } else if (message.getEncryption() == Message.ENCRYPTION_AXOLOTL) {
                     trueCounterpart = message.getTrueCounterpart();
+                } else if (query != null && query.muc() && isTypeGroupChat
+                        && query.version == MessageArchiveService.Version.MAM_2) {
+                    trueCounterpart = archivedMucAuthor(packet);
                 } else if (query != null && query.safeToExtractTrueCounterpart()) {
                     trueCounterpart = getTrueCounterpart(mucUserElement, fallback);
                 } else {
@@ -1746,7 +1803,18 @@ public class MessageParser extends AbstractParser
                         && replace != null && replace.getId() != null && query != null && query.muc()
                         && query.version == MessageArchiveService.Version.MAM_2
                         && query.getConversation() == conversation;
-                final List<Message> scopedTargets = conversationMultiMode && isTypeGroupChat
+                if (verifyArchiveCorrection && correctionReplay == null) {
+                    mamOutcome(query, mamResult, false, MamDiagnostics.Reason.EDIT_ARCHIVE_TIME_MISSING);
+                    return;
+                }
+                if (verifyArchiveCorrection && !correctionReplay.author().isVerified()) {
+                    mamOutcome(query, mamResult, false, MamDiagnostics.Reason.EDIT_AUTHOR_UNVERIFIED);
+                    return;
+                }
+                final List<Message> scopedTargets = verifyArchiveCorrection
+                        ? mXmppConnectionService.databaseBackend.getMamCorrectionTargets(
+                                conversation, replacementId, correctionReplay.author())
+                        : conversationMultiMode && isTypeGroupChat
                         ? mXmppConnectionService.databaseBackend.getScopedMucClientIdCandidates(
                                 conversation, replacementId, null, counterpart,
                                 conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()), null)
@@ -1756,19 +1824,17 @@ public class MessageParser extends AbstractParser
                     return;
                 }
                 Message replacedMessage =
-                        conversation.findMessageWithRemoteIdAndCounterpart(
+                        verifyArchiveCorrection ? null : conversation.findMessageWithRemoteIdAndCounterpart(
                                 replacementId,
                                 counterpart,
                                 message.getStatus() == Message.STATUS_RECEIVED,
                                 message.isCarbon());
                 if (verifyArchiveCorrection && scopedTargets.size() == 1) {
                     final Message durableTarget = scopedTargets.get(0);
-                    if (replacedMessage == null || !durableTarget.getUuid().equals(replacedMessage.getUuid())) {
-                        final Message attached = conversation.findMessageWithUuid(durableTarget.getUuid());
-                        replacedMessage = attached == null ? durableTarget : attached;
-                    }
+                    final Message attached = conversation.findMessageWithUuid(durableTarget.getUuid());
+                    replacedMessage = attached == null ? durableTarget : attached;
                 }
-                if (replacedMessage == null) {
+                if (replacedMessage == null && !verifyArchiveCorrection) {
                     // Archive corrections must not depend on the current in-memory timeline page.
                     // This is an exact conversation-scoped identity lookup, never a body/time scan.
                     final Message archived =
@@ -1791,6 +1857,14 @@ public class MessageParser extends AbstractParser
                                 account.getUuid(), List.of(replacedMessage));
                     }
                 }
+                if (verifyArchiveCorrection && replacedMessage == null && correctionReplay != null
+                        && !replacementId.isBlank()) {
+                    final var staged = query.awaitCorrectionDependency(serverMsgId, correctionReplay, message,
+                            null, null, () -> ownsInboundStream.getAsBoolean() && query.ownsMucResult() && mamResult.isOpen());
+                    if (finishCorrectionStaging(query, mamResult, staged)) {
+                        return;
+                    }
+                }
                 if (replacedMessage != null) {
                     replacedMamEditTargetMissing = false;
                     final boolean fingerprintsMatch =
@@ -1810,6 +1884,10 @@ public class MessageParser extends AbstractParser
                                     && replacedMessage
                                             .getOccupantId()
                                             .equals(message.getOccupantId());
+                    final boolean authorMatches = verifyArchiveCorrection
+                            ? correctionReplay.author().matches(MucCorrectionAuthor.of(
+                                    conversation, scopedTargets.get(0)))
+                            : trueCountersMatch || occupantIdMatch;
                     final boolean mucUserMatches =
                             query == null
                                     && replacedMessage.sameMucUser(
@@ -1820,24 +1898,54 @@ public class MessageParser extends AbstractParser
                             : null;
                     final String roomEditProof = roomEditId == null ? null : "room/" + roomEditId;
                     if (verifyArchiveCorrection) {
+                        if (!query.acceptsCorrectionTarget(serverMsgId, message, replacedMessage)) {
+                            finishIncomingMucEdit(query, mamResult, IncomingMucEditResult.EVIDENCE_CONFLICT);
+                            return;
+                        }
                         final String archiveRoomSid = historicalRoomId == null ? null : historicalRoomId.id();
                         if (archiveRoomSid != null && !archiveRoomSid.equals(message.getRoomStanzaId())) {
                             finishIncomingMucEdit(query, mamResult, IncomingMucEditResult.EVIDENCE_CONFLICT);
                             return;
                         }
-                        final var outcome = mXmppConnectionService.replaceIncomingProtectedMucEdit(
-                                conversation, replacedMessage, message, replacementId,
-                                archiveTimestamp == null ? 0 : archiveTimestamp, serverMsgId,
-                                archiveRoomSid == null ? null : "room/" + archiveRoomSid, true,
-                                () -> ownsInboundStream.getAsBoolean() && query.ownsMucResult() && mamResult.isOpen(),
-                                query::observeCorrectionRevisionMismatch);
+                        final long editTime = archiveTimestamp == null ? 0 : archiveTimestamp;
+                        final String editProof = archiveRoomSid == null ? null : "room/" + archiveRoomSid;
+                        final java.util.function.BooleanSupplier admission = () ->
+                                ownsInboundStream.getAsBoolean() && query.ownsMucResult() && mamResult.isOpen();
+                        if (query.isCorrectionLookup()) {
+                            final var confirmation = mXmppConnectionService.confirmArchivedMucEdit(
+                                    conversation, replacedMessage, message, replacementId, editTime, serverMsgId,
+                                    editProof, admission, query::observeCorrectionRevisionMismatch);
+                            finishIncomingMucEdit(query, mamResult, confirmation == null
+                                    ? IncomingMucEditResult.RETRYABLE_FAILURE : confirmation);
+                            return;
+                        }
+                        final var outcome = mXmppConnectionService.replaceIncomingProtectedMucEdit(conversation,
+                                replacedMessage, message, replacementId, editTime, serverMsgId, editProof, true,
+                                admission, query::observeCorrectionRevisionMismatch);
                         if (outcome != null) {
+                            if (outcome.isDurable()) {
+                                if (!query.confirmCorrectionReplay(serverMsgId)) {
+                                    mamOutcome(query, mamResult, false, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                                    return;
+                                }
+                                if (!query.isDurableMucRecovery()) {
+                                    mXmppConnectionService.retryStoredCorrectionsFor(conversation, replacedMessage);
+                                }
+                            } else if (outcome == IncomingMucEditResult.STORED_ORDER_UNKNOWN && correctionReplay != null) {
+                                final String targetUuid = replacedMessage.getUuid();
+                                final String storedSid = unconfirmedMucEditRoomId(conversation, targetUuid);
+                                final var staged = query.awaitCorrectionDependency(serverMsgId, correctionReplay,
+                                        message, targetUuid, storedSid, admission);
+                                if (finishCorrectionStaging(query, mamResult, staged)) {
+                                    return;
+                                }
+                            }
                             finishIncomingMucEdit(query, mamResult, outcome);
                             return;
                         }
                     }
                     if (query != null && query.muc() && isTypeGroupChat
-                            && fingerprintsMatch && (trueCountersMatch || occupantIdMatch)) {
+                            && fingerprintsMatch && authorMatches) {
                         final var rows = mXmppConnectionService.databaseBackend.getMessagesByLocalUuids(
                                 conversation, List.of(replacedMessage.getUuid()));
                         if (rows == null || rows.size() != 1) {
@@ -1847,8 +1955,8 @@ public class MessageParser extends AbstractParser
                         final Message head = rows.get(0);
                         if (head.containsIncomingCorrection(message.getServerMsgId(), roomEditProof)
                                 || head.isModerated() || head.isRetracted()) {
-                            mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(head),
-                                    MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                            mamCorrectionOutcome(query, mamResult, serverMsgId,
+                                    mXmppConnectionService.isMamMessagePersisted(head));
                             return;
                         }
                         if (head.edited() || replacedMessage.edited()) {
@@ -1859,14 +1967,14 @@ public class MessageParser extends AbstractParser
                                 return;
                             }
                             if (archiveTimestamp < knownTime) {
-                                mamOutcome(query, mamResult, mXmppConnectionService.isMamMessagePersisted(head),
-                                        MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                                mamCorrectionOutcome(query, mamResult, serverMsgId,
+                                        mXmppConnectionService.isMamMessagePersisted(head));
                                 return;
                             }
                         }
                     }
                     final boolean authorizedTarget = fingerprintsMatch
-                            && (trueCountersMatch || occupantIdMatch || !conversationMultiMode || mucUserMatches);
+                            && (authorMatches || !conversationMultiMode || mucUserMatches);
                     if (authorizedTarget && conversationMultiMode && isTypeGroupChat && !verifyArchiveCorrection) {
                         final String smSlot = query == null && roomEditProof == null
                                 ? account.getXmppConnection().inboundMucDeliveryUuid() : null;
@@ -1947,7 +2055,7 @@ public class MessageParser extends AbstractParser
                                             eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                                         final boolean saved = mXmppConnectionService.updateMamMessage(replacedMessage, uuid);
                                         if (!saved) replacedMessage.setUuid(uuid);
-                                        mamOutcome(query, mamResult, saved, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+                                        mamCorrectionOutcome(query, mamResult, serverMsgId, saved);
                                     } else {
                                         mXmppConnectionService.updateMessage(replacedMessage, uuid);
                                     }
@@ -1975,7 +2083,7 @@ public class MessageParser extends AbstractParser
                         if (mamResult != null ||
                                 eu.siacs.conversations.storage.secure.OmemoSessionWriteGuard.hasInboundMutation()) {
                             final boolean rejectedByIdentity = !fingerprintsMatch
-                                    || !(trueCountersMatch || occupantIdMatch || !conversationMultiMode || mucUserMatches);
+                                    || !(authorMatches || !conversationMultiMode || mucUserMatches);
                             mamOutcome(query, mamResult, rejectedByIdentity
                                     || (duplicate && mXmppConnectionService.isMamMessagePersisted(
                                             conversation.findDuplicateMessage(message))),
@@ -2238,10 +2346,22 @@ public class MessageParser extends AbstractParser
                                 deferMamPreview(query, mamResult, archiveId);
                                 return;
                             }
+                            // A weak identity whose sender, verified content and time match an
+                            // existing original is a logical duplicate, not a rejection: it must
+                            // not block the page checkpoint.
+                            if (weak != null && weak.peer() != null
+                                    && weakIdentityDuplicate(conversation, message, weak.peer())) {
+                                query.noteMucResult(mamResult, MamDiagnostics.Disposition.DUPLICATE);
+                                mamOutcome(query, mamResult, true, null);
+                                return;
+                            }
                             if (restriction != null) {
                                 query.observeArchivePersistence(restriction);
-                                mamOutcome(query, mamResult, false, conflict);
-                                return;
+                                if (restriction != MamDiagnostics.ArchivePersistence.MESSAGE_TYPE
+                                        || weak == null) {
+                                    mamOutcome(query, mamResult, false, conflict);
+                                    return;
+                                }
                             }
                             if (weak != null && weak.peer() != null && roomId == null && deferredSupported
                                     && XmppConnectionService.isProtectedTextCandidate(message)) {
@@ -2510,6 +2630,9 @@ public class MessageParser extends AbstractParser
                     throw new XmppConnection.InboundPersistenceException();
                 }
                 return;
+            }
+            if (conversationMultiMode && isTypeGroupChat && (query == null || !query.isDurableMucRecovery())) {
+                mXmppConnectionService.retryStoredCorrectionsFor(conversation, message);
             }
 
             // The original may arrive after its retraction (MAM/live).
@@ -3461,7 +3584,7 @@ public class MessageParser extends AbstractParser
                     MucJoinDiagnostics.LegacyReplayDecision.TIME, "clear-floor", null, 0);
         }
         final Jid sender = replay.getCounterpart();
-        final String clientId = replay.getRemoteMsgId();
+        final String clientId = Strings.isNullOrEmpty(replay.getRemoteMsgId()) ? null : replay.getRemoteMsgId();
         final String body = replay.getBody();
         if (sender == null) {
             return legacyReplayDecision(room, replay,
@@ -3475,11 +3598,7 @@ public class MessageParser extends AbstractParser
             return legacyReplayDecision(room, replay,
                     MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "wrong-room", null, 0);
         }
-        if (Strings.isNullOrEmpty(clientId)) {
-            return legacyReplayDecision(room, replay,
-                    MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "no-client-id", null, 0);
-        }
-        if (clientId.length() > 1024) {
+        if (clientId != null && clientId.length() > 1024) {
             return legacyReplayDecision(room, replay,
                     MucJoinDiagnostics.LegacyReplayDecision.SHAPE, "client-id-too-long", null, 0);
         }
@@ -3533,7 +3652,7 @@ public class MessageParser extends AbstractParser
         boolean clientIdSeen = false;
         boolean counterpartSeen = false;
         for (final var key : window.keys()) {
-            if (!clientId.equals(key.clientId())) continue;
+            if (!Objects.equals(clientId, key.clientId())) continue;
             clientIdSeen = true;
             if (!sender.equals(key.sender())) continue;
             counterpartSeen = true;
@@ -3577,7 +3696,7 @@ public class MessageParser extends AbstractParser
                             && (replayTrue == null || expectedSelf.equals(replayTrue))
                     : Objects.equals(rowTrue, replayTrue);
             final boolean frozen = window.keys().stream().anyMatch(key -> row.getUuid().equals(key.uuid())
-                    && row.getTimeSent() == key.timestamp() && clientId.equals(key.clientId())
+                    && row.getTimeSent() == key.timestamp() && Objects.equals(clientId, key.clientId())
                     && sender.equals(key.sender()));
             if (!remaining.remove(row.getUuid())) {
                 return legacyReplayDecision(room, replay,
@@ -3607,7 +3726,7 @@ public class MessageParser extends AbstractParser
                 return legacyReplayDecision(room, replay,
                         MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "frozen-key", branch, ids.size());
             }
-            if (!clientId.equals(eu.siacs.conversations.entities.MucJoinAttempt.legacyReplayClientId(row))) {
+            if (!Objects.equals(clientId, eu.siacs.conversations.entities.MucJoinAttempt.legacyReplayClientId(row))) {
                 return legacyReplayDecision(room, replay,
                         MucJoinDiagnostics.LegacyReplayDecision.IDENTITY, "client-id", branch, ids.size());
             }
@@ -3745,6 +3864,49 @@ public class MessageParser extends AbstractParser
                 && !roomId.equals(candidate.getRoomStanzaId());
     }
 
+    /**
+     * A weakly-identified MAM result is a logical duplicate only when the sender full JID, the
+     * verified stored content and the timestamp all agree. Client id is optional. Never matches on
+     * a conflicting authoritative id, and never authorizes a mutation of the existing row.
+     */
+    private boolean weakIdentityDuplicate(Conversation room, Message replay, Message peer) {
+        if (peer == null || replay.getCounterpart() == null || peer.getCounterpart() == null) return false;
+        if (!MamArchiveIdentity.isOriginalText(replay) || !MamArchiveIdentity.isOriginalText(peer)) return false;
+        if (replay.getTimeSent() <= 0 || peer.getTimeSent() <= 0) return false;
+        if (!replay.getCounterpart().equals(peer.getCounterpart())) return false;
+        if (Math.abs(replay.getTimeSent() - peer.getTimeSent()) > 1_000L) return false;
+        final String body = replay.getBody();
+        if (Strings.isNullOrEmpty(body)) return false;
+        return mXmppConnectionService.verifyLegacyReplayContent(room, List.of(peer), body)
+                == XmppConnectionService.LegacyReplayContent.MATCH;
+    }
+
+    private String unconfirmedMucEditRoomId(Conversation room, String targetUuid) {
+        final var rows = mXmppConnectionService.databaseBackend.getMessagesByLocalUuids(room, List.of(targetUuid));
+        return rows.size() == 1 ? rows.get(0).latestUnconfirmedRoomEditId() : null;
+    }
+
+    private static boolean finishCorrectionStaging(MessageArchiveService.Query query,
+            eu.siacs.conversations.services.MamPersistenceBarrier.Result result,
+            MessageArchiveService.CorrectionAdmission staged) {
+        if (staged == MessageArchiveService.CorrectionAdmission.DEFERRED) return false;
+        switch (staged) {
+            case ALREADY_SETTLED -> mamOutcome(result, true);
+            case POLICY_SKIP -> skipMamCorrectionByPolicy(query, result);
+            case UNSUPPORTED -> mamOutcome(query, result, false, MamDiagnostics.Reason.EDIT_PAYLOAD_UNSUPPORTED);
+            case AUTHOR_UNVERIFIED -> mamOutcome(query, result, false, MamDiagnostics.Reason.EDIT_AUTHOR_UNVERIFIED);
+            case NOT_DURABLE -> mamOutcome(query, result, false, MamDiagnostics.Reason.EDIT_NOT_DURABLE);
+            case DEFERRED -> throw new AssertionError(staged);
+        }
+        return true;
+    }
+
+    private static void skipMamCorrectionByPolicy(MessageArchiveService.Query query,
+            eu.siacs.conversations.services.MamPersistenceBarrier.Result result) {
+        query.noteMucResult(result, MamDiagnostics.Disposition.POLICY);
+        mamOutcome(result, true);
+    }
+
     private static void finishIncomingMucEdit(MessageArchiveService.Query query,
             eu.siacs.conversations.services.MamPersistenceBarrier.Result result, IncomingMucEditResult outcome) {
         if (query == null && outcome.requiresLiveReplay()) throw new XmppConnection.InboundPersistenceException();
@@ -3758,6 +3920,12 @@ public class MessageParser extends AbstractParser
             case EVIDENCE_CONFLICT -> MamDiagnostics.Reason.EDIT_EVIDENCE_CONFLICT;
             default -> MamDiagnostics.Reason.EDIT_NOT_DURABLE;
         });
+    }
+
+    private static void mamCorrectionOutcome(MessageArchiveService.Query query,
+            eu.siacs.conversations.services.MamPersistenceBarrier.Result result, String archiveUid, boolean durable) {
+        mamOutcome(query, result, durable && (query == null || query.confirmCorrectionReplay(archiveUid)),
+                MamDiagnostics.Reason.EDIT_NOT_DURABLE);
     }
 
     private static void mamOutcome(MessageArchiveService.Query query,
@@ -3881,6 +4049,29 @@ public class MessageParser extends AbstractParser
             im.conversations.android.xmpp.model.stanza.Message packet) {
         return isOtherMucSender(room, packet) && packet.getBody() != null && packet.getBody().count == 1
                 && packet.getChildren().stream().allMatch(child -> isPreviewMetadata(packet, child));
+    }
+
+    private static boolean isCorrectionLookupEvidence(MessageArchiveService.Query query,
+            im.conversations.android.xmpp.model.stanza.Message packet, Replace correction,
+            MamArchiveIdentity.RoomId roomSid, long archiveTime) {
+        final Conversation room = query.getConversation();
+        // Keep own messages on the existing outgoing reflection path. This lookup cannot recreate a lost sent row.
+        // An inspected ABSENT SID is valid for an original admitted by its MAM UID.
+        if (!isOtherMucSender(room, packet) || roomSid == null) return false;
+        final var origin = packet.findChild("origin-id", Namespace.STANZA_IDS);
+        final String originId = origin == null ? null : origin.getAttribute("id");
+        final var occupant = packet.getOnlyExtension(OccupantId.class);
+        final var candidate = new MessageArchiveService.CorrectionLookupCandidate(
+                originId == null ? packet.getId() : originId,
+                correction == null ? null : correction.getId(), archiveTime, roomSid.id(),
+                new MucCorrectionAuthor(
+                        occupant == null ? null : room.getMucOptions().acceptedOccupantId(occupant.getId()),
+                        archivedMucAuthor(packet)));
+        if (correction != null && candidate.target() == null || !query.acceptsCorrectionLookupCandidate(candidate)) return false;
+        final var encrypted = packet.getOnlyExtension(Encrypted.class);
+        return (packet.getBody() != null || encrypted != null && encrypted.hasChild("payload"))
+                && packet.getChildren().stream().allMatch(child -> child == correction || child == encrypted
+                        || isPreviewMetadata(packet, child) || isPassiveArchiveMetadata(child));
     }
 
     private static boolean isDeferredArchiveStanza(Conversation room,

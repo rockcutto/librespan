@@ -34,6 +34,10 @@ public class Edit {
         return archiveTime;
     }
 
+    String getDeliveryProof() {
+        return deliveryProof;
+    }
+
     static String toJson(List<Edit> edits) throws JSONException {
         JSONArray jsonArray = new JSONArray();
         for (Edit edit : edits) {

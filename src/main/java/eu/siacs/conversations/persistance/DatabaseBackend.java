@@ -39,6 +39,7 @@ import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.services.ShortcutService;
 import eu.siacs.conversations.utils.Resolver;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MucCorrectionAuthor;
 import eu.siacs.conversations.xmpp.mam.MamReference;
 
 public interface DatabaseBackend extends SecureContentMetadataStore {
@@ -55,6 +56,30 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
 
     /** MAM recovery marker write must affect exactly one conversation row. */
     default boolean updateConversationForMam(Conversation.AttributeWrite write) { return false; }
+
+    default MamCorrectionObligation.Registration recordMamCorrection(Conversation room, MamCorrectionObligation correction,
+            java.util.function.BooleanSupplier admission) { return null; }
+    default boolean createMamCorrectionPayload(Message message, String accountUuid,
+            java.util.function.BooleanSupplier admission) { return false; }
+    default List<MamCorrectionObligation> getPendingMamCorrections(Conversation room, String namespace) {
+        return List.of();
+    }
+    default List<MamCorrectionObligation> getSettledMamCorrections(Conversation room, String namespace) {
+        return List.of();
+    }
+    default MamCorrectionObligation getWithdrawnMamCorrection(Conversation room, String namespace, String uid) { return null; }
+    default List<MamCorrectionObligation> expireMamCorrections(Conversation room, long policyFloor,
+            java.util.function.BooleanSupplier admission) { return List.of(); }
+    default Message getMamCorrectionPayload(Conversation room, MamCorrectionObligation correction) { return null; }
+    default boolean isMamCorrectionPayload(String accountUuid, String uuid) { return false; }
+    default boolean resetUnpublishedMamCorrectionPayload(Conversation room, MamCorrectionObligation correction,
+            java.util.function.BooleanSupplier admission) { return false; }
+    default boolean settleMamCorrection(Conversation room, String namespace, String uid,
+            java.util.function.BooleanSupplier admission) {
+        return settleMamCorrection(room, namespace, uid, false, admission);
+    }
+    default boolean settleMamCorrection(Conversation room, String namespace, String uid, boolean withdrawn,
+            java.util.function.BooleanSupplier admission) { return false; }
 
     /** Creates or confirms an owned pending attachment row before transport dispatch. */
     boolean prepareOutgoingAttachmentMessage(Message message, boolean insert);
@@ -100,6 +125,10 @@ public interface DatabaseBackend extends SecureContentMetadataStore {
     default List<Message> getScopedMucClientIdCandidates(Conversation room, String clientId,
             String alternateId, Jid sender, String occupantId, String roomId) {
         return getMamMucClientIdCandidates(room, clientId, sender);
+    }
+
+    default List<Message> getMamCorrectionTargets(Conversation room, String clientId, MucCorrectionAuthor author) {
+        return List.of();
     }
 
     /** Adds missing identity columns after the archive reader proves their relationship. */

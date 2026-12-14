@@ -23,7 +23,7 @@ public final class MamDiagnostics {
     public enum Reason {
         NEXT, COMPLETE, WINDOW_COVERED, TIMEOUT, ERROR, CAP, BOUNDARY, CANCEL, RECONNECT, FALLBACK,
         TIMEOUT_NO_RESULT, TIMEOUT_AWAITING_FIN, TIMEOUT_LOCAL_PROCESSING, SERVER_WAIT, GAP_COVERED, OLDER_RANGE_COVERED,
-        GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND, UNTRUSTED_WINDOW, RETENTION_CHANGED,
+        GAP_CURSOR_LOOKUP, GAP_CURSOR_RESOLVED, GAP_CURSOR_NOT_FOUND, GAP_DEGRADED_COVERAGE, UNTRUSTED_WINDOW, RETENTION_CHANGED,
         TRANSPORT_NOT_BOUND, TRANSPORT_STALE, TRANSPORT_WRITER_REJECTED, TRANSPORT_WRITE_FAILED,
         TRANSPORT_WRITE_PENDING, RESULT_REJECTED_BY_CLIENT, SCHEDULER_REJECTED, SERVICE_SHUTDOWN,
         RECENT, RECENT_FILTERED, PREVIEW_REPLAY, PREVIEW_REPLAY_MISSING, UNSTABLE, CURSOR_REJECTED, OWNER_CHANGED, CHECKPOINT,
@@ -43,7 +43,8 @@ public final class MamDiagnostics {
         RETRACTION_OCCUPANT_CONFLICT, RETRACTION_CAPACITY, RETRACTION_WRITE, REFLECTION_NOT_DURABLE,
         OMEMO_RESULT_UNAVAILABLE, EDIT_NOT_DURABLE, EDIT_TARGET_UNKNOWN, EDIT_ORDER_UNKNOWN,
         EDIT_ARCHIVE_TIME_MISSING, EDIT_STORED_ORDER_UNKNOWN, EDIT_ARCHIVE_TIME_TIED,
-        EDIT_DURABLE_REVISION_CHANGED, EDIT_HISTORY_LIMIT, EDIT_EVIDENCE_CONFLICT,
+        EDIT_DURABLE_REVISION_CHANGED, EDIT_HISTORY_LIMIT, EDIT_EVIDENCE_CONFLICT, EDIT_REPLAY_INCOMPLETE,
+        EDIT_DEPENDENCY_NOT_FOUND, EDIT_PAYLOAD_UNSUPPORTED, EDIT_LOOKUP_LIMIT, EDIT_AUTHOR_UNVERIFIED,
         CALL_RECORD_NOT_DURABLE,
         SCS_STORE_UNRESOLVED, SCS_REPLAY_MISMATCH, SCS_JOURNAL_CLEANUP, SCS_JOURNAL_FINALIZE,
         OMEMO_VAULT, OMEMO_PERSISTENCE
@@ -356,6 +357,11 @@ public final class MamDiagnostics {
                     + " proof=" + coverage + " pending_replay=" + pending);
         }
 
+        void gapContentRecovery(String trigger, int attempts, boolean resumedCursor) {
+            log("event=GAP_CONTENT_RECOVERY trigger=" + trigger + " gap_lookup_attempts=" + attempts
+                    + " resumed_cursor=" + resumedCursor);
+        }
+
         void page(Reason reason, int results, long savedPages) {
             log("event=PAGE phase=" + reason + " results=" + results + " saved_pages=" + savedPages);
         }
@@ -430,6 +436,14 @@ public final class MamDiagnostics {
 
         void retry(Reason reason, int attempt) {
             log("event=RETRY reason=" + reason + " attempt=" + attempt);
+        }
+
+        void correctionRetry(Reason reason) {
+            log("event=RETRY kind=CORRECTION reason=" + reason);
+        }
+
+        void ambiguousCorrectionDependency() {
+            log("event=EDIT_DEPENDENCY_AMBIGUOUS_TARGET");
         }
 
         void previewStop(Reason reason) {
@@ -536,7 +550,7 @@ public final class MamDiagnostics {
         private final Chain chain;
         private final long range;
         private final int page, attempt;
-        private long sent, iqToFin = -1, parse, persist, dispatch, duplicateLookup;
+        private long sent, finReceived = -1, iqToFin = -1, finWait = -1, parse, persist, dispatch, duplicateLookup;
         private int received, duplicates, writes, failedWrites, sends, processing;
         private boolean reverse, ended;
         private int requested;
@@ -601,7 +615,16 @@ public final class MamDiagnostics {
         }
         void fin() {
             if (chain == null) return;
-            synchronized (this) { iqToFin = begin() - sent; }
+            synchronized (this) {
+                iqToFin = begin() - sent;
+                if (finReceived >= 0) finWait = begin() - finReceived;
+            }
+        }
+
+        /** Marks the moment the FIN IQ was received, before any shared-queue wait begins. */
+        void finReceived() {
+            if (chain == null) return;
+            synchronized (this) { if (finReceived < 0) finReceived = begin(); }
         }
         public void event(Event event) {
             if (chain == null) return;
@@ -617,6 +640,7 @@ public final class MamDiagnostics {
                         + " duplicates=" + duplicates + " processing=" + processing
                         + " writes=" + writes + " failed_writes=" + failedWrites
                         + " iq_to_fin_us=" + (iqToFin < 0 ? -1 : iqToFin / 1000)
+                        + " fin_wait_us=" + (finWait < 0 ? -1 : finWait / 1000)
                         + " elapsed_us=" + (sends == 0 ? -1 : (begin() - sent) / 1000)
                         + " parse_us=" + parse / 1000 + " persist_us=" + persist / 1000
                         + " duplicate_lookup_us=" + duplicateLookup / 1000

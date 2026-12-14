@@ -8,17 +8,29 @@ import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.entities.Message;
 import eu.siacs.conversations.parser.MessageParser;
 import eu.siacs.conversations.persistance.DatabaseBackendStub;
+import eu.siacs.conversations.persistance.MamCorrectionObligation;
 import eu.siacs.conversations.services.MucJoinReliabilityTest.Fixture;
 import eu.siacs.conversations.services.MucJoinReliabilityTest.TestService;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadMode;
 import eu.siacs.conversations.storage.secure.SecureMessagePayloadCoordinator;
 import eu.siacs.conversations.storage.secure.SecureMessageTextRepository;
+import eu.siacs.conversations.storage.secure.SecureContentHandle;
+import eu.siacs.conversations.storage.secure.SecureContentMetadata;
+import eu.siacs.conversations.storage.secure.SecureContentObject;
+import eu.siacs.conversations.storage.secure.SecureContentReadSession;
+import eu.siacs.conversations.storage.secure.SecureContentReadState;
+import eu.siacs.conversations.storage.secure.SecureContentState;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadContext;
+import eu.siacs.conversations.storage.secure.SecureMessagePayloadReference;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.XmppConnection;
 import eu.siacs.conversations.xmpp.mam.MamReference;
 import im.conversations.android.xmpp.model.stanza.Iq;
 import java.io.IOException;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.lang.reflect.Proxy;
 import java.util.*;
 import java.util.function.Consumer;
@@ -48,12 +60,23 @@ final class MamTestHarness {
         var axolotl = Account.class.getDeclaredField("axolotlService");
         axolotl.setAccessible(true); axolotl.set(f.account, new AxolotlService(f.account, service));
         service.databaseBackend = new DatabaseBackendStub() {
+            @Override public boolean createMessageForMam(Message message) {
+                final var proof = message.getHistoricalDistinctInsert();
+                if (proof != null && !proof.admission().getAsBoolean()) return false;
+                service.readAtInsert.put(message.getServerMsgId(), message.isRead());
+                service.rows.put(message.getServerMsgId(), message);
+                service.simulatedCommitted.add(message.getUuid());
+                service.writes++;
+                return true;
+            }
             @Override public void updateConversation(Conversation c) {
                 if (service.failConversationWrite) throw new IllegalStateException("injected write failure");
                 service.saved = new ContentValues(c.getContentValues());
             }
             @Override public boolean updateConversationForMam(Conversation.AttributeWrite write) {
                 if (service.zeroConversationWrite) return false;
+                if (write.checksMamCorrectionObligations() && service.pendingCorrections.values().stream()
+                        .anyMatch(c -> c.archiveTime() >= write.mamCorrectionPolicyFloor())) return false;
                 if (service.failConversationWrite) throw new IllegalStateException("injected write failure");
                 String disk = service.saved == null ? write.insertAttributes()
                         : service.saved.getAsString(Conversation.ATTRIBUTES);
@@ -67,6 +90,49 @@ final class MamTestHarness {
                     throw new AssertionError(invalid);
                 }
             }
+            @Override public MamCorrectionObligation.Registration recordMamCorrection(Conversation room, MamCorrectionObligation correction,
+                    java.util.function.BooleanSupplier admission) {
+                if (!admission.getAsBoolean()) return null;
+                final var settled = service.settledCorrections.get(correction.uid());
+                if (settled != null) return new MamCorrectionObligation.Registration(settled, true);
+                final var stored = service.pendingCorrections.computeIfAbsent(correction.uid(), ignored -> correction);
+                return new MamCorrectionObligation.Registration(stored, false);
+            }
+            @Override public List<MamCorrectionObligation> getPendingMamCorrections(Conversation room, String namespace) {
+                return service.pendingCorrections.values().stream().filter(c -> namespace.equals(c.namespace())).toList();
+            }
+            @Override public List<MamCorrectionObligation> getSettledMamCorrections(Conversation room, String namespace) {
+                return service.settledCorrections.values().stream().filter(c -> namespace.equals(c.namespace())).toList();
+            }
+            @Override public MamCorrectionObligation getWithdrawnMamCorrection(Conversation room, String namespace, String uid) {
+                return service.withdrawnCorrections.get(uid);
+            }
+            @Override public List<MamCorrectionObligation> expireMamCorrections(Conversation room, long floor,
+                    java.util.function.BooleanSupplier admission) {
+                if (!admission.getAsBoolean()) return List.of();
+                final var expired = service.pendingCorrections.values().stream().filter(c -> c.archiveTime() < floor).toList();
+                expired.forEach(c -> service.pendingCorrections.remove(c.uid()));
+                return expired;
+            }
+            @Override public Message getMamCorrectionPayload(Conversation room, MamCorrectionObligation correction) {
+                return service.correctionPayloads.get(correction.payloadUuid());
+            }
+            @Override public void deleteMessageInConversation(Conversation room, Message message) {
+                service.correctionPayloads.remove(message.getUuid());
+            }
+            @Override public List<eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction> getUnverifiedMucRetractions(
+                    Conversation room, String sid) {
+                return service.pendingCorrectionRetractions.getOrDefault(sid, List.of());
+            }
+            @Override public boolean settleMamCorrection(Conversation room, String namespace, String uid, boolean withdrawn,
+                    java.util.function.BooleanSupplier admission) {
+                if (!admission.getAsBoolean()) return false;
+                final var settled = service.pendingCorrections.remove(uid);
+                if (settled == null) return service.settledCorrections.containsKey(uid);
+                service.settledCorrections.put(uid, settled);
+                if (withdrawn) service.withdrawnCorrections.put(uid, settled);
+                return true;
+            }
             @Override public ArrayList<Message> getMessagesByLocalUuids(
                     eu.siacs.conversations.entities.Conversational c, Collection<String> ids) {
                 ArrayList<Message> found = new ArrayList<>();
@@ -77,8 +143,14 @@ final class MamTestHarness {
             }
             @Override public eu.siacs.conversations.storage.secure.SecureMessagePayloadMode getSecureMessagePayloadMode(
                     String accountUuid, String uuid) {
+                if (service.correctionPayloads.containsKey(uuid)) return SecureMessagePayloadMode.PROTECTED;
                 return service.rows.values().stream().filter(m -> uuid.equals(m.getUuid()))
                         .findFirst().map(Message::getSecureMessagePayloadMode).orElse(null);
+            }
+            @Override public SecureMessagePayloadReference findSecureMessagePayloadReference(String accountUuid, String uuid) {
+                return service.correctionBodies.containsKey(uuid)
+                        ? new SecureMessagePayloadReference(accountUuid, uuid, uuid, SecureMessagePayloadContext.NAMESPACE)
+                        : null;
             }
             @Override public boolean updateMessage(Message m, boolean includeBody) {
                 service.updates++;
@@ -188,6 +260,14 @@ final class MamTestHarness {
                                     && roomId.equals(m.getServerMsgId()));
                 }).limit(eu.siacs.conversations.xmpp.MamArchiveIdentity.CANDIDATE_LIMIT).toList();
             }
+            @Override public List<Message> getMamMucIdentityCandidates(
+                    Conversation c, String archiveId, String roomId) {
+                return service.rows.values().stream().filter(m -> c.getUuid().equals(m.getConversationUuid())
+                        && (archiveId.equals(m.getServerMsgId())
+                            || (roomId != null && (roomId.equals(m.getRoomStanzaId())
+                                || (m.getRoomStanzaId() == null && roomId.equals(m.getServerMsgId())))))
+                ).limit(2).toList();
+            }
             @Override public List<Message> getScopedMucClientIdCandidates(
                     Conversation c, String id, String alternate, Jid sender, String occupant, String roomId) {
                 return service.rows.values().stream().filter(m -> !m.isPrivateMessage()
@@ -200,6 +280,16 @@ final class MamTestHarness {
                         .sorted(java.util.Comparator.comparing(
                                 m -> eu.siacs.conversations.xmpp.MamArchiveIdentity.distinctRoomId(roomId, m)))
                         .limit(3).toList();
+            }
+            @Override public List<Message> getMamCorrectionTargets(Conversation room, String clientId,
+                    eu.siacs.conversations.xmpp.MucCorrectionAuthor author) {
+                return service.rows.values().stream().filter(message -> !message.isPrivateMessage()
+                        && !message.isDeferredArchiveHidden()
+                        && room.getUuid().equals(message.getConversationUuid())
+                        && (clientId.equals(message.getRemoteMsgId())
+                            || message.getStatus() > Message.STATUS_RECEIVED && clientId.equals(message.getUuid()))
+                        && author.matches(eu.siacs.conversations.xmpp.MucCorrectionAuthor.of(room, message)))
+                        .limit(2).toList();
             }
             @Override public Message getMessageWithRoomStanzaId(Conversation c, String id) {
                 final var rows = service.rows.values().stream().filter(m -> id.equals(m.getRoomStanzaId())
@@ -263,15 +353,17 @@ final class MamTestHarness {
         c.setAccount(account); return c;
     }
     void join() {
+        if (service.advertiseNonAnonymous) f.room.setAttribute("accept_non_anonymous", true);
         if (service.saved == null && f.room.getMucRecoveryAnchor() != null) {
             service.saved = new ContentValues(f.room.getContentValues());
         }
         service.joinMuc(f.room);
         Iq disco = new Iq(Iq.Type.RESULT);
         var info = disco.addChild("query", Namespace.DISCO_INFO);
-        info.addChild("feature").setAttribute("var", MAM);
-        info.addChild("feature").setAttribute("var", Namespace.STANZA_IDS);
+        if (service.advertiseMam) info.addChild("feature").setAttribute("var", MAM);
+        if (service.advertiseSid) info.addChild("feature").setAttribute("var", Namespace.STANZA_IDS);
         if (service.advertiseOccupantId) info.addChild("feature").setAttribute("var", Namespace.OCCUPANT_ID);
+        if (service.advertiseNonAnonymous) info.addChild("feature").setAttribute("var", "muc_nonanonymous");
         if (service.advertiseMamExtended) {
             info.addChild("feature").setAttribute("var", Namespace.MESSAGE_ARCHIVE_MANAGEMENT_EXTENDED);
         }
@@ -291,6 +383,16 @@ final class MamTestHarness {
         m.addChild("stanza-id", Namespace.STANZA_IDS).setAttribute("by", f.room.getJid().asBareJid().toString())
                 .setAttribute("id", "archive-" + n);
         m.addChild("delay", "urn:xmpp:delay").setAttribute("stamp", java.time.Instant.ofEpochMilli(time).toString());
+        return m;
+    }
+
+    /** Delayed XEP-0045 join history without stanza-id or client id (legacy no-MAM/no-SID room). */
+    im.conversations.android.xmpp.model.stanza.Message legacyReplay(int n, long time) {
+        var m = new im.conversations.android.xmpp.model.stanza.Message();
+        m.setFrom(Jid.of("room@conference.example/peer")); m.setTo(f.account.getJid());
+        m.setAttribute("type", "groupchat"); m.setBody("synthetic " + n);
+        m.addChild("delay", "urn:xmpp:delay").setAttribute("from", f.room.getJid().asBareJid().toString())
+                .setAttribute("stamp", java.time.Instant.ofEpochMilli(time).toString());
         return m;
     }
     im.conversations.android.xmpp.model.stanza.Message envelope(String query, int n, long time) {
@@ -330,6 +432,16 @@ final class MamTestHarness {
         iq.addExtension(error); return iq;
     }
     static class RecordingService extends TestService {
+        final Map<String, MamCorrectionObligation> pendingCorrections = new LinkedHashMap<>();
+        final Map<String, MamCorrectionObligation> settledCorrections = new LinkedHashMap<>();
+        final Map<String, MamCorrectionObligation> withdrawnCorrections = new LinkedHashMap<>();
+        final Map<String, List<eu.siacs.conversations.persistance.DatabaseBackend.PendingRetraction>>
+                pendingCorrectionRetractions = new HashMap<>();
+        final Map<String, Message> correctionPayloads = new LinkedHashMap<>();
+        final Map<String, String> correctionBodies = new HashMap<>();
+        boolean modelProtectedCorrectionPayloads;
+        boolean failCorrectionRetirement;
+        String appliedCorrectionBody;
         final Map<String, Message> rows = new LinkedHashMap<>();
         final Map<String, eu.siacs.conversations.persistance.DatabaseBackend.DeferredMamArchive> deferred = new HashMap<>();
         final Set<String> ineligibleDeferredPeers = new HashSet<>();
@@ -339,6 +451,21 @@ final class MamTestHarness {
         @Override public java.util.function.BooleanSupplier deferredMamAdmission(Message message,
                 java.util.function.BooleanSupplier ownsStream) {
             return () -> deferredPrivacyAllowed && ownsStream.getAsBoolean();
+        }
+        @Override void publishMamCorrectionPayload(SecureMessageTextRepository repository, Message message,
+                java.util.function.BooleanSupplier admission) throws IOException {
+            if (!modelProtectedCorrectionPayloads || !admission.getAsBoolean()) throw new IOException("Store unavailable");
+            correctionBodies.put(message.getUuid(), message.getBody());
+            message.setBody("");
+            message.setSecureMessagePayloadMode(SecureMessagePayloadMode.PROTECTED);
+            correctionPayloads.put(message.getUuid(), message);
+        }
+        Runnable afterCorrectionStaging;
+        @Override MamCorrectionObligation.Registration stageMamCorrection(Conversation room,
+                MamCorrectionObligation correction, Message edit, java.util.function.BooleanSupplier admission) {
+            final var registration = super.stageMamCorrection(room, correction, edit, admission);
+            if (registration != null && afterCorrectionStaging != null) afterCorrectionStaging.run();
+            return registration;
         }
         @Override public boolean persistDeferredMamArchive(Message message, java.util.function.BooleanSupplier admission,
                 Consumer<MamDiagnostics.Reason> failure) {
@@ -368,7 +495,8 @@ final class MamTestHarness {
 
         int calls, writes, failureAt = -1, failures, updates;
         boolean zeroConversationWrite, failMessageUpdate, unknownHistoryProbe, throwHistoryProbe;
-        boolean advertiseOccupantId, advertiseMamExtended;
+        boolean advertiseOccupantId, advertiseMamExtended, advertiseNonAnonymous;
+        boolean advertiseMam = true, advertiseSid = true;
         String smSlot;
         final Map<String, Message> ownReflectionReceipts = new HashMap<>();
         final Map<String, Message> roomObservations = new HashMap<>();
@@ -377,6 +505,8 @@ final class MamTestHarness {
         final List<String> protectedOriginalRetries = new ArrayList<>();
         eu.siacs.conversations.storage.secure.IncomingMucEditResult incomingEditOutcome;
         int protectedEditCalls;
+        boolean modelArchivedEditConfirmation;
+        int archivedEditConfirmations;
         @Override public boolean allowMessageCorrection() { return true; }
         @Override public MamDiagnostics.Reason retryProtectedMucOriginal(Message replay, Message duplicate, String slot,
                 java.util.function.BooleanSupplier ownsStream) {
@@ -394,9 +524,21 @@ final class MamTestHarness {
                 return super.replaceIncomingProtectedMucEdit(room, resident, edit, clientId, archiveTime, archiveId,
                         proof, verifyArchiveOrder, ownsStream, residentMismatch);
             protectedEditCalls++;
+            if (modelProtectedCorrectionPayloads && incomingEditOutcome.isDurable()) appliedCorrectionBody = edit.getBody();
             return incomingEditOutcome;
         }
+        @Override public eu.siacs.conversations.storage.secure.IncomingMucEditResult confirmArchivedMucEdit(
+                Conversation room, Message resident, Message edit, String clientId, long archiveTime, String archiveId,
+                String proof, java.util.function.BooleanSupplier ownsStream, Runnable residentMismatch) {
+            if (!modelArchivedEditConfirmation) {
+                return super.confirmArchivedMucEdit(room, resident, edit, clientId, archiveTime, archiveId,
+                        proof, ownsStream, residentMismatch);
+            }
+            archivedEditConfirmations++;
+            return resident.prepareIncomingCorrection(edit.getRemoteMsgId(), archiveId, archiveTime, proof, true);
+        }
         Runnable duringHistoryProbe;
+        Runnable afterPersistedCheck;
         int historyProbeReads, historyPageReads;
         final List<Message> localHistoryPage = new ArrayList<>();
         boolean throwWrite, realScsFailure, failConversationWrite, dropProtectedMetadata;
@@ -433,18 +575,53 @@ final class MamTestHarness {
         @Override public boolean isMamMessagePersisted(Message m) {
             // Successful storage is deliberately simulated in this transport fixture. Unknown,
             // pending and unavailable rows go through the actual production validation method.
-            if (m != null && simulatedCommitted.contains(m.getUuid())) return true;
+            if (m != null && simulatedCommitted.contains(m.getUuid())) {
+                if (afterPersistedCheck != null) afterPersistedCheck.run();
+                return true;
+            }
             return super.isMamMessagePersisted(m);
         }
         @Override boolean isSecureContentAccountAvailableForMutation(Message m) { return true; }
+        @Override public SecureMessagePayloadCoordinator getSecureMessagePayloadCoordinator() {
+            if (!modelProtectedCorrectionPayloads) return super.getSecureMessagePayloadCoordinator();
+            return (SecureMessagePayloadCoordinator) Proxy.newProxyInstance(
+                    SecureMessagePayloadCoordinator.class.getClassLoader(), new Class<?>[]{SecureMessagePayloadCoordinator.class},
+                    (p, method, args) -> {
+                        if (!method.getName().equals("retire") || args.length != 2) throw new AssertionError(method.getName());
+                        if (failCorrectionRetirement) throw new IOException("injected correction retirement failure");
+                        correctionBodies.remove((String) args[1]);
+                        return null;
+                    });
+        }
         @Override public SecureMessageTextRepository getSecureMessageTextRepository() {
             if (failingRepository == null) {
                 SecureMessagePayloadCoordinator coordinator = (SecureMessagePayloadCoordinator) Proxy.newProxyInstance(
                         SecureMessagePayloadCoordinator.class.getClassLoader(), new Class<?>[]{SecureMessagePayloadCoordinator.class},
-                        (p, method, args) -> { throw new IOException("injected SCS failure"); });
+                        (p, method, args) -> {
+                            if (method.getName().equals("openProtectedTextPayload") && modelProtectedCorrectionPayloads) {
+                                return openCorrectionPayload((SecureMessagePayloadContext) args[0]);
+                            }
+                            throw new IOException("injected SCS failure");
+                        });
                 failingRepository = new SecureMessageTextRepository(coordinator, databaseBackend);
             }
             return failingRepository;
+        }
+        private SecureContentReadSession openCorrectionPayload(SecureMessagePayloadContext context) throws IOException {
+            final String body = correctionBodies.get(context.getMessageUuid());
+            if (body == null) throw new IOException("missing correction object");
+            final var stored = new SecureContentObject(new SecureContentMetadata(context.getAccountUuid(),
+                    context.getMessageUuid(), SecureMessagePayloadContext.NAMESPACE, context.getMessageUuid(),
+                    null, null, null, SecureContentState.COMMITTED, null, 0));
+            return new SecureContentReadSession() {
+                @Override public SecureContentHandle getHandle() { return stored.getHandle(); }
+                @Override public SecureContentReadState getState() { return SecureContentReadState.OPEN; }
+                @Override public InputStream openPlaintextInputStream() {
+                    return new ByteArrayInputStream(body.getBytes(StandardCharsets.UTF_8));
+                }
+                @Override public SecureContentObject verifyTerminal() { return stored; }
+                @Override public void close() {}
+            };
         }
         @Override public boolean persistIncomingMessage(Message m) {
             return persistIncomingMessage(m, ignored -> {});
@@ -466,6 +643,9 @@ final class MamTestHarness {
             }
             readAtInsert.put(m.getServerMsgId(), m.isRead());
             rows.put(m.getServerMsgId(), m); simulatedCommitted.add(m.getUuid()); writes++; return true;
+        }
+        @Override public Account findAccountByUuid(String uuid) {
+            return room.getAccount().getUuid().equals(uuid) ? room.getAccount() : null;
         }
         @Override public Conversation find(Account a, Jid j, Jid counterpart) { return room; }
         @Override public boolean checkIsArchived(Account a, Jid j, Jid counterpart) { return false; }

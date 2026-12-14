@@ -130,7 +130,20 @@ class SecureMessageTextRepository @JvmOverloads constructor(
      */
     @JvmOverloads
     @Throws(IOException::class)
-    fun publishInitial(message: Message, failure: Consumer<Reason>? = null): SecureMessagePayloadReference = lockPublication(message).use {
+    fun publishInitial(message: Message, failure: Consumer<Reason>? = null): SecureMessagePayloadReference =
+        publishNewProtectedText(message, failure) { accountUuid ->
+            databaseBackend.createProtectedTextMessage(message, accountUuid)
+        }
+
+    @Throws(IOException::class)
+    fun publishMamCorrection(message: Message, admission: java.util.function.BooleanSupplier): SecureMessagePayloadReference =
+        publishNewProtectedText(message, null) { accountUuid ->
+            databaseBackend.createMamCorrectionPayload(message, accountUuid, admission)
+        }
+
+    private fun publishNewProtectedText(
+        message: Message, failure: Consumer<Reason>?, createMetadata: (String) -> Boolean,
+    ): SecureMessagePayloadReference = lockPublication(message).use {
         check(!message.hasProtectedTextPayload()) {
             "Protected text was already selected"
         }
@@ -146,7 +159,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
         try {
             val created = try {
                 persistenceStage(Stage.SCS_METADATA_WRITE) {
-                    databaseBackend.createProtectedTextMessage(message, accountUuid)
+                    createMetadata(accountUuid)
                 }
             } catch (error: RuntimeException) {
                 failure?.accept(Reason.SCS_METADATA_WRITE)

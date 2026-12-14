@@ -95,6 +95,7 @@ import eu.siacs.conversations.utils.MimeUtils;
 import eu.siacs.conversations.utils.Resolver;
 import eu.siacs.conversations.xmpp.MamArchiveIdentity;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MucCorrectionAuthor;
 import eu.siacs.conversations.xmpp.MessageRetractionPolicy;
 import eu.siacs.conversations.xmpp.mam.MamReference;
 
@@ -110,7 +111,22 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             new CopyOnWriteArrayList<>();
 
     private static final String DATABASE_NAME = "history";
-    private static final int DATABASE_VERSION = 69;
+    private static final int DATABASE_VERSION = 70;
+    private static final String MAM_CORRECTIONS = "mam_correction_obligations";
+    private static final int MAM_CORRECTION_WITHDRAWN = 2;
+    private static final int MAM_CORRECTION_EXPIRED = 3;
+    private static final String MAM_CORRECTION_READ_PAGE_SIZE = "128";
+    private static final String CREATE_MAM_CORRECTIONS = "CREATE TABLE " + MAM_CORRECTIONS + "("
+            + "account TEXT NOT NULL, room TEXT NOT NULL REFERENCES conversations(uuid) ON DELETE CASCADE,"
+            + "namespace TEXT NOT NULL, uid TEXT NOT NULL, sender TEXT NOT NULL, target TEXT NOT NULL,"
+            + "archiveTime INTEGER NOT NULL, roomSid TEXT, occupant TEXT, realSender TEXT,"
+            + "targetUuid TEXT, storedEditSid TEXT, payloadUuid TEXT NOT NULL UNIQUE, settled INTEGER NOT NULL DEFAULT 0,"
+            + "PRIMARY KEY(account,room,namespace,uid))";
+    private static final String HIDE_MAM_CORRECTION_PAYLOAD =
+            "CREATE TRIGGER hide_mam_correction_payload BEFORE INSERT ON messages"
+                    + " WHEN NEW.mucDeferredArchivePeer IS NOT NEW.uuid"
+                    + " AND EXISTS (SELECT 1 FROM " + MAM_CORRECTIONS + " WHERE payloadUuid=NEW.uuid)"
+                    + " BEGIN SELECT RAISE(IGNORE); END";
     private static final String CREATE_MUC_MAM_ARCHIVE_INDEX =
             "CREATE UNIQUE INDEX muc_mam_archive_uid ON messages(conversationUuid,mucMamArchiveUid)"
                     + " WHERE mucMamArchiveUid IS NOT NULL";
@@ -959,6 +975,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         db.execSQL(CREATE_SECURE_MESSAGE_PAYLOAD_PUBLICATION_STATEMENT);
         db.execSQL(CREATE_SECURE_MESSAGE_PAYLOAD_RETIREMENT_STATEMENT);
         db.execSQL(CREATE_SECURE_MESSAGE_PAYLOAD_MODE_STATEMENT);
+        db.execSQL(CREATE_MAM_CORRECTIONS);
+        db.execSQL(HIDE_MAM_CORRECTION_PAYLOAD);
         for (String statement : SecureEditSchema.migrationStatements()) {
             db.execSQL(statement);
         }
@@ -1637,6 +1655,10 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         if (oldVersion < 69 && newVersion >= 69) {
             for (final String statement : mucMamArchiveMigrationStatements()) db.execSQL(statement);
         }
+        if (oldVersion < 70 && newVersion >= 70) {
+            db.execSQL(CREATE_MAM_CORRECTIONS);
+            db.execSQL(HIDE_MAM_CORRECTION_PAYLOAD);
+        }
         if (oldVersion < 65 && newVersion >= 65) {
             for (String statement : SecureEditSchema.migrationStatements()) {
                 db.execSQL(statement);
@@ -1883,6 +1905,254 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         }
     }
 
+    private static String[] mamCorrectionScope(Conversation room, String namespace, String uid) {
+        return new String[]{room.getAccount().getUuid(), room.getUuid(), namespace, uid};
+    }
+
+    private static final String MAM_CORRECTION_KEY = "account=? AND room=? AND namespace=? AND uid=?";
+
+    private static boolean hasPendingMamCorrection(SQLiteDatabase db, String room, String account, long policyFloor) {
+        try (Cursor cursor = db.rawQuery("SELECT 1 FROM " + MAM_CORRECTIONS
+                        + " WHERE account=? AND room=? AND settled=0 AND archiveTime>=? LIMIT 1",
+                new String[]{account, room, Long.toString(policyFloor)})) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    private static boolean hasMamCorrectionPayloadOwner(SQLiteDatabase db, String account, String room, String uuid) {
+        try (Cursor cursor = db.rawQuery("SELECT 1 FROM " + MAM_CORRECTIONS
+                + " WHERE account=? AND room=? AND payloadUuid=? AND settled=0", new String[]{account, room, uuid})) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    @Override
+    public MamCorrectionObligation.Registration recordMamCorrection(Conversation room, MamCorrectionObligation correction,
+            java.util.function.BooleanSupplier admission) {
+        final var db = getWritableDatabase();
+        final var key = mamCorrectionScope(room, correction.namespace(), correction.uid());
+        db.beginTransaction();
+        try {
+            if (!admission.getAsBoolean()) return null;
+            try (Cursor row = db.query(MAM_CORRECTIONS, null, MAM_CORRECTION_KEY, key, null, null, null)) {
+                if (row.moveToFirst()) {
+                    final var stored = readMamCorrection(row);
+                    // The archive evidence stays immutable even if finding the original reveals an order dependency.
+                    if (!stored.sender().equals(correction.sender()) || !stored.target().equals(correction.target())
+                            || stored.archiveTime() != correction.archiveTime()
+                            || !java.util.Objects.equals(stored.roomStanzaId(), correction.roomStanzaId())
+                            || !java.util.Objects.equals(stored.occupantId(), correction.occupantId())
+                            || !java.util.Objects.equals(stored.realSender(), correction.realSender())
+                            || stored.targetUuid() != null && correction.targetUuid() != null
+                                && !stored.targetUuid().equals(correction.targetUuid())) return null;
+                    final int state = row.getInt(row.getColumnIndexOrThrow("settled"));
+                    if (state == MAM_CORRECTION_EXPIRED) return null;
+                    if (state != 0) {
+                        if (!admission.getAsBoolean()) return null;
+                        db.setTransactionSuccessful();
+                        return new MamCorrectionObligation.Registration(stored, true);
+                    }
+                    final String newSid = correction.storedEditSid();
+                    final String oldSid = stored.storedEditSid();
+                    if (correction.targetUuid() != null && newSid != null && oldSid != null && !newSid.equals(oldSid)) {
+                        // A different SID must name the current durable revision of the same original.
+                        final var targets = getMamCorrectionTargets(room, stored.target(), stored.author());
+                        if (targets.size() != 1) return null;
+                        final var head = targets.get(0);
+                        if (!correction.targetUuid().equals(head.getUuid()) || head.isDeleted()
+                                || head.isModerated() || head.isRetracted()
+                                || !newSid.equals(head.latestUnconfirmedRoomEditId())) return null;
+                    }
+                    final var updated = correction.targetUuid() != null ? new MamCorrectionObligation(
+                            stored.namespace(), stored.uid(), stored.sender(), stored.target(), stored.archiveTime(),
+                            stored.roomStanzaId(), stored.occupantId(), stored.realSender(), correction.targetUuid(),
+                            newSid == null ? oldSid : newSid, stored.payloadUuid()) : stored;
+                    if (!stored.equals(updated)) {
+                        final var dependency = new ContentValues();
+                        dependency.put("targetUuid", updated.targetUuid());
+                        dependency.put("storedEditSid", updated.storedEditSid());
+                        if (db.update(MAM_CORRECTIONS, dependency, MAM_CORRECTION_KEY, key) != 1) return null;
+                    }
+                    if (!admission.getAsBoolean()) return null;
+                    db.setTransactionSuccessful();
+                    return new MamCorrectionObligation.Registration(updated, false);
+                }
+            }
+            final var values = new ContentValues();
+            values.put("account", key[0]);
+            values.put("room", key[1]);
+            values.put("namespace", key[2]);
+            values.put("uid", key[3]);
+            values.put("sender", correction.sender().toString());
+            values.put("target", correction.target());
+            values.put("archiveTime", correction.archiveTime());
+            values.put("roomSid", correction.roomStanzaId());
+            values.put("occupant", correction.occupantId());
+            values.put("realSender", correction.realSender() == null ? null : correction.realSender().toString());
+            values.put("targetUuid", correction.targetUuid());
+            values.put("storedEditSid", correction.storedEditSid());
+            values.put("payloadUuid", correction.payloadUuid());
+            if (db.insertOrThrow(MAM_CORRECTIONS, null, values) == -1 || !admission.getAsBoolean()) return null;
+            db.setTransactionSuccessful();
+            return new MamCorrectionObligation.Registration(correction, false);
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    private static MamCorrectionObligation readMamCorrection(Cursor row) {
+        final String realSender = row.getString(row.getColumnIndexOrThrow("realSender"));
+        return new MamCorrectionObligation(
+                row.getString(row.getColumnIndexOrThrow("namespace")), row.getString(row.getColumnIndexOrThrow("uid")),
+                Jid.of(row.getString(row.getColumnIndexOrThrow("sender"))),
+                row.getString(row.getColumnIndexOrThrow("target")), row.getLong(row.getColumnIndexOrThrow("archiveTime")),
+                row.getString(row.getColumnIndexOrThrow("roomSid")), row.getString(row.getColumnIndexOrThrow("occupant")),
+                realSender == null ? null : Jid.of(realSender),
+                row.getString(row.getColumnIndexOrThrow("targetUuid")), row.getString(row.getColumnIndexOrThrow("storedEditSid")),
+                row.getString(row.getColumnIndexOrThrow("payloadUuid")));
+    }
+
+    @Override
+    public List<MamCorrectionObligation> getPendingMamCorrections(Conversation room, String namespace) {
+        return getMamCorrections(room, namespace, false);
+    }
+
+    @Override
+    public List<MamCorrectionObligation> getSettledMamCorrections(Conversation room, String namespace) {
+        return getMamCorrections(room, namespace, true);
+    }
+
+    private List<MamCorrectionObligation> getMamCorrections(Conversation room, String namespace, boolean settled) {
+        final String state = settled ? "(settled=1 OR (settled=" + MAM_CORRECTION_WITHDRAWN
+                + " AND EXISTS (SELECT 1 FROM messages WHERE uuid=payloadUuid)))" : "settled=0";
+        return readMamCorrections(getReadableDatabase(), "account=? AND room=? AND namespace=? AND " + state,
+                room.getAccount().getUuid(), room.getUuid(), namespace);
+    }
+
+    private static List<MamCorrectionObligation> readMamCorrections(SQLiteDatabase db, String where, String... scope) {
+        final var result = new ArrayList<MamCorrectionObligation>();
+        final String[] args = java.util.Arrays.copyOf(scope, scope.length + 1);
+        long after = 0;
+        // The journal has a SQLite rowid. Page by that unique key even when all archive times tie.
+        while (true) {
+            args[scope.length] = Long.toString(after);
+            try (Cursor row = db.query(MAM_CORRECTIONS, new String[]{"rowid", "*"},
+                    where + " AND rowid>?", args, null, null, "rowid ASC", MAM_CORRECTION_READ_PAGE_SIZE)) {
+                if (!row.moveToFirst()) return result;
+                do {
+                    after = row.getLong(0);
+                    result.add(readMamCorrection(row));
+                } while (row.moveToNext());
+            }
+        }
+    }
+
+    @Override
+    public MamCorrectionObligation getWithdrawnMamCorrection(Conversation room, String namespace, String uid) {
+        try (Cursor row = getReadableDatabase().query(MAM_CORRECTIONS, null,
+                MAM_CORRECTION_KEY + " AND settled=" + MAM_CORRECTION_WITHDRAWN,
+                mamCorrectionScope(room, namespace, uid), null, null, null)) {
+            return row.moveToFirst() ? readMamCorrection(row) : null;
+        }
+    }
+
+    private static void expireMamCorrections(SQLiteDatabase db, String account, String room, long floor) {
+        if (floor <= 0) return;
+        final var values = new ContentValues();
+        values.put("settled", MAM_CORRECTION_EXPIRED);
+        // Keep withdrawal proof even when history falls below a temporary retention floor.
+        db.update(MAM_CORRECTIONS, values, "account=? AND room=? AND archiveTime<? AND settled IN (0,1)",
+                new String[]{account, room, Long.toString(floor)});
+    }
+
+    @Override
+    public List<MamCorrectionObligation> expireMamCorrections(Conversation room, long floor,
+            java.util.function.BooleanSupplier admission) {
+        final var db = getWritableDatabase();
+        final String account = room.getAccount().getUuid();
+        db.beginTransaction();
+        try {
+            if (!admission.getAsBoolean()) return List.of();
+            expireMamCorrections(db, account, room.getUuid(), floor);
+            // If the user widens retention after retirement, an archive event may be admitted again
+            // with a fresh payload owner, once the previously expired backing row is gone.
+            db.delete(MAM_CORRECTIONS, "account=? AND room=? AND settled=" + MAM_CORRECTION_EXPIRED
+                            + " AND archiveTime>=? AND NOT EXISTS (SELECT 1 FROM messages WHERE uuid=payloadUuid)",
+                    new String[]{account, room.getUuid(), Long.toString(floor)});
+            final var result = readMamCorrections(db, "account=? AND room=? AND settled IN ("
+                            + MAM_CORRECTION_EXPIRED + "," + MAM_CORRECTION_WITHDRAWN + ")"
+                            + " AND EXISTS (SELECT 1 FROM messages WHERE uuid=payloadUuid)",
+                    account, room.getUuid());
+            if (!admission.getAsBoolean()) return List.of();
+            db.setTransactionSuccessful();
+            return result;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    @Override
+    public Message getMamCorrectionPayload(Conversation room, MamCorrectionObligation correction) {
+        final var db = getReadableDatabase();
+        try (Cursor row = db.query(Message.TABLENAME, RESTORED_MESSAGE_COLUMNS,
+                "conversationUuid=? AND uuid=? AND mucDeferredArchivePeer=uuid"
+                        + " AND EXISTS (SELECT 1 FROM " + MAM_CORRECTIONS
+                        + " WHERE account=? AND room=? AND namespace=? AND uid=? AND payloadUuid=messages.uuid)",
+                new String[]{room.getUuid(), correction.payloadUuid(), room.getAccount().getUuid(), room.getUuid(),
+                        correction.namespace(), correction.uid()}, null, null, null)) {
+            return row.moveToFirst() ? Message.fromCursor(row, room) : null;
+        }
+    }
+
+    @Override
+    public boolean isMamCorrectionPayload(String accountUuid, String uuid) {
+        try (Cursor row = getReadableDatabase().rawQuery(
+                "SELECT 1 FROM messages m JOIN conversations c ON c.uuid=m.conversationUuid"
+                        + " WHERE c.accountUuid=? AND m.uuid=? AND m.mucDeferredArchivePeer=m.uuid",
+                new String[]{accountUuid, uuid})) {
+            return row.moveToFirst();
+        }
+    }
+
+    @Override
+    public boolean resetUnpublishedMamCorrectionPayload(Conversation room, MamCorrectionObligation correction,
+            java.util.function.BooleanSupplier admission) {
+        final var db = getWritableDatabase();
+        final String account = room.getAccount().getUuid();
+        final String uuid = correction.payloadUuid();
+        db.beginTransaction();
+        try {
+            if (!admission.getAsBoolean() || !hasMamCorrectionPayloadOwner(db, account, room.getUuid(), uuid)
+                    || getSecureMessagePayloadMode(account, uuid) == SecureMessagePayloadMode.PROTECTED
+                    || findSecureMessagePayloadReference(account, uuid) != null
+                    || !getSecureMessagePayloadPublications(account, uuid).isEmpty()) return false;
+            if (db.delete(Message.TABLENAME, "conversationUuid=? AND uuid=? AND mucDeferredArchivePeer=uuid",
+                    new String[]{room.getUuid(), uuid}) != 1 || !admission.getAsBoolean()) return false;
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    @Override
+    public boolean settleMamCorrection(Conversation room, String namespace, String uid, boolean withdrawn,
+            java.util.function.BooleanSupplier admission) {
+        final var db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            if (!admission.getAsBoolean()) return false;
+            final var values = new ContentValues();
+            values.put("settled", withdrawn ? MAM_CORRECTION_WITHDRAWN : 1);
+            if (db.update(MAM_CORRECTIONS, values, MAM_CORRECTION_KEY + (withdrawn ? " AND settled IN (0,2)" : " AND settled IN (0,1)"),
+                    mamCorrectionScope(room, namespace, uid)) != 1 || !admission.getAsBoolean()) return false;
+            db.setTransactionSuccessful();
+            return true;
+        } finally {
+            db.endTransaction();
+        }
+    }
+
     int updateConversationRow(Conversation.AttributeWrite write) {
         if (!write.isAdmitted()) return 0;
         final SQLiteDatabase db = diagnosticWritable();
@@ -1903,10 +2173,21 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 merged = write.merge(c.getString(0));
             }
             if (merged == null) return 0;
+            if (write.checksMamCorrectionObligations()) {
+                final String account = write.row.getAsString(Conversation.ACCOUNT);
+                final long floor = write.mamCorrectionPolicyFloor();
+                expireMamCorrections(db, account, args[0], floor);
+                if (hasPendingMamCorrection(db, args[0], account, floor)) return 0;
+            }
             final ContentValues values = write.isRecoveryProgressWrite() ? new ContentValues() : write.row;
             values.put(Conversation.ATTRIBUTES, merged);
             int rows = db.update(Conversation.TABLENAME, values, where, args);
             if (rows != 1 || !write.isAdmitted()) return 0;
+            if (write.discardsSettledMamCorrections()) {
+                db.delete(MAM_CORRECTIONS, "account=? AND room=? AND settled IN (1,3)"
+                                + " AND NOT EXISTS (SELECT 1 FROM messages WHERE uuid=payloadUuid)",
+                        new String[]{write.row.getAsString(Conversation.ACCOUNT), args[0]});
+            }
             db.setTransactionSuccessful();
             return rows;
         } catch (JSONException invalid) {
@@ -2012,6 +2293,17 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
     @Override
     public boolean createProtectedTextMessage(
             final Message message, final String accountUuid) {
+        return createProtectedTextMessage(message, accountUuid, null);
+    }
+
+    @Override
+    public boolean createMamCorrectionPayload(Message message, String accountUuid,
+            java.util.function.BooleanSupplier admission) {
+        return createProtectedTextMessage(message, accountUuid, java.util.Objects.requireNonNull(admission));
+    }
+
+    private boolean createProtectedTextMessage(final Message message, final String accountUuid,
+            final java.util.function.BooleanSupplier correctionAdmission) {
         if (message == null
                 || accountUuid == null
                 || (message.getType() != Message.TYPE_TEXT
@@ -2047,6 +2339,15 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         diagnosticTransactionBegin(db,UiPerformanceDiagnostics.SCS_TEXT);
         final long bodySpan=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.DB_TX_BODY,UiPerformanceDiagnostics.SCS_TEXT);
         try (var transaction = ContentPersistenceDiagnostics.begin(Stage.DB_TX_BODY)) {
+            if (correctionAdmission != null) {
+                if (!correctionAdmission.getAsBoolean()
+                        || !hasMamCorrectionPayloadOwner(db, accountUuid, message.getConversationUuid(), message.getUuid())) {
+                    return false;
+                }
+                // Hidden from history, target lookup, search results, and unread counts.
+                // Unlike deferred history identities, this row carries no archive UID of its own.
+                messageValues.put(Message.DEFERRED_ARCHIVE_PEER, message.getUuid());
+            }
             if ((message.getHistoricalDistinctInsert() != null && !canInsertDistinctHistoricalMessage(db, message, messageValues))
                     || db.insert(Message.TABLENAME, null, messageValues) == -1) {
                 return false;
@@ -2060,6 +2361,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 return false;
             }
             if (message.getHistoricalDistinctInsert() != null && !message.getHistoricalDistinctInsert().admission().getAsBoolean()) return false;
+            if (correctionAdmission != null && !correctionAdmission.getAsBoolean()) return false;
             db.setTransactionSuccessful();
         } finally {
             UiPerformanceDiagnostics.end(bodySpan);
@@ -2959,6 +3261,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 "AND " + Message.TIME_SENT + " >= ? " +
                 "AND " + Message.TIME_SENT + " <= ? " +
                 "AND " + Message.DELETED + " = 0 " +
+                "AND " + Message.DEFERRED_ARCHIVE_PEER + " IS NULL " +
                 "AND " + Message.RELATIVE_FILE_PATH + " IS NOT NULL " +
                 "GROUP BY day_of_month " +
                 "ORDER BY day_of_month ASC;";
@@ -4115,13 +4418,34 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 + HISTORICAL_CLIENT_CANDIDATE + " ORDER BY " + HISTORICAL_ROOM_NOT_DISTINCT + " DESC LIMIT 3";
     }
 
+    @Override
+    public List<Message> getMamCorrectionTargets(Conversation room, String clientId,
+            MucCorrectionAuthor author) {
+        if (!author.isVerified()) return List.of();
+        final var matches = new ArrayList<Message>(2);
+        final String sql = SELECT_RESTORED_MESSAGES + " WHERE " + Message.CONVERSATION + "=?1 AND ("
+                + Message.REMOTE_MSG_ID + "=?2 OR (" + Message.STATUS + ">" + Message.STATUS_RECEIVED
+                + " AND " + Message.UUID + "=?2)) AND " + Message.TYPE + " NOT IN ("
+                + Message.TYPE_PRIVATE + "," + Message.TYPE_PRIVATE_FILE + ") AND "
+                + Message.DEFERRED_ARCHIVE_PEER + " IS NULL";
+        try (final Cursor cursor = getReadableDatabase().rawQuery(sql, new String[]{room.getUuid(), clientId})) {
+            while (matches.size() < 2 && cursor.moveToNext()) {
+                final var candidate = Message.fromCursor(cursor, room);
+                if (author.matches(MucCorrectionAuthor.of(room, candidate))) {
+                    matches.add(candidate);
+                }
+            }
+        }
+        return matches;
+    }
+
     static String distinctHistoricalConflictSql() {
         return "SELECT 1 FROM " + Message.TABLENAME + " WHERE " + Message.CONVERSATION + "=?1 AND ("
                 + Message.MUC_MAM_ARCHIVE_UID + "=?7 OR (" + UNTYPED_ARCHIVE + " AND ("
                 + Message.SERVER_MSG_ID + "=?7 OR (" + Message.SERVER_MSG_ID + "=nullif(?6,'')"
                 + " AND coalesce(" + Message.ROOM_STANZA_ID + ",'')=''))) OR "
                 + Message.ROOM_STANZA_ID + "=nullif(?6,'') OR (?8='1' AND " + Message.ROOM_STANZA_ID + "=?7)"
-                + " OR (?8='0' AND " + HISTORICAL_CLIENT_CANDIDATE + " AND " + HISTORICAL_ROOM_NOT_DISTINCT + ")) LIMIT 1";
+                + " OR (?8='0' AND ?9='0' AND " + HISTORICAL_CLIENT_CANDIDATE + " AND " + HISTORICAL_ROOM_NOT_DISTINCT + ")) LIMIT 1";
     }
 
     private boolean canInsertDistinctHistoricalMessage(SQLiteDatabase db, Message message, ContentValues values) {
@@ -4195,7 +4519,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 message.getConversationUuid(), Strings.nullToEmpty(message.getRemoteMsgId()),
                 Strings.nullToEmpty(proof.alternateClientId()), message.getCounterpart().toString(),
                 Strings.nullToEmpty(proof.acceptedOccupantId()), Strings.nullToEmpty(roomId), message.getServerMsgId(),
-                proof.independentArchiveOriginal() ? "1" : "0"})) {
+                proof.independentArchiveOriginal() ? "1" : "0",
+                message.isOOb() || message.isFileOrImage() || !proof.independentArchiveOriginal() ? "1" : "0"})) {
             return !cursor.moveToFirst();
         }
     }
@@ -4735,6 +5060,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
         db.beginTransaction();
         final String[] args = {conversation.getUuid()};
         int num = db.delete(Message.TABLENAME, Message.CONVERSATION + "=?", args);
+        db.delete(MAM_CORRECTIONS, "room=?", args);
         db.setTransactionSuccessful();
         db.endTransaction();
         conversation.setUnavailableDeferredMamArchive(new Conversation.DeferredMamStats(0, 0));
@@ -4839,6 +5165,7 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
                 }
             }
             final String[] accountArgs = {snapshot.getAccountUuid()};
+            db.delete(MAM_CORRECTIONS, "account=?", accountArgs);
             db.delete(
                     SECURE_MESSAGE_PAYLOAD_REFERENCE_TABLENAME,
                     SECURE_MESSAGE_PAYLOAD_ACCOUNT_UUID + "=?",
@@ -4880,7 +5207,8 @@ class DatabaseBackendImpl extends SQLiteOpenHelper implements DatabaseBackend {
             rows = db.delete(Message.TABLENAME, before + " AND " + Message.CONVERSATION
                     + " NOT IN (" + rootRooms + ")", new String[]{String.valueOf(timestamp)});
             for (var room : mucCutoffs.entrySet()) {
-                rows += db.delete(Message.TABLENAME, before + " AND " + Message.CONVERSATION + "=?",
+                rows += db.delete(Message.TABLENAME, before + " AND " + Message.CONVERSATION
+                                + "=? AND " + Message.DEFERRED_ARCHIVE_PEER + " IS NOT " + Message.UUID,
                         new String[]{String.valueOf(room.getValue()), room.getKey()});
             }
             db.setTransactionSuccessful();

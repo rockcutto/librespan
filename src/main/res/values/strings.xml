@@ -1901,6 +1901,10 @@ Your server administrator may then be able to read message contents in transit o
     <string name="muc_users_banned">Banned</string>
     <string name="muc_history_syncing">Loading history…</string>
     <string name="muc_history_incomplete">History incomplete</string>
+    <plurals name="muc_history_retry_waiting_edits">
+        <item quantity="one">Retry recovery (%d edit waiting for its original)</item>
+        <item quantity="other">Retry recovery (%d edits waiting for originals)</item>
+    </plurals>
     <string name="muc_deferred_history">Load skipped history</string>
     <string name="muc_deferred_history_before">Before %1$s</string>
     <string name="muc_deferred_history_between">%1$s to %2$s</string>

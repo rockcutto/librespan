@@ -25,7 +25,7 @@ public class MamIndependentOriginalSqlTest {
         try (final var db = database()) {
             db.execSQL("INSERT INTO messages VALUES ('room','uid-a',NULL,'client',0,"
                     + "'local-a','room/nick','occupant',0,NULL,NULL)");
-            assertTrue(conflict(db, "room", "uid-b", "", false));
+            assertFalse(conflict(db, "room", "uid-b", "", false));
             assertFalse(conflict(db, "room", "uid-b", "", true));
             assertFalse(conflict(db, "room", "uid-b", "distinct-sid", true));
             assertTrue(conflict(db, "room", "uid-a", "", true));
@@ -78,9 +78,41 @@ public class MamIndependentOriginalSqlTest {
     }
 
     private static boolean conflict(SQLiteDatabase db, String room, String uid, String sid, boolean independent) {
+        return conflict(db, room, uid, sid, independent, false);
+    }
+
+    private static boolean conflict(SQLiteDatabase db, String room, String uid, String sid,
+            boolean independent, boolean oob) {
         try (final var cursor = db.rawQuery(DatabaseBackendImpl.distinctHistoricalConflictSql(),
-                new String[]{room, "client", "", "room/nick", "occupant", sid, uid, independent ? "1" : "0"})) {
+                new String[]{room, "client", "", "room/nick", "occupant", sid, uid,
+                        independent ? "1" : "0", oob || !independent ? "1" : "0"})) {
             return cursor.moveToFirst();
+        }
+    }
+
+    @Test public void anOobEventSkipsWeakClientIdConflictButStillChecksArchiveUid() {
+        try (final var db = database()) {
+            db.execSQL("INSERT INTO messages VALUES ('room','uid-a',NULL,'client',0,"
+                    + "'local-a','room/nick','occupant',0,NULL,NULL)");
+            // A standalone OOB with a different archive UID is not blocked by the shared client id.
+            assertFalse(conflict(db, "room", "uid-b", "", false, true));
+            // A repeated archive UID is still a duplicate even for OOB.
+            assertTrue(conflict(db, "room", "uid-a", "", false, true));
+            // A non-OOB weak (MESSAGE_TYPE) event with the same client id is also allowed now:
+            // the parser has accepted it as a weak match, and the authoritative UID checks still run.
+            assertFalse(conflict(db, "room", "uid-b", "", false, false));
+        }
+    }
+
+    @Test public void aWeakMessageTypeEventIsNotBlockedByTheWeakClientId() {
+        try (final var db = database()) {
+            db.execSQL("INSERT INTO messages VALUES ('room','uid-a',NULL,'client',0,"
+                    + "'local-a','room/nick','occupant',0,NULL,NULL)");
+            // Weak (non-independent) and non-OOB: previously rejected by the SQL, now the parser
+            // accepts it and the durable insert must not hit the weak client-id conflict.
+            assertFalse(conflict(db, "room", "uid-b", "", false, false));
+            // The authoritative archive-UID duplicate is still detected.
+            assertTrue(conflict(db, "room", "uid-a", "", false, false));
         }
     }
 }

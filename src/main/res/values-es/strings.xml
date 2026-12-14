@@ -1159,6 +1159,10 @@
     <string name="attachment_error_prepare">No se pudo preparar</string>
     <string name="muc_history_syncing">Cargando historial…</string>
     <string name="muc_history_incomplete">Historial incompleto</string>
+    <plurals name="muc_history_retry_waiting_edits">
+        <item quantity="one">Reintentar recuperación (%d edición espera el original)</item>
+        <item quantity="other">Reintentar recuperación (%d ediciones esperan los originales)</item>
+    </plurals>
     <string name="muc_deferred_history">Cargar historial omitido</string>
     <string name="muc_deferred_history_before">Antes de %1$s</string>
     <string name="muc_deferred_history_between">De %1$s a %2$s</string>

@@ -289,6 +289,7 @@ class DatabaseSecureMessageSearchIndex(
             "WHERE reference.account_uuid=? AND mode.mode=? " +
             "AND conversation.${Conversation.ACCOUNT}=reference.account_uuid " +
             "AND message.${Message.TYPE} IN (?,?) " +
+            "AND message.${Message.DEFERRED_ARCHIVE_PEER} IS NOT message.${Message.UUID} " +
             "AND coalesce(message.${Message.DELETED},0)=0 " +
             "AND coalesce(message.${Message.MODERATED},0)=0 " +
             "AND coalesce(message.${Message.RETRACTED},0)=0 " +

@@ -108,6 +108,7 @@ import eu.siacs.conversations.persistance.DatabaseBackendProvider;
 import eu.siacs.conversations.persistance.FileBackend;
 import eu.siacs.conversations.persistance.FilePathInfo;
 import eu.siacs.conversations.persistance.LocalAccountDataSnapshot;
+import eu.siacs.conversations.persistance.MamCorrectionObligation;
 import eu.siacs.conversations.persistance.UnifiedPushDatabase;
 import eu.siacs.conversations.receiver.SystemEventReceiver;
 import eu.siacs.conversations.security.cryptolock.InactiveDeviceActivationRecoveryCoordinatorV1;
@@ -179,6 +180,7 @@ import eu.siacs.conversations.xml.Element;
 import eu.siacs.conversations.xml.LocalizedContent;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
+import eu.siacs.conversations.xmpp.MucCorrectionAuthor;
 import eu.siacs.conversations.xmpp.MucModerationPolicy;
 import eu.siacs.conversations.xmpp.MucModerationProtocol;
 import eu.siacs.conversations.xmpp.MessageRetractionPolicy;
@@ -550,10 +552,15 @@ public class XmppConnectionService extends Service {
         final Jid room;
         final MamReference start;
         final MessageArchiveService.MucHistoryPurpose purpose;
+        final MessageArchiveService.CorrectionLookupBudget correctionLookupBudget =
+                new MessageArchiveService.CorrectionLookupBudget();
         boolean explicitRepair;
         private java.util.function.Consumer<HistoryActionResult> manualCompletion;
         synchronized void setManualCompletion(java.util.function.Consumer<HistoryActionResult> completion) {
             this.manualCompletion = completion;
+        }
+        synchronized java.util.function.Consumer<HistoryActionResult> manualCompletion() {
+            return manualCompletion;
         }
         void completeManual(HistoryActionResult result) {
             final java.util.function.Consumer<HistoryActionResult> completion;
@@ -1120,6 +1127,195 @@ public class XmppConnectionService extends Service {
         }
     }
 
+    /** The obligation is committed even when the content store is temporarily unavailable. */
+    MamCorrectionObligation.Registration stageMamCorrection(Conversation room, MamCorrectionObligation correction,
+            Message edit, BooleanSupplier ownsResult) {
+        final var registration = databaseBackend.recordMamCorrection(room, correction, ownsResult);
+        if (registration == null || registration.alreadySettled() || !ownsResult.getAsBoolean()
+                || !mamSecureStorageAvailable()) return registration;
+        final var stored = registration.obligation();
+        final var payload = copyMamCorrection(room, edit, edit.getBody());
+        payload.setUuid(stored.payloadUuid());
+        payload.setOccupantId(stored.occupantId());
+        payload.setTrueCounterpart(stored.realSender());
+        payload.setTime(stored.archiveTime());
+        payload.markRead();
+        final var admission = deferredMamAdmission(payload, ownsResult);
+        final var repository = getSecureMessageTextRepository();
+        if (repository == null || !admission.getAsBoolean()) return registration;
+        try (var publication = repository.lockPublication(room.getAccount().getUuid(), payload.getUuid())) {
+            if (databaseBackend.getMamCorrectionPayload(room, stored) == null
+                    || databaseBackend.resetUnpublishedMamCorrectionPayload(room, stored, admission)) {
+                publishMamCorrectionPayload(repository, payload, admission);
+            }
+        } catch (IOException | RuntimeException unavailable) {
+            // The UID and evidence were committed before the SCS write.
+        } finally {
+            repository.invalidate(room.getAccount().getUuid(), payload.getUuid());
+        }
+        return registration;
+    }
+
+    static boolean canStageMamCorrection(Message edit) {
+        final String body = edit.getBody();
+        return edit.getStatus() == Message.STATUS_RECEIVED && !edit.isPrivateMessage() && !edit.isRetracted()
+                && body != null && !body.isEmpty() && isProtectedTextCandidate(edit)
+                && edit.getEncryption() != Message.ENCRYPTION_AXOLOTL_FAILED
+                && edit.getEncryption() != Message.ENCRYPTION_AXOLOTL_NOT_FOR_THIS_DEVICE;
+    }
+
+    void publishMamCorrectionPayload(SecureMessageTextRepository repository, Message payload,
+            BooleanSupplier admission) throws IOException {
+        repository.publishMamCorrection(payload, admission);
+    }
+
+    private static Message copyMamCorrection(Conversation room, Message source, String body) {
+        final var edit = new Message(room, body, source.getEncryption(), source.getStatus());
+        edit.setCounterpart(source.getCounterpart());
+        edit.setTrueCounterpart(source.getTrueCounterpart());
+        edit.setOccupantId(source.getOccupantId());
+        edit.setRemoteMsgId(source.getRemoteMsgId());
+        edit.setFingerprint(source.getFingerprint());
+        edit.setStylingDisabled(source.isStylingDisabled());
+        edit.setMessageMarkup(source.getMessageMarkup());
+        return edit;
+    }
+
+    boolean isMamCorrectionWithdrawn(Conversation room, MamCorrectionObligation correction) {
+        final String sid = correction.roomStanzaId();
+        if (sid == null) return false;
+        if (databaseBackend.getMessageModeration(room, sid) != null
+                || databaseBackend.hasVerifiedMucRetractionForRoomStanzaId(room, sid)) return true;
+        // A hidden payload deliberately has no public SID. Verify the author against the admitted
+        // archive metadata, without linking the author-retraction journal to a fake timeline row.
+        final var requests = databaseBackend.getUnverifiedMucRetractions(room, sid);
+        if (requests.isEmpty()) return false;
+        final var evidence = new Message(room, "", Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
+        evidence.setCounterpart(correction.sender());
+        evidence.setRoomStanzaId(sid);
+        evidence.setOccupantId(correction.occupantId());
+        for (final var request : requests) {
+            if (!sid.equals(request.targetRoomStanzaId) || request.eventTime <= 0
+                    || (correction.occupantId() != null
+                            && !correction.occupantId().equals(request.senderOccupantId))) continue;
+            final Jid sender;
+            try {
+                sender = Jid.of(request.senderFullJid);
+            } catch (RuntimeException invalid) {
+                continue;
+            }
+            if (eu.siacs.conversations.xmpp.MessageRetractionPolicy.isAuthorizedIncomingMucRetraction(
+                    room, evidence, sid, sender, request.senderOccupantId)) return true;
+        }
+        return false;
+    }
+
+    /** Called after ordinary result writes have settled, under the current MUC and privacy owner. */
+    boolean applyStoredMamCorrection(Conversation room, MamCorrectionObligation correction, BooleanSupplier ownsRecovery) {
+        if (!ownsRecovery.getAsBoolean()) return false;
+        if (isMamCorrectionWithdrawn(room, correction)) {
+            return settleWithdrawnMamCorrection(room, correction, ownsRecovery);
+        }
+        if (!allowMessageCorrection()) return false;
+        final var repository = getSecureMessageTextRepository();
+        final var stored = databaseBackend.getMamCorrectionPayload(room, correction);
+        if (stored == null || repository == null || stored.isDeleted() || stored.isRetracted()
+                || !isSecureContentAccountAvailableForMutation(stored)) return false;
+        final var admission = deferredMamAdmission(stored,
+                () -> ownsRecovery.getAsBoolean() && !isMamCorrectionWithdrawn(room, correction));
+        final var candidates = databaseBackend.getMamCorrectionTargets(room, correction.target(), correction.author());
+        if (candidates.size() != 1) return false;
+        final var target = candidates.get(0);
+        if (!correction.sender().equals(stored.getCounterpart())
+                || !java.util.Objects.equals(correction.occupantId(), stored.getOccupantId())
+                || !java.util.Objects.equals(correction.realSender(), stored.getTrueCounterpart())
+                || target.isDeleted() || target.isDeferredArchiveHidden()
+                || !correction.author().matches(MucCorrectionAuthor.of(room, target))
+                || (correction.targetUuid() != null && !correction.targetUuid().equals(target.getUuid()))
+                || (correction.waitsForOriginal() && (target.getTimeSent() <= 0
+                        || target.getTimeSent() >= correction.archiveTime()
+                        || target.getRoomStanzaId() == null && target.getMucMamArchiveUid() == null))) return false;
+
+        final Message edit;
+        try {
+            databaseBackend.loadSecureMessagePayloadModes(room.getAccount().getUuid(), List.of(stored));
+            if (!admission.getAsBoolean() || !repository.hydrate(stored)) return false;
+            final String verified = stored.getVerifiedProtectedBodyOrNull();
+            if (verified == null || !admission.getAsBoolean()) return false;
+            edit = copyMamCorrection(room, stored, verified);
+        } catch (IOException | RuntimeException unavailable) {
+            return false;
+        } finally {
+            repository.invalidate(room.getAccount().getUuid(), stored.getUuid());
+            stored.clearVerifiedProtectedBody();
+        }
+        final var attached = room.findMessageWithUuid(target.getUuid());
+        final String sid = correction.roomStanzaId();
+        final var outcome = replaceIncomingProtectedMucEdit(room, attached == null ? target : attached, edit,
+                correction.target(), correction.archiveTime(), correction.uid(), sid == null ? null : "room/" + sid,
+                true, admission, () -> {});
+        if (outcome == IncomingMucEditResult.STORED_ORDER_UNKNOWN && admission.getAsBoolean()) {
+            final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(target.getUuid()));
+            final String editSid = rows.size() == 1 ? rows.get(0).latestUnconfirmedRoomEditId() : null;
+            databaseBackend.recordMamCorrection(room, new MamCorrectionObligation(correction.namespace(),
+                    correction.uid(), correction.sender(), correction.target(), correction.archiveTime(), sid,
+                    correction.occupantId(), correction.realSender(), target.getUuid(), editSid, correction.payloadUuid()),
+                    admission);
+        }
+        return outcome != null && outcome.isDurable() && finishMamCorrection(room, correction, admission);
+    }
+
+    boolean settleWithdrawnMamCorrection(Conversation room, MamCorrectionObligation correction, BooleanSupplier admission) {
+        if (!databaseBackend.settleMamCorrection(room, correction.namespace(), correction.uid(), true,
+                () -> admission.getAsBoolean() && isMamCorrectionWithdrawn(room, correction))) return false;
+        retireSettledMamCorrection(room, correction, admission);
+        return true;
+    }
+
+    boolean finishMamCorrection(Conversation room, MamCorrectionObligation correction, BooleanSupplier admission) {
+        if (!databaseBackend.settleMamCorrection(room, correction.namespace(), correction.uid(), admission)) return false;
+        retireSettledMamCorrection(room, correction, admission);
+        return true;
+    }
+
+    void retireSettledMamCorrection(Conversation room, MamCorrectionObligation correction, BooleanSupplier admission) {
+        if (!admission.getAsBoolean()) return;
+        try {
+            final var payload = databaseBackend.getMamCorrectionPayload(room, correction);
+            if (payload != null) {
+                final String account = room.getAccount().getUuid();
+                final var coordinator = getSecureMessagePayloadCoordinator();
+                final var repository = getSecureMessageTextRepository();
+                if (coordinator == null || repository == null) return;
+                try (var publication = repository.lockPublication(account, payload.getUuid())) {
+                    // An interrupted publication may own an SCS object even before a reference exists.
+                    if (!admission.getAsBoolean()
+                            || !databaseBackend.getSecureMessagePayloadPublications(account, payload.getUuid()).isEmpty()) return;
+                    coordinator.retire(account, payload.getUuid());
+                    repository.invalidate(account, payload.getUuid());
+                    if (!admission.getAsBoolean()
+                            || databaseBackend.findSecureMessagePayloadReference(account, payload.getUuid()) != null) return;
+                    databaseBackend.deleteMessageInConversation(room, payload);
+                }
+            }
+        } catch (Exception unavailable) {
+            // The settled row is retried at the next recovery; the backing message stays hidden.
+            Log.w(Config.LOGTAG, "retirement of settled MAM correction deferred");
+        }
+    }
+
+    void expireMamCorrectionPayloads(Conversation room, long floor, BooleanSupplier admission) {
+        for (final var correction : databaseBackend.expireMamCorrections(room, floor, admission)) {
+            retireSettledMamCorrection(room, correction, admission);
+        }
+    }
+
+    public void retryStoredCorrectionsFor(Conversation room, Message target) {
+        if (target.getRemoteMsgId() == null
+                || (room.getMucRecoveryState() == null && room.getMucReconnectGap() == null)) return;
+        getMessageArchiveService().retryStoredCorrectionsFor(room, target.getRemoteMsgId(), target.getUuid());
+    }
+
     public void retireMatchedDeferredMamArchive(Conversation room, String uuid,
             java.util.function.BooleanSupplier admission) {
         if (!admission.getAsBoolean()) return;
@@ -1306,6 +1502,20 @@ public class XmppConnectionService extends Service {
     public IncomingMucEditResult replaceIncomingProtectedMucEdit(Conversation room, Message resident, Message edit,
             String clientId, long archiveTime, String archiveId, String deliveryProof,
             boolean verifyArchiveOrder, java.util.function.BooleanSupplier ownsStream, Runnable residentMismatch) {
+        return persistIncomingProtectedMucEdit(room, resident, edit, clientId, archiveTime, archiveId,
+                deliveryProof, verifyArchiveOrder, false, ownsStream, residentMismatch);
+    }
+
+    public IncomingMucEditResult confirmArchivedMucEdit(Conversation room, Message resident, Message edit,
+            String clientId, long archiveTime, String archiveId, String deliveryProof,
+            java.util.function.BooleanSupplier ownsStream, Runnable residentMismatch) {
+        return persistIncomingProtectedMucEdit(room, resident, edit, clientId, archiveTime, archiveId,
+                deliveryProof, true, true, ownsStream, residentMismatch);
+    }
+
+    private IncomingMucEditResult persistIncomingProtectedMucEdit(Conversation room, Message resident, Message edit,
+            String clientId, long archiveTime, String archiveId, String deliveryProof, boolean verifyArchiveOrder,
+            boolean metadataOnly, java.util.function.BooleanSupplier ownsStream, Runnable residentMismatch) {
         final String account = room.getAccount().getUuid();
         final String uuid = resident.getUuid();
         try {
@@ -1320,20 +1530,23 @@ public class XmppConnectionService extends Service {
                 return IncomingMucEditResult.RETRYABLE_FAILURE;
             }
             final long generation = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+            final var archiveAuthor = verifyArchiveOrder
+                    ? MucCorrectionAuthor.of(room, edit) : null;
             final java.util.function.BooleanSupplier admission = () -> ownsStream.getAsBoolean()
                     && isSecureContentAccountAvailableForMutation(edit)
-                    && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation);
+                    && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation)
+                    && (archiveAuthor == null || ownsUniqueMamCorrectionTarget(room, clientId, archiveAuthor, uuid));
             try (var publication = repository.lockPublication(room.getAccount().getUuid(), uuid)) {
                 final var rows = databaseBackend.getMessagesByLocalUuids(room, List.of(uuid));
                 if (rows.size() != 1) return IncomingMucEditResult.AMBIGUOUS_TARGET;
                 final Message candidate = rows.get(0);
                 if (candidate == resident || candidate.isDeleted()
-                        || !java.util.Objects.equals(candidate.getCounterpart(), edit.getCounterpart())) {
+                        || (!verifyArchiveOrder && !java.util.Objects.equals(candidate.getCounterpart(), edit.getCounterpart()))) {
                     return IncomingMucEditResult.AMBIGUOUS_TARGET;
                 }
                 final String occupantId = room.getMucOptions().acceptedOccupantId(edit.getOccupantId());
                 if (verifyArchiveOrder) {
-                    if (!ownsArchivedCorrectionTarget(candidate, edit, occupantId)) {
+                    if (!ownsArchivedCorrectionTarget(room, candidate, edit, archiveAuthor)) {
                         return IncomingMucEditResult.EVIDENCE_CONFLICT;
                     }
                 } else if (!java.util.Objects.equals(candidate.getFingerprint(), resident.getFingerprint())
@@ -1361,6 +1574,10 @@ public class XmppConnectionService extends Service {
                 final var decision = candidate.prepareIncomingCorrection(edit.getRemoteMsgId(), archiveId,
                         archiveTime, deliveryProof, verifyArchiveOrder);
                 if (!decision.isDurable()) return decision;
+                // Lookup can verify an already newer durable revision, but cannot replace its body.
+                if (metadataOnly && decision == IncomingMucEditResult.ACCEPTED) {
+                    return IncomingMucEditResult.EVIDENCE_CONFLICT;
+                }
                 final eu.siacs.conversations.storage.secure.SecureMessagePayloadReference accepted;
                 if (decision == IncomingMucEditResult.ACCEPTED) {
                     if (!verifyArchiveOrder && !sameResidentHistory) return IncomingMucEditResult.AMBIGUOUS_TARGET;
@@ -1401,7 +1618,14 @@ public class XmppConnectionService extends Service {
         }
     }
 
-    private static boolean ownsArchivedCorrectionTarget(Message target, Message edit, String occupantId) {
+    private boolean ownsUniqueMamCorrectionTarget(Conversation room, String clientId,
+            MucCorrectionAuthor author, String uuid) {
+        final var rows = databaseBackend.getMamCorrectionTargets(room, clientId, author);
+        return rows.size() == 1 && uuid.equals(rows.get(0).getUuid());
+    }
+
+    private static boolean ownsArchivedCorrectionTarget(Conversation room, Message target, Message edit,
+            MucCorrectionAuthor author) {
         final boolean received = edit.getStatus() == Message.STATUS_RECEIVED;
         if ((target.getStatus() == Message.STATUS_RECEIVED) != received
                 || (!received && target.isCarbon() != edit.isCarbon())
@@ -1409,14 +1633,7 @@ public class XmppConnectionService extends Service {
                 || (target.getFingerprint() != null && !target.getFingerprint().equals(edit.getFingerprint()))) {
             return false;
         }
-        final var originalSender = target.getTrueCounterpart();
-        final var editSender = edit.getTrueCounterpart();
-        final var originalOccupant = target.getOccupantId();
-        final boolean hasSenderPair = originalSender != null && editSender != null;
-        final boolean hasOccupantPair = originalOccupant != null && occupantId != null;
-        if (hasSenderPair && !originalSender.asBareJid().equals(editSender.asBareJid())) return false;
-        if (hasOccupantPair && !originalOccupant.equals(occupantId)) return false;
-        return hasSenderPair || hasOccupantPair;
+        return author.matches(MucCorrectionAuthor.of(room, target));
     }
 
     public boolean replaceIncomingProtectedMessage(
@@ -3311,6 +3528,7 @@ public class XmppConnectionService extends Service {
         mLastExpiryRun.set(SystemClock.elapsedRealtime());
         mDatabaseWriterExecutor.execute(
                 () -> {
+                    final long retentionSeconds = getAutomaticMessageDeletionSeconds();
                     long timestamp = getAutomaticMessageDeletionDate();
                     if (timestamp > 0) {
                         final List<Conversation> conversations = List.copyOf(getConversations());
@@ -3318,7 +3536,17 @@ public class XmppConnectionService extends Service {
                         for (final Conversation room : conversations) {
                             if (!isRootMucConversation(room)) continue;
                             final long cutoff = getMessageArchiveService().mucExpiryFloor(room, timestamp);
-                            if (cutoff > 0) mucCutoffs.put(room.getUuid(), cutoff);
+                            if (cutoff > 0) {
+                                mucCutoffs.put(room.getUuid(), cutoff);
+                                final long generation = SecureContentCryptoSessionRuntimeV1.presentationGeneration();
+                                try {
+                                    expireMamCorrectionPayloads(room, cutoff, () -> !destroyed
+                                            && retentionSeconds == getAutomaticMessageDeletionSeconds()
+                                            && SecureContentCryptoSessionRuntimeV1.permitsPublicationGeneration(generation));
+                                } catch (RuntimeException unavailable) {
+                                    Log.w(Config.LOGTAG, "expiration of MAM corrections deferred");
+                                }
+                            }
                         }
                         databaseBackend.expireOldMessages(timestamp, mucCutoffs);
                         for (final Conversation conversation : conversations) {
@@ -6291,7 +6519,7 @@ public class XmppConnectionService extends Service {
     }
 
     public enum HistoryActionResult {
-        STARTED, RECOVERY_COMPLETED, RECOVERY_WINDOW_COVERED, RECOVERY_INCOMPLETE, QUERY_IN_PROGRESS, NO_ANCHOR, MUC_NOT_JOINED, MAM_UNSUPPORTED,
+        STARTED, RECOVERY_COMPLETED, RECOVERY_WINDOW_COVERED, RECOVERY_ADVANCED, RECOVERY_INCOMPLETE, QUERY_IN_PROGRESS, NO_ANCHOR, MUC_NOT_JOINED, MAM_UNSUPPORTED,
         NO_LOCAL_BOUNDARY, SERVER_ERROR, PERSISTENCE_FAILURE, HISTORY_EXHAUSTED,
         OFFLINE, LOCAL_HISTORY_ONLY, IDENTITY_CONFLICT
     }
@@ -8449,9 +8677,9 @@ public class XmppConnectionService extends Service {
             if (gap == null) {
                 startOlderMucRecovery(room, request);
             } else {
-                archive.catchupMUCRecovery(room, gap, false,
-                        (expected, floor, namespace, progress, skipped, segment, rejected, trace, admission) ->
-                                writeMucRecoveryPage(room, request, expected, floor, namespace, progress, skipped,
+                archive.catchupMUCRecovery(room, gap, request.explicitRepair, request.correctionLookupBudget,
+                                (expected, floor, correctionPolicyFloor, namespace, progress, skipped, segment, rejected, trace, admission) ->
+                                writeMucRecoveryPage(room, request, expected, floor, correctionPolicyFloor, namespace, progress, skipped,
                                         segment, rejected, trace, admission),
                         outcome -> dispatchMucJoinCatchup(() -> {
                             if (request.account.getXmppConnection() != connection
@@ -8467,10 +8695,11 @@ public class XmppConnectionService extends Service {
                                 if (destroyed || dispatchedMucCatchups.get(room) != request) return;
                             }
                             final var older = room.getMucRecoveryState();
-                            if (older == null || !request.explicitRepair && !archive.canRecoverOlderRange(room, older)) {
+                            if (outcome == HistoryActionResult.RECOVERY_ADVANCED || older == null
+                                    || !request.explicitRepair && !archive.canRecoverOlderRange(room, older)) {
                                 finishDurableMucRecovery(room, request, outcome);
                             } else {
-                                startOlderMucRecovery(room, request);
+                                startOlderMucRecovery(room, request, outcome);
                             }
                         }));
             }
@@ -8522,17 +8751,23 @@ public class XmppConnectionService extends Service {
     }
 
     private void startOlderMucRecovery(Conversation room, PendingMucCatchup request) {
+        startOlderMucRecovery(room, request, null);
+    }
+
+    private void startOlderMucRecovery(Conversation room, PendingMucCatchup request, HistoryActionResult gapOutcome) {
         final var marker = room.getMucRecoveryState();
         if (marker == null || !sameRecoveryFloor(request.start, marker.anchor())) {
             finishDurableMucRecovery(room, request, HistoryActionResult.RECOVERY_INCOMPLETE);
             if (marker != null) retryMucHistoryRecoveryInternal(room, null, false);
             return;
         }
-        getMessageArchiveService().catchupMUCRecovery(room, marker, request.explicitRepair,
-                (expected, floor, namespace, progress, skipped, segment, rejected, trace, admission) ->
-                        writeMucRecoveryPage(room, request, expected, floor, namespace, progress, skipped,
+        getMessageArchiveService().catchupMUCRecovery(room, marker, request.explicitRepair, request.correctionLookupBudget,
+                (expected, floor, correctionPolicyFloor, namespace, progress, skipped, segment, rejected, trace, admission) ->
+                        writeMucRecoveryPage(room, request, expected, floor, correctionPolicyFloor, namespace, progress, skipped,
                                 segment, rejected, trace, admission),
-                outcome -> dispatchMucJoinCatchup(() -> finishDurableMucRecovery(room, request, outcome)));
+                outcome -> dispatchMucJoinCatchup(() -> finishDurableMucRecovery(room, request,
+                        gapOutcome == HistoryActionResult.RECOVERY_WINDOW_COVERED
+                                && outcome == HistoryActionResult.RECOVERY_COMPLETED ? gapOutcome : outcome)));
     }
 
     private static boolean sameRecoveryFloor(MamReference first, MamReference second) {
@@ -8542,7 +8777,7 @@ public class XmppConnectionService extends Service {
     }
 
     private boolean writeMucRecoveryPage(Conversation room, PendingMucCatchup request,
-            Conversation.MucRecoveryState expected, long floor, String namespace,
+            Conversation.MucRecoveryState expected, long floor, long correctionPolicyFloor, String namespace,
             Conversation.MucRecoveryProgress progress, Conversation.MucDeferredHistory skipped,
             MamArchiveSegment segment, String rejected, MamDiagnostics.RecoveryTrace trace, java.util.function.BooleanSupplier admission) {
         synchronized (room) {
@@ -8562,10 +8797,14 @@ public class XmppConnectionService extends Service {
         }
         // The attributes transaction compares the old marker and history-clear value again.
         // No room/query lock is held across SQLite.
-        final java.util.function.Predicate<Conversation.AttributeWrite> writer =
-                write -> writeMucRecoveryAnchorRow(write.requireAdmission(admission));
+        final java.util.function.Predicate<Conversation.AttributeWrite> writer = write -> {
+            if (rejected == null) write.requireNoMamCorrectionObligations(correctionPolicyFloor);
+            if (rejected == null && progress == null) write.discardSettledMamCorrections();
+            return writeMucRecoveryAnchorRow(write.requireAdmission(admission));
+        };
         if (rejected != null) return room.rejectMucRecoveryCursor(expected, namespace, rejected, writer);
-        return progress == null ? room.clearMucRecovery(expected, skipped, segment, namespace,
+        return progress == null ? room.clearMucRecovery(expected, skipped, segment,
+                        expected.gapContentRecovery(namespace, getAutomaticMessageDeletionSeconds()) == null ? namespace : null,
                         getAutomaticMessageDeletionSeconds(), writer)
                 : room.persistMucRecoveryProgress(expected, floor, namespace, progress, skipped, segment, writer);
     }
@@ -8585,6 +8824,15 @@ public class XmppConnectionService extends Service {
             }
         }
         updateConversationUi();
+        if (outcome == HistoryActionResult.RECOVERY_ADVANCED) {
+            // A cursor-only pass exhausted its budget with confirmed progress. Yield to the
+            // catchup queue and resume the same range from the saved cursor so a long archive
+            // keeps recovering without a reconnect or manual retry, while other rooms interleave.
+            // Preserve the manual completion and repair mode: the resumed pass must still deliver
+            // its terminal outcome to the original caller.
+            retryMucHistoryRecoveryInternal(room, request.manualCompletion(), request.explicitRepair);
+            return;
+        }
         request.completeManual(cleared && !hasUnresolvedMamIdentity(room)
                 ? room.getMucDeferredHistory().isEmpty() ? outcome : HistoryActionResult.RECOVERY_WINDOW_COVERED
                 : outcome == HistoryActionResult.PERSISTENCE_FAILURE
@@ -8655,8 +8903,12 @@ public class XmppConnectionService extends Service {
     private MucHistoryRecoveryState mucHistoryRecoveryState(Conversation room, boolean display) {
         if (room == null || !isRootMucConversation(room)) return MucHistoryRecoveryState.NONE;
         final boolean missingRange = mucRecoveryStart(room) != null;
-        final boolean unresolved = hasUnresolvedMamIdentity(room);
-        MamDiagnostics.incompleteHistory(room, missingRange, unresolved);
+        // Automatic synchronization is complete when the last automatic window is proven. Unresolved
+        // evidence older than the window remains available for manual repair but must not keep the
+        // automatic indicator incomplete. Without a verified clock the floor is unbounded, so the
+        // check stays conservative (fails closed) exactly like the coverage classification.
+        final boolean unresolved = hasCurrentUnresolvedMamArchive(room);
+        MamDiagnostics.incompleteHistory(room, missingRange, unresolved || hasUnresolvedMamIdentity(room));
         if (display && (missingRange || unresolved)) return MucHistoryRecoveryState.INCOMPLETE;
         if (!confirmedRootMembership(room.getMucOptions())) return MucHistoryRecoveryState.NONE;
         synchronized (pendingMucCatchups) {

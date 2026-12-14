@@ -1084,6 +1084,7 @@ public class Conversation extends AbstractEntity
 
     public void setLastClearHistory(long time, String reference) {
         setFirstMamReference(null);
+        mucCorrectionsWaitingForOriginal = 0;
         if (reference != null) {
             setAttribute(ATTRIBUTE_LAST_CLEAR_HISTORY, time + ":" + reference);
         } else {
@@ -1442,6 +1443,29 @@ public class Conversation extends AbstractEntity
         private final MucRecoveryState requiredOlder;
         private final AttributeChange[] extra;
         private java.util.function.BooleanSupplier admission = () -> true;
+        private boolean checkMamCorrectionObligations;
+        private long mamCorrectionPolicyFloor;
+        private boolean discardSettledMamCorrections;
+
+        public AttributeWrite requireNoMamCorrectionObligations() {
+            return requireNoMamCorrectionObligations(0);
+        }
+
+        public AttributeWrite requireNoMamCorrectionObligations(long policyFloor) {
+            checkMamCorrectionObligations = true;
+            mamCorrectionPolicyFloor = policyFloor;
+            return this;
+        }
+
+        public boolean checksMamCorrectionObligations() { return checkMamCorrectionObligations; }
+        public long mamCorrectionPolicyFloor() { return mamCorrectionPolicyFloor; }
+
+        public AttributeWrite discardSettledMamCorrections() {
+            discardSettledMamCorrections = true;
+            return this;
+        }
+
+        public boolean discardsSettledMamCorrections() { return discardSettledMamCorrections; }
 
         public AttributeWrite requireAdmission(java.util.function.BooleanSupplier check) {
             admission = check;
@@ -2258,6 +2282,16 @@ public class Conversation extends AbstractEntity
         return readMucRecoveryState(ATTRIBUTE_MUC_RECONNECT_GAP);
     }
 
+    private volatile int mucCorrectionsWaitingForOriginal;
+
+    public int getMucCorrectionsWaitingForOriginal() {
+        return mucCorrectionsWaitingForOriginal;
+    }
+
+    public void setMucCorrectionsWaitingForOriginal(int count) {
+        mucCorrectionsWaitingForOriginal = count;
+    }
+
     private MucRecoveryState readMucRecoveryState(String key) {
         final JSONObject snapshot = attributes;
         final String encoded = snapshot.optString(key, null);
@@ -2280,6 +2314,8 @@ public class Conversation extends AbstractEntity
     }
 
     public record MucCursorLookup(String before, long floor) {}
+
+    public record MucGapContentRecovery(int gapLookupAttempts, long lastGapCapAt, long floor) {}
 
     public record MucRecoveryState(String encoded, String clear, MamReference anchor, MamReference lastClear,
                                    String attribute) {
@@ -2310,6 +2346,22 @@ public class Conversation extends AbstractEntity
 
         public boolean isReconnectGap() {
             return ATTRIBUTE_MUC_RECONNECT_GAP.equals(attribute);
+        }
+
+        public MucGapContentRecovery gapContentRecovery(String namespace, long retention) {
+            if (!isReconnectGap() || encoded == null) return null;
+            try {
+                final var state = new JSONObject(encoded).getJSONObject("gapContentRecovery");
+                final int attempts = state.getInt("gapLookupAttempts");
+                final long lastCapAt = state.getLong("lastGapCapAt");
+                final long floor = state.getLong("floor");
+                return namespace.equals(state.getString("namespace")) && retention == state.getLong("retention")
+                        && Objects.equals(clear, state.optString("clear", null)) && floor >= 0 && attempts >= 0
+                        && (attempts == 0 ? lastCapAt == 0 : lastCapAt > 0)
+                        ? new MucGapContentRecovery(attempts, lastCapAt, floor) : null;
+            } catch (JSONException invalid) {
+                return null;
+            }
         }
 
         private boolean matches(JSONObject attributes) {
@@ -2390,6 +2442,21 @@ public class Conversation extends AbstractEntity
             }
             return ids;
         }
+
+        /** Cursors durably checkpointed by a cursor-only forward pass, so a repeated cursor is a boundary. */
+        public Set<String> coveredCursors(String namespace) {
+            final Set<String> ids = new HashSet<>();
+            try {
+                final var stored = new JSONObject(encoded).optJSONObject("cursorCoverage");
+                if (stored != null && Objects.equals(clear, stored.optString("clear", null))) {
+                    final var values = stored.optJSONArray(namespace);
+                    for (int i = 0; values != null && i < values.length(); i++) ids.add(values.getString(i));
+                }
+            } catch (JSONException invalid) {
+                // Older recovery records may contain only progress flags.
+            }
+            return ids;
+        }
     }
 
     public record MucRecoveryProgress(String after, boolean recent, long pages, long deferredUntil,
@@ -2428,6 +2495,25 @@ public class Conversation extends AbstractEntity
         }
     }
 
+    public boolean persistMucGapContentRecovery(MucRecoveryState expected, String namespace, long retention,
+            MucGapContentRecovery fallback, Predicate<AttributeWrite> writer) {
+        if (!expected.isReconnectGap()) return false;
+        try {
+            final var marker = new JSONObject(expected.encoded());
+            marker.put("cursorRejections", encodeCursorRejections(expected, marker, namespace,
+                    expected.rejectedCursors(namespace)));
+            marker.remove("lookup");
+            marker.remove("progress");
+            marker.remove("cursorOnlyProgress");
+            marker.put("gapContentRecovery", new JSONObject().put("namespace", namespace)
+                    .put("retention", retention).put("clear", expected.clear()).put("floor", fallback.floor())
+                    .put("gapLookupAttempts", fallback.gapLookupAttempts()).put("lastGapCapAt", fallback.lastGapCapAt()));
+            return persistAttributes(writer, true, marker.toString(), expected);
+        } catch (JSONException invalid) {
+            return false;
+        }
+    }
+
     // Gap creation is a checked write on an existing room. It never rewrites the older marker.
     public boolean persistMucReconnectGap(MucRecoveryState older, MamReference start,
                                           Predicate<AttributeWrite> writer) {
@@ -2454,6 +2540,14 @@ public class Conversation extends AbstractEntity
             final var previous = new JSONObject(expected.encoded());
             final var rejections = expected.rejectedCursors(namespace);
             value.put("cursorRejections", encodeCursorRejections(expected, previous, namespace, rejections));
+            if (progress.cursorOnly() && progress.after() != null && !progress.rejectedAfter()) {
+                final var coverage = expected.coveredCursors(namespace);
+                if (!coverage.contains(progress.after()) && coverage.size() < 64) {
+                    coverage.add(progress.after());
+                    value.put("cursorCoverage", encodeCursorCoverage(expected, previous, namespace, coverage));
+                }
+            }
+            value.put("gapContentRecovery", previous.optJSONObject("gapContentRecovery"));
             if (!progress.pendingPreview().isEmpty()) {
                 value.put("previewReplay", new JSONObject().put("namespace", namespace)
                         .put("clear", expected.clear()).put("ids", new JSONArray(progress.pendingPreview())));
@@ -2505,6 +2599,15 @@ public class Conversation extends AbstractEntity
     private static JSONObject encodeCursorRejections(MucRecoveryState expected, JSONObject value,
             String namespace, Set<String> ids) throws JSONException {
         var stored = value.optJSONObject("cursorRejections");
+        if (stored != null && !Objects.equals(expected.clear(), stored.optString("clear", null))) stored = null;
+        if (ids.isEmpty()) return stored;
+        if (stored == null) stored = new JSONObject().put("clear", expected.clear());
+        return stored.put(namespace, new org.json.JSONArray(ids.stream().sorted().collect(Collectors.toList())));
+    }
+
+    private static JSONObject encodeCursorCoverage(MucRecoveryState expected, JSONObject value,
+            String namespace, Set<String> ids) throws JSONException {
+        var stored = value.optJSONObject("cursorCoverage");
         if (stored != null && !Objects.equals(expected.clear(), stored.optString("clear", null))) stored = null;
         if (ids.isEmpty()) return stored;
         if (stored == null) stored = new JSONObject().put("clear", expected.clear());

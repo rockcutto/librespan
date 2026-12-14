@@ -68,7 +68,11 @@ public final class MucJoinAttempt {
         for (int i = residentRows.size() - 1; i >= lower; --i) {
             final Message row = residentRows.get(i);
             final String id = legacyReplayClientId(row);
-            if (id == null || row.getUuid() == null || row.getCounterpart() == null
+            // A legacy incoming message may have no client id; it is still a valid replay
+            // candidate, keyed by (sender, timestamp, content). Carbon/own rows without a proven
+            // wire id remain excluded.
+            final boolean incomingLegacy = !row.isCarbon() && row.getStatus() == Message.STATUS_RECEIVED;
+            if ((id == null && !incomingLegacy) || row.getUuid() == null || row.getCounterpart() == null
                     || row.isPrivateMessage() || row.getTimeSent() <= 0
                     || row.getTimeSent() < floor.getTimestamp() - LEGACY_REPLAY_SKEW_MS
                     || row.getTimeSent() > capturedWallMs + LEGACY_REPLAY_SKEW_MS) continue;

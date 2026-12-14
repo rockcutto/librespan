@@ -1000,10 +1000,20 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
         }
         if (edits.size() >= EDIT_HISTORY_LIMIT) return IncomingMucEditResult.HISTORY_LIMIT;
         if (!edits.isEmpty()) {
-            final long latest = edits.get(edits.size() - 1).getArchiveTime();
-            if (latest <= 0) return IncomingMucEditResult.STORED_ORDER_UNKNOWN;
-            if (latest == archiveTime) return IncomingMucEditResult.ARCHIVE_TIME_TIED;
-            if (latest > archiveTime) return IncomingMucEditResult.SUPERSEDED;
+            // Prefer the newest edit that carries a trusted archive timestamp. An untimestamped
+            // tail edit (a live preview) is not authoritative for ordering.
+            long latestTrusted = 0;
+            for (int i = edits.size() - 1; i >= 0; i--) {
+                final long known = edits.get(i).getArchiveTime();
+                if (known > 0) {
+                    latestTrusted = known;
+                    break;
+                }
+            }
+            if (latestTrusted > 0) {
+                if (latestTrusted == archiveTime) return IncomingMucEditResult.ARCHIVE_TIME_TIED;
+                if (latestTrusted > archiveTime) return IncomingMucEditResult.SUPERSEDED;
+            }
         }
         recordIncomingCorrection(clientId, archiveId, archiveTime, roomProof);
         return IncomingMucEditResult.ACCEPTED;
@@ -1019,6 +1029,14 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
 
     public long latestCorrectionArchiveTime() {
         return edits.isEmpty() || edits.size() >= EDIT_HISTORY_LIMIT ? 0 : edits.get(edits.size() - 1).getArchiveTime();
+    }
+
+    public String latestUnconfirmedRoomEditId() {
+        if (edits.isEmpty() || edits.size() >= EDIT_HISTORY_LIMIT) return null;
+        final Edit head = edits.get(edits.size() - 1);
+        final String proof = head.getDeliveryProof();
+        return head.getArchiveTime() == 0 && proof != null && proof.startsWith("room/") && proof.length() > 5
+                ? proof.substring(5) : null;
     }
 
     boolean remoteMsgIdMatchInEdit(String id) {
