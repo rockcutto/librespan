@@ -162,7 +162,8 @@ public class MessageParser extends AbstractParser
         final boolean safeToExtract;
         if (isTypeGroupChat) {
             by = conversation.getJid().asBareJid();
-            safeToExtract = conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS);
+            return conversation.getMucOptions().hasFeature(Namespace.STANZA_IDS)
+                    ? MucModerationProtocol.roomStanzaId(packet, by) : null;
         } else {
             Account account = conversation.getAccount();
             by = account.getJid().asBareJid();
@@ -254,7 +255,7 @@ public class MessageParser extends AbstractParser
     }
 
     private static Jid getTrueCounterpart(Element mucUserElement, Jid fallback) {
-        final Element item = mucUserElement == null ? null : mucUserElement.findChild("item");
+        final Element item = mucUserElement == null ? null : mucUserElement.findChildEnsureSingle("item", Namespace.MUC_USER);
         Jid result =
                 item == null ? null : Jid.Invalid.getNullForInvalid(item.getAttributeAsJid("jid"));
         return result != null ? result : fallback;
@@ -467,7 +468,7 @@ public class MessageParser extends AbstractParser
     }
 
     private Invite extractInvite(final Element message) {
-        final Element mucUser = message.findChild("x", Namespace.MUC_USER);
+        final Element mucUser = message.findChildEnsureSingle("x", Namespace.MUC_USER);
         if (mucUser != null) {
             final Element invite = mucUser.findChild("invite");
             if (invite != null) {
@@ -1006,7 +1007,9 @@ public class MessageParser extends AbstractParser
         }
 
         LocalizedContent body = packet.getBody();
-        final Element mucUserElement = packet.findChild("x", Namespace.MUC_USER);
+        // Ambiguous metadata must not turn a MUC private message into direct traffic.
+        final boolean hasMucUser = packet.hasChild("x", Namespace.MUC_USER);
+        final Element mucUserElement = packet.findChildEnsureSingle("x", Namespace.MUC_USER);
         final boolean isTypeGroupChat =
                 packet.getType()
                         == im.conversations.android.xmpp.model.stanza.Message.Type.GROUPCHAT;
@@ -1120,7 +1123,7 @@ public class MessageParser extends AbstractParser
                         && room.getJid().asBareJid()
                                 .equals(from.asBareJid())) {
                     final OccupantId occupant =
-                            packet.getExtension(OccupantId.class);
+                            packet.getOnlyExtension(OccupantId.class);
                     final String occupantId = occupant == null
                             ? null
                             : room.getMucOptions().acceptedOccupantId(
@@ -1187,7 +1190,7 @@ public class MessageParser extends AbstractParser
             final Jid mucTrueCounterPartByPresence;
             if (conversation != null) {
                 final var mucOptions = conversation.getMucOptions();
-                final OccupantId candidateOccupant = packet.getExtension(OccupantId.class);
+                final OccupantId candidateOccupant = packet.getOnlyExtension(OccupantId.class);
                 occupant =
                         candidateOccupant != null
                                         && mucOptions.acceptedOccupantId(candidateOccupant.getId())
@@ -1212,7 +1215,7 @@ public class MessageParser extends AbstractParser
                     mXmppConnectionService.find(account, from.asBareJid(), null);
             if (conversation != null) {
                 final var mucOptions = conversation.getMucOptions();
-                final OccupantId candidateOccupant = packet.getExtension(OccupantId.class);
+                final OccupantId candidateOccupant = packet.getOnlyExtension(OccupantId.class);
                 occupant =
                         candidateOccupant != null
                                         && mucOptions.acceptedOccupantId(candidateOccupant.getId())
@@ -1274,7 +1277,7 @@ public class MessageParser extends AbstractParser
                                 + invite.jid
                                 + " because it was received as group chat");
             } else if (invite.direct
-                    && (mucUserElement != null
+                    && (hasMucUser
                             || invite.inviter == null
                             || mXmppConnectionService.isMuc(account, invite.inviter))) {
                 Log.d(
@@ -1291,7 +1294,7 @@ public class MessageParser extends AbstractParser
 
         Jid nextCounterpart = null;
 
-        final boolean conversationIsProbablyMuc = isTypeGroupChat || mucUserElement != null || account.getXmppConnection().getMucServersWithholdAccount().contains(counterpart.getDomain().toString());
+        final boolean conversationIsProbablyMuc = isTypeGroupChat || hasMucUser || account.getXmppConnection().getMucServersWithholdAccount().contains(counterpart.getDomain().toString());
 
         final boolean isOTR = body != null && body.content.startsWith("?OTR") && Config.supportOtr();
         final boolean correctOTR = !isForwarded && !isTypeGroupChat && isProperlyAddressed;
@@ -1532,7 +1535,7 @@ public class MessageParser extends AbstractParser
                 }
 
                 final boolean liveMessage =
-                        query == null && !isTypeGroupChat && mucUserElement == null;
+                        query == null && !isTypeGroupChat && !hasMucUser;
                 final boolean checkedForDuplicates =
                         liveMessage
                                 || (serverMsgId != null
@@ -3386,12 +3389,12 @@ public class MessageParser extends AbstractParser
         }
         final var replay = new Message(room, packet.getBody().content, Message.ENCRYPTION_NONE, Message.STATUS_RECEIVED);
         replay.setCounterpart(packet.getFrom());
-        replay.setTrueCounterpart(getTrueCounterpart(packet.findChild("x", Namespace.MUC_USER),
+        replay.setTrueCounterpart(getTrueCounterpart(packet.findChildEnsureSingle("x", Namespace.MUC_USER),
                 room.getMucOptions().getTrueCounterpart(packet.getFrom())));
         replay.setRemoteMsgId(packet.getId());
         replay.setServerMsgId(uid);
         replay.setTime(timestamp);
-        final var occupant = packet.findChild("occupant-id", Namespace.OCCUPANT_ID);
+        final var occupant = packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID);
         if (occupant != null) replay.setOccupantId(occupant.getAttribute("id"));
         replay.markRead();
         processDeferredMamReplay(query, result, room, replay, deferred, sid, packet.getId());
@@ -3986,6 +3989,7 @@ public class MessageParser extends AbstractParser
     private static boolean acceptsArchiveRoomId(MamArchiveIdentity.RoomId wire) {
         return switch (wire.status()) {
             case ABSENT, ACCEPTED, BY_MISMATCH -> true;
+            case REPEATED -> wire.permitsArchiveUid();
             default -> false;
         };
     }
@@ -3996,8 +4000,8 @@ public class MessageParser extends AbstractParser
         if (packet.getType() != im.conversations.android.xmpp.model.stanza.Message.Type.GROUPCHAT
                 || from == null || from.isBareJid() || !room.getJid().asBareJid().equals(from.asBareJid())
                 || room.getMucOptions().isSelf(from)) return false;
-        final Element occupant = packet.findChild("occupant-id", Namespace.OCCUPANT_ID);
-        final Element user = packet.findChild("x", Namespace.MUC_USER);
+        final Element occupant = packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID);
+        final Element user = packet.findChildEnsureSingle("x", Namespace.MUC_USER);
         final Jid real = getTrueCounterpart(user, room.getMucOptions().getTrueCounterpart(from));
         return (occupant == null || !room.getMucOptions().isSelf(
                     room.getMucOptions().acceptedOccupantId(occupant.getAttribute("id"))))
@@ -4010,8 +4014,8 @@ public class MessageParser extends AbstractParser
         final String namespace = child.getNamespace();
         return child instanceof im.conversations.android.xmpp.model.jabber.Body
                 || (("origin-id".equals(name) || "stanza-id".equals(name)) && Namespace.STANZA_IDS.equals(namespace))
-                || child == packet.findChild("occupant-id", Namespace.OCCUPANT_ID)
-                || (child == packet.findChild("x", Namespace.MUC_USER) && child.getChildren().size() == 1
+                || child == packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID)
+                || (child == packet.findChildEnsureSingle("x", Namespace.MUC_USER) && child.getChildren().size() == 1
                     && child.hasChild("item"))
                 || ("delay".equals(name) && "urn:xmpp:delay".equals(namespace))
                 || ("markable".equals(name) && "urn:xmpp:chat-markers:0".equals(namespace));

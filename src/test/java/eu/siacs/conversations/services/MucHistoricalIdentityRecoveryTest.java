@@ -2413,4 +2413,41 @@ public class MucHistoricalIdentityRecoveryTest {
             im.conversations.android.xmpp.model.stanza.Message replay) {
         return ((Forwarded) replay.findChild("result", MAM).findChild("forwarded", Namespace.FORWARD)).getMessage();
     }
+
+    static void setRepeatedRoomSid(eu.siacs.conversations.xml.Element packet,
+            MamTestHarness h, String id) {
+        while (packet.hasChild("stanza-id", Namespace.STANZA_IDS)) {
+            packet.removeChild(packet.findChild("stanza-id", Namespace.STANZA_IDS));
+        }
+        for (int i = 0; i < 2; i++) {
+            packet.addChild("stanza-id", Namespace.STANZA_IDS)
+                    .setAttribute("by", h.f.room.getJid().asBareJid()).setAttribute("id", id);
+        }
+    }
+
+    @Test
+    public void repeatedSidDoesNotBecomeRoomProofOrDuplicateAnArchiveRow() throws Exception {
+        final var h = new MamTestHarness();
+        h.join();
+        final var envelope = h.envelope(h.id(0), 11, h.floorTime + 11_000);
+        final var packet = inner(envelope);
+        setRepeatedRoomSid(packet, h, "untrusted");
+        h.parser.accept(envelope);
+        // Restart before FIN, so the same archive page must be replayed.
+        final var stored = h.service.rows.get("archive-11");
+        assertNotNull(stored);
+        assertEquals("archive-11", stored.getMucMamArchiveUid());
+        assertNull(stored.getRoomStanzaId());
+
+        final var resumed = new MamTestHarness(h.service.saved, h.f.account, h.service.rows);
+        resumed.join();
+        final var replay = resumed.envelope(resumed.id(0), 11, resumed.floorTime + 11_000);
+        setRepeatedRoomSid(inner(replay), resumed, "archive-11");
+        resumed.parser.accept(replay);
+        resumed.finishMessages(0, true, 11, 11);
+        assertNull(resumed.f.room.getMucRecoveryState());
+        assertSame(stored, resumed.service.rows.get("archive-11"));
+        assertNull(stored.getRoomStanzaId());
+        assertEquals(0, resumed.service.writes);
+    }
 }

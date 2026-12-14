@@ -589,4 +589,28 @@ public class MucReconnectGapRecoveryTest {
         assertEquals("archive-1", marker.progress(System.currentTimeMillis(), MAM).after());
         assertEquals(1, marker.progress(System.currentTimeMillis(), MAM).pages());
     }
+
+    @Test
+    public void repeatedSidDuringGapContentRecoveryKeepsTheVerifiedLiveOwner() throws Exception {
+        final var h = capGapLookup();
+        h.parser.accept(h.live(13, h.floorTime + 13_000));
+        final var resident = h.service.rows.get("archive-13");
+        assertNotNull(resident);
+        final int before = h.service.writes;
+        h.result(4, 11);
+        final var envelope = h.envelope(h.id(4), 13, h.floorTime + 13_000);
+        final var forwarded = (Forwarded) envelope.findChild("result", MAM)
+                .findChild("forwarded", Namespace.FORWARD);
+        MucHistoricalIdentityRecoveryTest.setRepeatedRoomSid(forwarded.getMessage(), h, "archive-13");
+        h.parser.accept(envelope);
+        h.finishMessages(4, false, 11, 13);
+        assertEquals("archive-13", h.cursor(5, "after"));
+        assertSame(resident, h.service.rows.get("archive-13"));
+        assertEquals(before + 1, h.service.writes);
+        assertNotNull(h.f.room.getMucReconnectGap());
+        h.result(5, 20);
+        h.result(5, 30);
+        h.finishMessages(5, true, 20, 30);
+        assertNull(h.f.room.getMucReconnectGap());
+    }
 }

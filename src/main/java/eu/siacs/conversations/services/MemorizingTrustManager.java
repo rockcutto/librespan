@@ -385,6 +385,41 @@ public class MemorizingTrustManager {
         }
     }
 
+    // eMudhra intermediates, including the Sectigo cross-signatures.
+    // https://www.openwall.com/lists/oss-security/2026/10/20/1
+    private static final java.util.Set<String> BLOCKED_CERTIFICATES =
+            com.google.common.collect.ImmutableSet.of(
+                    "e7568fe6e12331f4fd7de61da4c7559d0f8eb192a218d4741a3ba75184333838",
+                    "98b896625c0c230adeec3eb2cf6aad5001ecf9156a68644e82374ce5833bc25b",
+                    "42c4accd12c4f59597925e1a08a7a90102608543809308d50ec427e118ba1493",
+                    "432ec25f0d28de9006d97bf752f17bbb2cd41f669933fcb072d9a1148d0261f3",
+                    "cb6e15165ac802e9b3f993f16c25d41f4e81c21ebde71ae1b012ac00bf9c7c3f",
+                    "0164d7ceae5bb909c272af151ff44b1177ae9b47d9424b94f1d9558c30934d19",
+                    "9e39de2881273acc225a149c72ba3e0f51424963669ab633ee1dc7df5db067b4",
+                    "4b2460a466f95fd40113bcdcca2ceb29b3b093921de45474da7df48874c630b1",
+                    "579480aea166290bd3c643589e795fc0d0e54e86505d180f1dff99efd3199512",
+                    "5f1ded4dd590af74631290cf073b122a2aac6a1fa479778a0bd43579bd832699",
+                    "45a883f349aedfd5f3a649b5498ffb121712ba8b448f3f2a91dbc5a766fcddbe",
+                    "fd9d5c2dbbd4995ab69b8d50c439d9527b00529199c2fd01b2174eb58f07021f",
+                    "7485b51c0ed192878fa1d2f948fb529ae1842cc5086c4b67f7be5b2039de9489",
+                    "62b7f9868263f72f6911fc78ceaf72c1979158b7368bf648683bb2aa39b02e72",
+                    "a496e23ac0cab8155fc9b117b97eae368efcbb9041aec8804d5a308d2d01c2d8",
+                    "84112972b8e59d14560ae7e7119654474aad119990cf3722bfc1e3b91615e1fd");
+
+    private static void checkServerChain(final X509Certificate[] chain)
+            throws CertificateException {
+        if (chain == null || chain.length == 0) {
+            throw new CertificateException("Missing server certificate");
+        }
+        for (final X509Certificate certificate : chain) {
+            final String fingerprint = com.google.common.hash.Hashing.sha256()
+                    .hashBytes(certificate.getEncoded()).toString();
+            if (BLOCKED_CERTIFICATES.contains(fingerprint)) {
+                throw new CertificateException("Blocked intermediate certificate");
+            }
+        }
+    }
+
     private void checkCertTrusted(
             X509Certificate[] chain,
             String authType,
@@ -392,6 +427,10 @@ public class MemorizingTrustManager {
             boolean isServer,
             boolean interactive)
             throws CertificateException {
+        // A blocked chain must never reach the interactive trust override.
+        if (isServer) {
+            checkServerChain(chain);
+        }
         LOGGER.log(
                 Level.FINE, "checkCertTrusted(" + chain + ", " + authType + ", " + isServer + ")");
         try {

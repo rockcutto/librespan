@@ -111,6 +111,13 @@ public class XmlReader implements Closeable {
 	}
 
 	public Element readElement(final Tag currentTag) throws IOException {
+		return readElement(currentTag, 1);
+	}
+
+	private Element readElement(final Tag currentTag, final int depth) throws IOException {
+		if (depth > 64) {
+			throw new IOException("XML element depth limit exceeded");
+		}
 		final var attributes = currentTag.getAttributes();
 		final var namespace = attributes.get("xmlns");
 		final var name = currentTag.getName();
@@ -129,7 +136,7 @@ public class XmlReader implements Closeable {
 		}
 		while (!nextTag.isEnd(element.getName())) {
 			if (!nextTag.isNo()) {
-				Element child = this.readElement(nextTag);
+				Element child = this.readElement(nextTag, depth + 1);
 				element.addChild(child);
 			}
 			nextTag = this.readTag();

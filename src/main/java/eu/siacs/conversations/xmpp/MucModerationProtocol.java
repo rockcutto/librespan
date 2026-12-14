@@ -13,33 +13,21 @@ public final class MucModerationProtocol {
                 && room.asBareJid().equals(from);
     }
 
+    /**
+     * Returns the single nonblank SID issued by the bare room, or null for
+     * absent, repeated, conflicting or malformed room IDs. Other issuers do
+     * not count. This reads wire data only. Callers must establish feature
+     * support and provenance before treating the value as authoritative.
+     */
     public static String roomStanzaId(final Element stanza, final Jid room) {
         if (stanza == null || room == null) return null;
-        for (final Element child : stanza.getChildren()) {
-            if ("stanza-id".equals(child.getName())
-                    && Namespace.STANZA_IDS.equals(child.getNamespace())
-                    && room.asBareJid().equals(
-                            Jid.Invalid.getNullForInvalid(child.getAttributeAsJid("by")))) {
-                final String id = child.getAttribute("id");
-                if (id != null && !id.isEmpty()) return id;
-            }
-        }
-        return null;
+        return MamArchiveIdentity.inspect(stanza, room.asBareJid(), true).id();
     }
 
     public static boolean hasConflictingRoomStanzaIds(final Element stanza, final Jid room) {
-        final String first = roomStanzaId(stanza, room);
-        if (first == null) return false;
-        final Jid bareRoom = room.asBareJid();
-        for (final Element child : stanza.getChildren()) {
-            if ("stanza-id".equals(child.getName())
-                    && Namespace.STANZA_IDS.equals(child.getNamespace())
-                    && bareRoom.equals(Jid.Invalid.getNullForInvalid(child.getAttributeAsJid("by")))) {
-                final String id = child.getAttribute("id");
-                if (id != null && !id.isEmpty() && !first.equals(id)) return true;
-            }
-        }
-        return false;
+        return stanza != null && room != null
+                && MamArchiveIdentity.inspect(stanza, room.asBareJid(), true).status()
+                        == MamArchiveIdentity.RoomIdStatus.CONFLICT;
     }
 
     public static Element moderatedRetraction(final Element stanza) {

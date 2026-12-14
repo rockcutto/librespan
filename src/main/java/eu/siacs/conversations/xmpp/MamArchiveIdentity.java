@@ -14,12 +14,19 @@ public final class MamArchiveIdentity {
     private MamArchiveIdentity() {}
 
     public enum RoomIdStatus {
-        ACCEPTED, ABSENT, BY_MISMATCH, INVALID_BY, INVALID_ID, CONFLICT, SUPPORT_UNCONFIRMED
+        ACCEPTED, ABSENT, BY_MISMATCH, INVALID_BY, INVALID_ID, CONFLICT, SUPPORT_UNCONFIRMED, REPEATED
     }
 
     public record RoomId(String id, RoomIdStatus status, int raw, int roomIssuer, boolean advertised) {
+        public RoomId {
+            if (status != RoomIdStatus.ACCEPTED) id = null;
+        }
+
         public boolean permitsArchiveUid() {
-            return advertised && (status == RoomIdStatus.ABSENT || status == RoomIdStatus.BY_MISMATCH);
+            // A repeated value is never a wire SID. Existing archive checks still
+            // have to prove ownership independently, just as for an omitted SID.
+            return advertised && (status == RoomIdStatus.ABSENT
+                    || status == RoomIdStatus.BY_MISMATCH || status == RoomIdStatus.REPEATED);
         }
     }
 
@@ -42,11 +49,15 @@ public final class MamArchiveIdentity {
             else if (id != null && !id.equals(value)) conflict = true;
             else id = value;
         }
-        final RoomIdStatus status = conflict ? RoomIdStatus.CONFLICT
+        // Identical nonblank repeats cannot prove a SID but allow independent
+        // archive evidence. Different values or any malformed value among
+        // multiple room IDs block fallback, even if all values are blank.
+        final RoomIdStatus status = conflict || (issuer > 1 && invalidId) ? RoomIdStatus.CONFLICT
+                : issuer > 1 ? RoomIdStatus.REPEATED
                 : invalidId ? RoomIdStatus.INVALID_ID
                 : id != null ? advertised ? RoomIdStatus.ACCEPTED : RoomIdStatus.SUPPORT_UNCONFIRMED
                 : raw == 0 ? RoomIdStatus.ABSENT : invalidBy ? RoomIdStatus.INVALID_BY : RoomIdStatus.BY_MISMATCH;
-        return new RoomId(status == RoomIdStatus.ACCEPTED ? id : null, status, raw, issuer, advertised);
+        return new RoomId(id, status, raw, issuer, advertised);
     }
 
     public enum Match { ARCHIVE, ROOM, ARCHIVE_AND_ROOM, LEGACY_ROOM, CLIENT, RESIDENT, DISTINCT_ROOM, NONE }

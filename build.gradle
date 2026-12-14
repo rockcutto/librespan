@@ -75,7 +75,7 @@ dependencies {
     freeImplementation "androidx.emoji2:emoji2-bundled:1.5.0"
     implementation "androidx.emoji2:emoji2-emojipicker:1.5.0"
 
-    implementation 'org.bouncycastle:bcmail-jdk18on:1.78.1'
+    implementation 'org.bouncycastle:bcmail-jdk18on:1.87'
     implementation 'com.google.crypto.tink:tink-android:1.23.0'
     implementation 'com.google.zxing:core:3.5.3'
     implementation 'org.minidns:minidns-client:1.0.4'
@@ -264,6 +264,7 @@ android {
     packagingOptions {
         resources {
             excludes += ['META-INF/BCKEY.DSA', 'META-INF/BCKEY.SF', 'META-INF/versions/9/OSGI-INF/MANIFEST.MF']
+            merges += ['META-INF/LICENSE.md']
         }
     }
     lint {

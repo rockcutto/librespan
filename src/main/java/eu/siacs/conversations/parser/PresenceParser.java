@@ -33,6 +33,16 @@ public class PresenceParser extends AbstractParser
 
     public void parseConferencePresence(
             final im.conversations.android.xmpp.model.stanza.Presence packet, Account account) {
+        // Missing occupant IDs are valid on legacy servers. Reject ambiguous
+        // identity before either join confirmation or live roster updates.
+        if (packet.hasChild("occupant-id", Namespace.OCCUPANT_ID)
+                && (packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID) == null
+                    || packet.getOnlyExtension(OccupantId.class) == null)) return;
+        final Element mucUser = packet.findChildEnsureSingle("x", Namespace.MUC_USER);
+        if (mucUser == null && packet.hasChild("x", Namespace.MUC_USER)) return;
+        final Element mucItem = mucUser == null ? null
+                : mucUser.findChildEnsureSingle("item", Namespace.MUC_USER);
+        if (mucUser != null && mucItem == null && mucUser.hasChild("item", Namespace.MUC_USER)) return;
         final List<Conversation> res =
                 packet.getFrom() == null
                         ? null
@@ -60,7 +70,7 @@ public class PresenceParser extends AbstractParser
                 }
                 if ("unavailable".equals(packet.getAttribute("type"))
                         && attempt.isPending() && !attempt.isPresenceSent()) {
-                    final var codes = getStatusCodes(packet.findChild("x", Namespace.MUC_USER));
+                    final var codes = getStatusCodes(mucUser);
                     if ((codes.contains(MucOptions.STATUS_CODE_SHUTDOWN)
                                 || codes.contains(MucOptions.STATUS_CODE_TECHNICAL_REASONS))
                             // XEP-0045: 333 is technical even when accompanied by 307.
@@ -76,7 +86,7 @@ public class PresenceParser extends AbstractParser
                 if (packet.getAttribute("type") == null
                         && (packet.hasChild("delay", "urn:xmpp:delay")
                                 || packet.hasChild("x", "jabber:x:delay"))
-                        && getStatusCodes(packet.findChild("x", Namespace.MUC_USER))
+                        && getStatusCodes(mucUser)
                                 .contains(MucOptions.STATUS_CODE_SELF_PRESENCE)) {
                     continue;
                 }
@@ -156,8 +166,7 @@ public class PresenceParser extends AbstractParser
             if (packet.getAttribute("type") == null
                     && !packet.hasChild("delay", "urn:xmpp:delay")
                     && !packet.hasChild("x", "jabber:x:delay")
-                    && packet.findChild("x", Namespace.MUC_USER) != null
-                    && packet.findChild("x", Namespace.MUC_USER).hasChild("item")) {
+                    && mucItem != null) {
                 mXmppConnectionService.onMucPrivateRecipientAvailable(
                         conversation.getMucOptions(), packet.getFrom());
             }
@@ -174,8 +183,8 @@ public class PresenceParser extends AbstractParser
                 || packet.hasChild("x", "jabber:x:delay")) {
             return false;
         }
-        final Element x = packet.findChild("x", Namespace.MUC_USER);
-        final Element item = x == null ? null : x.findChild("item");
+        final Element x = packet.findChildEnsureSingle("x", Namespace.MUC_USER);
+        final Element item = x == null ? null : x.findChildEnsureSingle("item", Namespace.MUC_USER);
         if (item == null
                 || !List.of("owner", "admin", "member", "none")
                         .contains(Strings.nullToEmpty(item.getAttribute("affiliation")))
@@ -195,7 +204,7 @@ public class PresenceParser extends AbstractParser
                         && !matchingRealJid)) {
             return false;
         }
-        final var occupant = packet.getExtension(OccupantId.class);
+        final var occupant = packet.getOnlyExtension(OccupantId.class);
         final String currentOccupantId = options.getSelf().getOccupantId();
         return occupant == null || currentOccupantId == null
                 || currentOccupantId.equals(occupant.getId());
@@ -212,15 +221,15 @@ public class PresenceParser extends AbstractParser
                 || ("error".equals(packet.getAttribute("type"))
                         && mucOptions.getJoinAttempt().acceptsResponse(packet.getId()))) {
             final String type = packet.getAttribute("type");
-            final Element x = packet.findChild("x", Namespace.MUC_USER);
+            final Element x = packet.findChildEnsureSingle("x", Namespace.MUC_USER);
             Avatar avatar = Avatar.parsePresence(packet.findChild("x", "vcard-temp:x:update"));
             final List<String> codes = getStatusCodes(x);
             if (type == null) {
                 if (x != null) {
-                    Element item = x.findChild("item");
+                    Element item = x.findChildEnsureSingle("item", Namespace.MUC_USER);
                     if (item != null && !from.isBareJid()) {
                         final MucOptions.User user = parseItem(conversation, item, from);
-                        final var occupant = packet.getExtension(OccupantId.class);
+                        final var occupant = packet.getOnlyExtension(OccupantId.class);
                         final String occupantId =
                                 occupant == null
                                         ? null
@@ -354,7 +363,7 @@ public class PresenceParser extends AbstractParser
                         // from our *current* occupant can precede the new self-presence.
                         // Preserve the announced nick solely for exact outgoing-message echo IDs.
                         if (fullJidMatches) {
-                            final Element item = x.findChild("item");
+                            final Element item = x.findChildEnsureSingle("item", Namespace.MUC_USER);
                             final String newNick = item == null ? null : item.getAttribute("nick");
                             if (!Strings.isNullOrEmpty(newNick)) {
                                 final Jid newFullJid = mucOptions.createJoinJid(newNick);
@@ -368,7 +377,7 @@ public class PresenceParser extends AbstractParser
                         Log.d(Config.LOGTAG, "unknown error in conference: " + eu.siacs.conversations.xml.SecretStanzaLog.forLog(packet));
                     }
                 } else if (!from.isBareJid()) {
-                    Element item = x.findChild("item");
+                    Element item = x.findChildEnsureSingle("item", Namespace.MUC_USER);
                     if (item != null) {
                         if (codes.contains(MucOptions.STATUS_CODE_CHANGED_NICK)) {
                             final MucOptions.User renamed = parseItem(conversation, item);

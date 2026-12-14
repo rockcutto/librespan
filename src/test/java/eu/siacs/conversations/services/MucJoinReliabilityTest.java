@@ -12,6 +12,7 @@ import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.XmppConnection;
 import im.conversations.android.xmpp.model.stanza.Iq;
+import im.conversations.android.xmpp.model.occupant.OccupantId;
 import im.conversations.android.xmpp.model.stanza.Presence;
 import java.lang.reflect.Field;
 import java.util.ArrayList;
@@ -30,6 +31,73 @@ import org.robolectric.annotation.Config;
 @RunWith(RobolectricTestRunner.class)
 @Config(manifest = Config.NONE, sdk = 34)
 public class MucJoinReliabilityTest {
+    private static Presence selfUpdate(Fixture f, String... ids) {
+        final Presence packet = new Presence();
+        packet.setFrom(f.options().getSelf().getFullJid());
+        final var x = packet.addChild("x", Namespace.MUC_USER);
+        x.addChild("status", Namespace.MUC_USER).setAttribute("code", "110");
+        x.addChild("item", Namespace.MUC_USER).setAttribute("affiliation", "member")
+                .setAttribute("role", "moderator").setAttribute("jid", f.account.getJid().asBareJid());
+        for (String id : ids) {
+            final var occupant = new OccupantId();
+            occupant.setAttribute("id", id);
+            packet.addExtension(occupant);
+        }
+        return packet;
+    }
+
+    @Test public void duplicateOccupantCannotConfirmJoinOrChangeSelf() throws Exception {
+        final Fixture f = new Fixture();
+        f.join();
+        f.parser.parseConferencePresence(selfUpdate(f, "one", "one"), f.account);
+        assertTrue(f.options().getJoinAttempt().isPending());
+        f.selfPresence();
+        assertTrue(f.options().online());
+        final var self = f.options().getSelf();
+        self.setOccupantId("self");
+        for (String[] ids : new String[][]{{"other"}, {"self", "self"},
+                {"self", "other"}, {"other", "self"}}) {
+            f.parser.parseConferencePresence(selfUpdate(f, ids), f.account);
+            assertSame(self, f.options().getSelf());
+            assertEquals("self", self.getOccupantId());
+        }
+        f.parser.parseConferencePresence(selfUpdate(f, "self"), f.account);
+        assertNotSame(self, f.options().getSelf());
+    }
+
+    @Test public void occupantLookupsReturnOnlyUniqueChildren() {
+        final Presence packet = new Presence();
+        assertNull(packet.getOnlyExtension(OccupantId.class));
+        assertNull(packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID));
+        final var first = new OccupantId();
+        packet.addExtension(first);
+        assertSame(first, packet.getOnlyExtension(OccupantId.class));
+        assertSame(first, packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID));
+        packet.addExtension(new OccupantId());
+        assertTrue(packet.hasChild("occupant-id", Namespace.OCCUPANT_ID));
+        assertNull(packet.getOnlyExtension(OccupantId.class));
+        assertNull(packet.findChildEnsureSingle("occupant-id", Namespace.OCCUPANT_ID));
+    }
+
+    @Test public void onlyOneItemInTheInheritedMucNamespaceIdentifiesSelf() throws Exception {
+        final Fixture f = new Fixture();
+        f.join();
+        final String item = "<item affiliation='member' role='participant'/>";
+        for (String children : new String[]{item.replace("<item", "<item xmlns=''"),
+                item.replace("<item", "<item xmlns='urn:other'"), item + item, item}) {
+            final String xml = "<presence xmlns='jabber:client' from='" + f.options().getSelf().getFullJid()
+                    + "'><x xmlns='" + Namespace.MUC_USER + "'><status code='110'/>"
+                    + children + "</x></presence>";
+            try (var reader = new eu.siacs.conversations.xml.XmlReader()) {
+                reader.setInputStream(new java.io.ByteArrayInputStream(
+                        xml.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+                final Presence packet = reader.readElement(reader.readTag(), Presence.class);
+                f.parser.parseConferencePresence(packet, f.account);
+                assertEquals(item.equals(children), f.options().online());
+            }
+        }
+    }
+
     @Test public void offlineErrorChangeRefreshesUiWithoutParticipantChanges() throws Exception {
         Fixture f = new Fixture();
         int before = f.service.ui;
@@ -234,7 +302,7 @@ public class MucJoinReliabilityTest {
         f.parser.parseConferencePresence(f.error(null, "not-authorized"), f.account);
         Presence peer = new Presence();
         peer.setFrom(Jid.of("room@conference.example/peer"));
-        peer.addChild("x", Namespace.MUC_USER).addChild("item")
+        peer.addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
                 .setAttribute("role", "participant").setAttribute("affiliation", "member");
         f.parser.parseConferencePresence(peer, f.account);
         assertEquals(MucOptions.Error.PASSWORD_REQUIRED, f.options().getError());
@@ -381,7 +449,7 @@ public class MucJoinReliabilityTest {
             packet.setFrom(options().getSelf().getFullJid());
             var x = packet.addChild("x", Namespace.MUC_USER);
             x.addChild("status").setAttribute("code", "110");
-            x.addChild("item").setAttribute("affiliation", "member").setAttribute("role", "participant")
+            x.addChild("item", Namespace.MUC_USER).setAttribute("affiliation", "member").setAttribute("role", "participant")
                     .setAttribute("jid", account.getJid().asBareJid().toString());
             parser.parseConferencePresence(packet, account);
         }

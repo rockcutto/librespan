@@ -289,4 +289,86 @@ public class MucModerationProtocolTest {
         assertNull(MucModerationProtocol.authoritativeLiveEvent(reaction, ROOM, ROOM));
     }
 
+
+    @Test
+    public void conflictingOrMalformedRoomIdsBlockArchiveFallbackInEitherOrder() {
+        for (String second : new String[]{"two", "", " ", null}) {
+            for (boolean reverse : new boolean[]{false, true}) {
+                final Element packet = new Element("message");
+                for (String value : reverse ? new String[]{second, "one"} : new String[]{"one", second}) {
+                    final Element sid = packet.addChild("stanza-id", Namespace.STANZA_IDS);
+                    sid.setAttribute("by", ROOM);
+                    if (value != null) sid.setAttribute("id", value);
+                }
+                assertNull(MucModerationProtocol.roomStanzaId(packet, ROOM));
+                assertTrue(MucModerationProtocol.hasConflictingRoomStanzaIds(packet, ROOM));
+                final var result = MamArchiveIdentity.inspect(packet, ROOM, true);
+                assertEquals(MamArchiveIdentity.RoomIdStatus.CONFLICT, result.status());
+                assertNull(result.id());
+                assertFalse(result.permitsArchiveUid());
+            }
+        }
+    }
+
+    @Test
+    public void otherIssuersDoNotChangeRoomIdentityOrLegacyFallback() {
+        final Element packet = new Element("message");
+        assertEquals(MamArchiveIdentity.RoomIdStatus.ABSENT,
+                MamArchiveIdentity.inspect(packet, ROOM, false).status());
+        assertFalse(MucModerationProtocol.hasConflictingRoomStanzaIds(packet, ROOM));
+        for (int i = 0; i < 2; i++) {
+            packet.addChild("stanza-id", Namespace.STANZA_IDS)
+                    .setAttribute("by", "elsewhere.example").setAttribute("id", "other");
+        }
+        assertTrue(MamArchiveIdentity.inspect(packet, ROOM, true).permitsArchiveUid());
+        packet.addChild("stanza-id", Namespace.STANZA_IDS)
+                .setAttribute("by", ROOM).setAttribute("id", "room-id");
+        assertFalse(MucModerationProtocol.hasConflictingRoomStanzaIds(packet, ROOM));
+        assertEquals("room-id", MucModerationProtocol.roomStanzaId(packet, ROOM));
+        assertEquals("room-id", MamArchiveIdentity.inspect(packet, ROOM, true).id());
+        assertNull(MamArchiveIdentity.inspect(packet, ROOM, false).id());
+    }
+
+    @Test
+    public void onlyAcceptedRoomIdExposesTheConstructorValue() {
+        for (var status : MamArchiveIdentity.RoomIdStatus.values()) {
+            final var result = new MamArchiveIdentity.RoomId("sid", status, 1, 1, true);
+            assertEquals(status == MamArchiveIdentity.RoomIdStatus.ACCEPTED ? "sid" : null,
+                    result.id());
+        }
+    }
+
+    @Test
+    public void blankRoomIdsCannotAuthorizeArchiveFallback() {
+        final Element packet = new Element("message");
+        packet.addChild("stanza-id", Namespace.STANZA_IDS).setAttribute("by", ROOM).setAttribute("id", "");
+        final var single = MamArchiveIdentity.inspect(packet, ROOM, true);
+        assertEquals(MamArchiveIdentity.RoomIdStatus.INVALID_ID, single.status());
+        assertNull(single.id());
+        assertFalse(single.permitsArchiveUid());
+        packet.addChild("stanza-id", Namespace.STANZA_IDS).setAttribute("by", ROOM).setAttribute("id", " ");
+        assertTrue(MucModerationProtocol.hasConflictingRoomStanzaIds(packet, ROOM));
+        assertFalse(MamArchiveIdentity.inspect(packet, ROOM, true).permitsArchiveUid());
+    }
+
+    @Test
+    public void repeatedRoomIdIsNeitherWireProofNorLegacyAbsence() {
+        final Element packet = new Element("message");
+        for (int i = 0; i < 2; i++) {
+            packet.addChild("stanza-id", Namespace.STANZA_IDS)
+                    .setAttribute("by", ROOM).setAttribute("id", "repeated");
+        }
+        assertNull(MucModerationProtocol.roomStanzaId(packet, ROOM));
+        assertFalse(MucModerationProtocol.hasConflictingRoomStanzaIds(packet, ROOM));
+        for (boolean advertised : new boolean[]{false, true}) {
+            final var result = MamArchiveIdentity.inspect(packet, ROOM, advertised);
+            assertEquals(MamArchiveIdentity.RoomIdStatus.REPEATED, result.status());
+            assertNull(result.id());
+            assertEquals(advertised, result.permitsArchiveUid());
+        }
+        packet.addChild("stanza-id", Namespace.STANZA_IDS)
+                .setAttribute("by", ROOM).setAttribute("id", "different");
+        assertTrue(MucModerationProtocol.hasConflictingRoomStanzaIds(packet, ROOM));
+        assertFalse(MamArchiveIdentity.inspect(packet, ROOM, true).permitsArchiveUid());
+    }
 }
