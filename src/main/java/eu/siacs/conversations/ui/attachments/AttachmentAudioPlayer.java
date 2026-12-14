@@ -1,5 +1,6 @@
 package eu.siacs.conversations.ui.attachments;
 
+import android.content.Context;
 import android.media.AudioManager;
 import android.os.Handler;
 import android.os.Looper;
@@ -24,6 +25,7 @@ import java.util.concurrent.Executors;
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.Conversations;
 import eu.siacs.conversations.R;
+import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.services.MediaPlayer;
 import eu.siacs.conversations.storage.secure.AndroidSecureMessageMediaReadCache;
 import eu.siacs.conversations.ui.XmppActivity;
@@ -36,17 +38,19 @@ public final class AttachmentAudioPlayer {
 
     private static final int MAX_WAVEFORM_CACHE_ENTRIES = 96;
 
-    private final XmppActivity activity;
-    private final ExecutorService executor = Executors.newSingleThreadExecutor();
-    private final ExecutorService waveformExecutor = Executors.newSingleThreadExecutor();
-    private final Handler handler = new Handler(Looper.getMainLooper());
-    private final LinkedHashMap<String, float[]> waveformCache =
+    /** Process-wide, in-memory only waveform amplitude cache shared across gallery opens. */
+    private static final Map<String, float[]> WAVEFORM_CACHE =
             new LinkedHashMap<String, float[]>(MAX_WAVEFORM_CACHE_ENTRIES, 0.75f, true) {
                 @Override
                 protected boolean removeEldestEntry(final Map.Entry<String, float[]> eldest) {
                     return size() > MAX_WAVEFORM_CACHE_ENTRIES;
                 }
             };
+
+    private final XmppActivity activity;
+    private final ExecutorService executor = Executors.newSingleThreadExecutor();
+    private final ExecutorService waveformExecutor = Executors.newSingleThreadExecutor();
+    private final Handler handler = new Handler(Looper.getMainLooper());
     private final Set<String> waveformInFlight = new HashSet<>();
 
     @Nullable private MediaPlayer player;
@@ -135,18 +139,41 @@ public final class AttachmentAudioPlayer {
         stop();
         executor.shutdownNow();
         waveformExecutor.shutdownNow();
-        synchronized (waveformCache) {
-            waveformCache.clear();
+        synchronized (waveformInFlight) {
             waveformInFlight.clear();
         }
+    }
+
+    /** Retire derived waveform presentation on High Security suspension. In-memory cache only. */
+    public static void suspendForPrivacy() {
+        synchronized (WAVEFORM_CACHE) {
+            WAVEFORM_CACHE.clear();
+        }
+    }
+
+    /** True when a secure waveform decoded under {@code capturedEpoch} may no longer be cached. */
+    static boolean isWaveformCryptoInvalidated(
+            final Context context, final boolean secure, final long capturedEpoch) {
+        if (!secure) {
+            return false;
+        }
+        return SecureContentCryptoSessionRuntimeV1.snapshot(context).getEpoch() != capturedEpoch
+                || !SecureContentCryptoSessionRuntimeV1.isBackgroundCryptoAvailable(context);
     }
 
     private void bindWaveform(
             final AttachmentEntry entry, final Controls controls) {
         final String waveformKey = waveformKey(entry);
+        final Context applicationContext = activity.getApplicationContext();
+        final boolean secure = entry.isSecure();
+        final long waveformEpoch =
+                secure
+                        ? SecureContentCryptoSessionRuntimeV1.snapshot(applicationContext)
+                                .getEpoch()
+                        : 0L;
         final float[] cached;
-        synchronized (waveformCache) {
-            cached = waveformCache.get(waveformKey);
+        synchronized (WAVEFORM_CACHE) {
+            cached = WAVEFORM_CACHE.get(waveformKey);
         }
         if (cached != null) {
             controls.progress.setAmplitudes(cached);
@@ -154,7 +181,7 @@ public final class AttachmentAudioPlayer {
         }
 
         controls.progress.clearAmplitudes();
-        synchronized (waveformCache) {
+        synchronized (waveformInFlight) {
             if (!waveformInFlight.add(waveformKey)) {
                 return;
             }
@@ -213,11 +240,19 @@ public final class AttachmentAudioPlayer {
                                             AttachmentAudioWaveformExtractor.DEFAULT_BUCKETS);
                         }
 
-                        synchronized (waveformCache) {
-                            waveformCache.put(waveformKey, amplitudes);
+                        synchronized (WAVEFORM_CACHE) {
+                            if (isWaveformCryptoInvalidated(
+                                    applicationContext, secure, waveformEpoch)) {
+                                return;
+                            }
+                            WAVEFORM_CACHE.put(waveformKey, amplitudes);
                         }
                         activity.runOnUiThread(
                                 () -> {
+                                    if (isWaveformCryptoInvalidated(
+                                            applicationContext, secure, waveformEpoch)) {
+                                        return;
+                                    }
                                     if (isBound(controls, entry.messageUuid)) {
                                         controls.progress.setAmplitudes(amplitudes);
                                     }
@@ -226,7 +261,7 @@ public final class AttachmentAudioPlayer {
                         // Playback remains available even when waveform decoding is unsupported.
                     } finally {
                         closeLease(lease);
-                        synchronized (waveformCache) {
+                        synchronized (waveformInFlight) {
                             waveformInFlight.remove(waveformKey);
                         }
                     }

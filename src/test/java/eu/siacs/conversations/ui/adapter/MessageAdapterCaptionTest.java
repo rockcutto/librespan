@@ -25,6 +25,101 @@ public class MessageAdapterCaptionTest {
     private static final Jid BOB = Jid.of("bob@example.test");
 
     @Test
+    public void sentCarbonAndArchiveCopiesUseTheSameValidatedAlbum() {
+        for (final boolean carbon : new boolean[] {true, false}) {
+            final Conversation chat = conversation("sent-album-" + carbon);
+            final Message anchor = sentPhoto(chat, "a", 100);
+            final Message second = sentPhoto(chat, "b", 200);
+            final Message third = sentPhoto(chat, "c", 300);
+            final List<Message> expected = Arrays.asList(anchor, second, third);
+            for (final Message photo : expected) {
+                photo.setCarbon(carbon);
+            }
+            attach(second, "a");
+            attach(third, "a");
+            add(chat, anchor, second, third);
+            final MediaGalleryPresentation gallery =
+                    MediaGalleryPresentation.forSnapshot(chat, 1, expected);
+            final MediaAlbumSource source =
+                    MessageAdapter.albumSourceForChat(gallery::getAlbum, message -> List.of(message));
+
+            for (final Message photo : expected) {
+                assertEquals(expected, source.getAlbum(photo));
+            }
+            assertFalse(source.isContinuation(anchor));
+            assertTrue(source.isContinuation(second));
+            assertTrue(source.isContinuation(third));
+        }
+    }
+
+    @Test
+    public void unlinkedAndOrphanPhotosStayVisibleUntilAnchorArrives() {
+        final Conversation chat = conversation("late-anchor");
+        final Message child = sentPhoto(chat, "b", 200);
+        final Message ordinary = sentPhoto(chat, "c", 300);
+        attach(child, "a");
+        add(chat, child, ordinary);
+        final MediaGalleryPresentation before =
+                MediaGalleryPresentation.forSnapshot(chat, 1, List.of(child, ordinary));
+        final MediaAlbumSource local = message -> List.of(message);
+        final MediaAlbumSource initial = MessageAdapter.albumSourceForChat(before::getAlbum, local);
+        assertEquals(List.of(child), initial.getAlbum(child));
+        assertFalse(initial.isContinuation(child));
+
+        final Message anchor = sentPhoto(chat, "a", 100);
+        add(chat, anchor);
+        final MediaGalleryPresentation after =
+                MediaGalleryPresentation.forSnapshot(chat, 2, List.of(anchor, child, ordinary));
+        final MediaAlbumSource updated = MessageAdapter.albumSourceForChat(after::getAlbum, local);
+        assertEquals(List.of(anchor, child), updated.getAlbum(anchor));
+        assertTrue(updated.isContinuation(child));
+        assertEquals(List.of(ordinary), updated.getAlbum(ordinary));
+    }
+
+    @Test
+    public void localAlbumKeepsPriorityAndCannotHideAnUnrelatedRow() {
+        final Conversation chat = conversation("local-priority");
+        final Message anchor = sentPhoto(chat, "a", 100);
+        final Message localChild = sentPhoto(chat, "b", 200);
+        final Message copy = sentPhoto(chat, "c", 300);
+        anchor.setMediaGroupId("local");
+        localChild.setMediaGroupId("local");
+        attach(copy, "a");
+        add(chat, anchor, localChild, copy);
+        final MediaGalleryPresentation gallery =
+                MediaGalleryPresentation.forSnapshot(chat, 1, List.of(anchor, localChild, copy));
+        assertTrue(gallery.hasAlbum(copy));
+        final List<Message> local = List.of(anchor, localChild);
+        final MediaAlbumSource source = MessageAdapter.albumSourceForChat(
+                gallery::getAlbum, message -> message == copy ? List.of(copy) : local);
+        assertEquals(local, source.getAlbum(anchor));
+        assertTrue(source.isContinuation(localChild));
+        assertFalse(source.isContinuation(copy));
+        assertEquals(List.of(copy), source.getAlbum(copy));
+    }
+
+    @Test
+    public void incomingAndOutgoingRoomRoutingIsUnchanged() {
+        final Conversation chat = conversation("directions");
+        final Message incoming = media(chat, "in", ALICE, 100);
+        final Conversation room = conversation("room");
+        room.setMode(Conversation.MODE_MULTI);
+        final Message outgoing = sentPhoto(room, "out", 200);
+        final MediaAlbumSource source = MessageAdapter.albumSourceForChat(
+                message -> List.of(incoming, outgoing), message -> List.of(outgoing));
+        assertEquals(List.of(incoming, outgoing), source.getAlbum(incoming));
+        assertEquals(List.of(outgoing), source.getAlbum(outgoing));
+        assertTrue(source.getAlbum(null).isEmpty());
+    }
+
+    private static Message sentPhoto(final Conversation chat, final String id, final long time) {
+        final Message photo = media(chat, id, ALICE, time);
+        photo.setStatus(Message.STATUS_SEND);
+        photo.setEncryption(Message.ENCRYPTION_AXOLOTL);
+        return photo;
+    }
+
+    @Test
     public void captionsRenderOnAnchorWithoutChangingOneTwoThreeOrFiveMediaMembers() {
         assertCaptionedMedia(1);
         assertCaptionedMedia(2);

@@ -207,7 +207,7 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
     private boolean messageHyphenationEnabled = false;
     private final boolean mForceNames;
     private final MediaAlbumSource outgoingMediaAlbumSource = this::getOutgoingMediaAlbum;
-    private MediaAlbumSource incomingMediaAlbumSource = MediaAlbumSource.empty();
+    private MediaAlbumSource relationMediaAlbumSource = MediaAlbumSource.empty();
     @Nullable
     private MediaGalleryPresentation incomingMediaGalleryPresentation;
     @Nullable
@@ -422,7 +422,7 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
     public void setIncomingMediaGalleryPresentation(
             @Nullable final MediaGalleryPresentation presentation) {
         incomingMediaGalleryPresentation = presentation;
-        incomingMediaAlbumSource =
+        relationMediaAlbumSource =
                 presentation == null ? MediaAlbumSource.empty() : presentation::getAlbum;
         updateMediaAlbumSource();
     }
@@ -455,11 +455,33 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
     }
 
     private void updateMediaAlbumSource() {
-        mediaAlbumSource =
-                MediaAlbumSource.select(
-                        MessageAdapter::isIncomingMessage,
-                        incomingMediaAlbumSource,
-                        outgoingMediaAlbumSource);
+        mediaAlbumSource = albumSourceForChat(relationMediaAlbumSource, outgoingMediaAlbumSource);
+    }
+
+    static MediaAlbumSource albumSourceForChat(
+            final MediaAlbumSource relations, final MediaAlbumSource local) {
+        return message -> {
+            if (message == null) {
+                return Collections.emptyList();
+            }
+            if (isIncomingMessage(message)) {
+                return relations.getAlbum(message);
+            }
+            // Sent carbons and archive copies may have only the XEP-0367 relation.
+            if (!Strings.isNullOrEmpty(message.getMediaGroupId())
+                    || message.getConversation() == null
+                    || message.getConversation().getMode() != Conversational.MODE_SINGLE) {
+                return local.getAlbum(message);
+            }
+            final List<Message> album = relations.getAlbum(message);
+            // Never hide a continuation whose anchor is rendered by a different source.
+            for (final Message member : album) {
+                if (!Strings.isNullOrEmpty(member.getMediaGroupId())) {
+                    return local.getAlbum(message);
+                }
+            }
+            return album.size() > 1 ? album : local.getAlbum(message);
+        };
     }
 
     private static boolean isIncomingMessage(@Nullable final Message message) {

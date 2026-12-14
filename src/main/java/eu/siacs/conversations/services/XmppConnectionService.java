@@ -11289,6 +11289,8 @@ public class XmppConnectionService extends Service {
         SecureContentCryptoSessionRuntimeV1.suspendForPrivacy(getApplicationContext());
         // File deletion alone cannot stop media playing through an open file descriptor.
         eu.siacs.conversations.ui.service.AudioPlayer.suspendForPrivacy();
+        // The gallery waveform cache is in-memory but shared across gallery opens; retire it too.
+        eu.siacs.conversations.ui.attachments.AttachmentAudioPlayer.suspendForPrivacy();
         // The FileProvider plaintext cache is not protected by the Store after export.
         // Revoke scoped temporary files as part of the lock boundary. Never remove a user SAVE.
         AndroidSecureMessageMediaReadCache.clearAllTemporaryFiles(getApplicationContext());
