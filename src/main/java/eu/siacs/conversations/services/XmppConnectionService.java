@@ -38,7 +38,9 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.Messenger;
 import android.os.PowerManager;
 import android.os.PowerManager.WakeLock;
@@ -501,6 +503,14 @@ public class XmppConnectionService extends Service {
     // Ui callback listeners
     private final Set<OnConversationUpdate> mOnConversationUpdates =
             Collections.newSetFromMap(new WeakHashMap<OnConversationUpdate, Boolean>());
+
+    // Coalesce bursts of background-thread UI updates (e.g. a MAM page) into a single main-thread
+    // dispatch. Main-thread callers keep synchronous dispatch. Counters are performance diagnostics.
+    private final Handler mConversationUiHandler = new Handler(Looper.getMainLooper());
+    private final AtomicBoolean mConversationUiUpdatePending = new AtomicBoolean();
+    private final AtomicBoolean mConversationUiCapsPending = new AtomicBoolean();
+    private final AtomicLong mConversationUiUpdateCount = new AtomicLong();
+    private final AtomicLong mConversationUiDispatchCount = new AtomicLong();
     private final Set<OnShowErrorToast> mOnShowErrorToasts =
             Collections.newSetFromMap(new WeakHashMap<OnShowErrorToast, Boolean>());
     private final Set<OnAccountUpdate> mOnAccountUpdates =
@@ -12473,9 +12483,52 @@ public class XmppConnectionService extends Service {
     }
 
     public void updateConversationUi(boolean newCaps) {
+        // Main-thread callers dispatch synchronously so listeners already on the UI thread observe
+        // the change immediately. Background threads (the MAM/SCS persistence worker) coalesce into
+        // one main-thread dispatch per burst instead of one listener round per message.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatchConversationUi(newCaps);
+            return;
+        }
+        mConversationUiUpdateCount.incrementAndGet();
+        if (newCaps) {
+            mConversationUiCapsPending.set(true);
+        }
+        if (mConversationUiUpdatePending.compareAndSet(false, true)) {
+            mConversationUiHandler.post(this::flushConversationUi);
+        }
+    }
+
+    private void flushConversationUi() {
+        // Reset the update flag before consuming the caps flag. A producer that sets
+        // mConversationUiCapsPending after this point observes mConversationUiUpdatePending == false
+        // and posts a fresh flush, so a concurrent newCaps=true is never dropped. The reverse order
+        // lost the signal when newCaps=true landed between the caps read and the pending reset.
+        mConversationUiUpdatePending.set(false);
+        onConversationUiFlushMidpoint();
+        final boolean newCaps = mConversationUiCapsPending.getAndSet(false);
+        dispatchConversationUi(newCaps);
+        mConversationUiDispatchCount.incrementAndGet();
+    }
+
+    /** Test seam invoked between the pending reset and caps consumption. No-op in production. */
+    void onConversationUiFlushMidpoint() {
+    }
+
+    private void dispatchConversationUi(final boolean newCaps) {
         for (OnConversationUpdate listener : threadSafeList(this.mOnConversationUpdates)) {
             listener.onConversationUpdate(newCaps);
         }
+    }
+
+    /** Performance diagnostics: coalesced background-thread UI update requests. */
+    long conversationUiUpdateCount() {
+        return mConversationUiUpdateCount.get();
+    }
+
+    /** Performance diagnostics: coalesced dispatches (excludes synchronous main-thread calls). */
+    long conversationUiDispatchCount() {
+        return mConversationUiDispatchCount.get();
     }
 
     public void notifyJingleRtpConnectionUpdate(
