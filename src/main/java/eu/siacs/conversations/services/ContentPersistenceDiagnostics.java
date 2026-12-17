@@ -68,6 +68,54 @@ public final class ContentPersistenceDiagnostics {
                 new java.util.concurrent.atomic.AtomicLongArray(SearchStage.values().length);
     }
 
+    /**
+     * Process-lifetime per-{@link Stage} timing aggregate (count / total / max / log2 histogram).
+     * Percentiles are read back from the histogram, so they carry only power-of-two precision, but
+     * this is enough to decompose a publication into its dominant stages without retaining payloads.
+     */
+    private static final class StageState {
+        static final int BUCKETS = 48;
+        static final java.util.concurrent.atomic.AtomicLongArray counts =
+                new java.util.concurrent.atomic.AtomicLongArray(Stage.values().length);
+        static final java.util.concurrent.atomic.AtomicLongArray totals =
+                new java.util.concurrent.atomic.AtomicLongArray(Stage.values().length);
+        static final java.util.concurrent.atomic.AtomicLongArray maxima =
+                new java.util.concurrent.atomic.AtomicLongArray(Stage.values().length);
+        static final java.util.concurrent.atomic.AtomicLongArray histogram =
+                new java.util.concurrent.atomic.AtomicLongArray(Stage.values().length * BUCKETS);
+
+        private StageState() {}
+
+        static void record(final Stage stage, final long nanos) {
+            final int i = stage.ordinal();
+            final long clamped = Math.max(0L, nanos);
+            counts.incrementAndGet(i);
+            totals.addAndGet(i, clamped);
+            long previous = maxima.get(i);
+            while (clamped > previous && !maxima.compareAndSet(i, previous, clamped)) {
+                previous = maxima.get(i);
+            }
+            final int bucket = clamped == 0L
+                    ? 0
+                    : Math.min(63 - Long.numberOfLeadingZeros(clamped), BUCKETS - 1);
+            histogram.incrementAndGet(i * BUCKETS + bucket);
+        }
+
+        /** Lower bound of the histogram bucket containing the {@code q} quantile, in nanoseconds. */
+        static long percentile(final Stage stage, final double q) {
+            final int i = stage.ordinal();
+            final long total = counts.get(i);
+            if (total <= 0L) return 0L;
+            final long target = (long) Math.ceil(total * q);
+            long cumulative = 0L;
+            for (int b = 0; b < BUCKETS; b++) {
+                cumulative += histogram.get(i * BUCKETS + b);
+                if (cumulative >= target) return 1L << b;
+            }
+            return 1L << (BUCKETS - 1);
+        }
+    }
+
     public static long searchStart() {
         return BuildConfig.DEBUG ? System.nanoTime() : 0L;
     }
@@ -151,6 +199,20 @@ public final class ContentPersistenceDiagnostics {
             out.append(stage.name()).append(" n=").append(count)
                     .append(" total_ns=").append(SearchState.totals.get(i))
                     .append(" max_ns=").append(SearchState.maxima.get(i)).append('\n');
+        }
+    }
+
+    private static void appendStageReport(StringBuilder out) {
+        out.append("Stage timing (process lifetime; ns; median/p95 are log2 histogram lower bounds)\n");
+        for (final Stage stage : Stage.values()) {
+            final int i = stage.ordinal();
+            final long count = StageState.counts.get(i);
+            if (count == 0L) continue;
+            out.append(stage.name()).append(" n=").append(count)
+                    .append(" total_ns=").append(StageState.totals.get(i))
+                    .append(" max_ns=").append(StageState.maxima.get(i))
+                    .append(" median_ns=").append(StageState.percentile(stage, 0.5))
+                    .append(" p95_ns=").append(StageState.percentile(stage, 0.95)).append('\n');
         }
     }
 
@@ -333,6 +395,7 @@ public final class ContentPersistenceDiagnostics {
         private final long elapsed = SystemClock.elapsedRealtime();
         private final long uptime = SystemClock.uptimeMillis();
         private final long cpu = SystemClock.currentThreadTimeMillis();
+        private final long nanoStart;
         private final boolean main = Looper.myLooper() == Looper.getMainLooper();
         private final long processCpu;
         private final Heartbeat heartbeatAtStart;
@@ -348,6 +411,7 @@ public final class ContentPersistenceDiagnostics {
         private volatile RepairProcessState repairStart, repairEnd;
 
         private Span(Stage stage, Object monitor, long pass, long attempt, Ticket ticket) {
+            this.nanoStart = System.nanoTime();
             this.stage = stage;
             this.monitor = monitor;
             this.pass = pass != 0 ? pass : parent == null ? 0 : parent.pass;
@@ -364,6 +428,7 @@ public final class ContentPersistenceDiagnostics {
                 final long endUptime = SystemClock.uptimeMillis();
                 final long late = ticket == null ? 0 : elapsed - ticket.elapsed - ticket.delay;
                 final long duration = endElapsed - elapsed;
+                StageState.record(stage, System.nanoTime() - nanoStart);
                 if (duration >= 50 && isSqlTransactionContext(stage)) {
                     final long index = State.sqlTransactions.getAndIncrement();
                     final var record = new Finished(index, endElapsed,
@@ -743,6 +808,7 @@ public final class ContentPersistenceDiagnostics {
                 .append('\n');
         appendDatabaseConfiguration(out);
         appendSearchReport(out);
+        appendStageReport(out);
         appendHeartbeatReport(out, uptime);
         pruneCancelledTickets();
         for (final var ticket : snapshot(State.pending)) {

@@ -265,6 +265,11 @@ public class XmppConnection implements Runnable {
         return scsInboundWorker.lastProgressUptime;
     }
 
+    /** Number of queued (not yet running) SCS inbound actions; used for MAM backpressure. */
+    public int getScsInboundQueueDepth() {
+        return scsInboundWorker.queueDepth();
+    }
+
     private record InboundWork(long generation, String epoch, int slot) {}
 
     private static final class InboundIq {
