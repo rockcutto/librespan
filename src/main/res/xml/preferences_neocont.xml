@@ -608,6 +608,11 @@
         </intent>
 
         <Preference
+            android:key="xml_observation"
+            android:layout="@layout/preference_subnavigation_row"
+            android:title="@string/xml_observation_title"
+            android:summary="@string/xml_observation_summary" />
+        <Preference
             android:key="ui_performance"
             android:layout="@layout/preference_subnavigation_row"
             android:title="@string/ui_perf_title"

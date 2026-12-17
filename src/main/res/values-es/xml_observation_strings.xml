@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xml_observation_title">Diagnóstico XML</string>
+    <string name="xml_observation_summary">Comprobar XMPP entrante sin bloquearlo</string>
+    <string name="xml_observation_enable">Observar el XML entrante</string>
+    <string name="xml_observation_detail">El bloqueo está desactivado. La observación comienza con el siguiente flujo XML y se detiene en la primera infracción de cada flujo. Puede haber omisiones por sobrecarga. Solo se conservan en memoria y se exportan los contadores. No se guardan XML, direcciones ni mensajes.</string>
+    <string name="xml_observation_counts">Flujos iniciados %1$d\nElementos completos %2$d\nDetecciones %3$d\nComprobaciones omitidas o interrumpidas %4$d</string>
+</resources>

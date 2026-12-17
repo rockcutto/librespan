@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="xml_observation_title">Диагностика XML</string>
+    <string name="xml_observation_summary">Проверка входящего XMPP без блокировки</string>
+    <string name="xml_observation_enable">Наблюдать за входящим XML</string>
+    <string name="xml_observation_detail">Блокировка выключена. Наблюдение начнётся со следующего XML-потока и остановится на первом срабатывании в каждом потоке. При перегрузке возможны пропуски. В памяти и в отчёте остаются только счётчики. XML, адреса и сообщения не сохраняются.</string>
+    <string name="xml_observation_counts">Начато потоков %1$d\nЗавершено элементов %2$d\nСрабатываний %3$d\nПропущено или прервано проверок %4$d</string>
+</resources>

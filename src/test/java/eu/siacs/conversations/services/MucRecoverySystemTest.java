@@ -13,6 +13,7 @@ import eu.siacs.conversations.storage.secure.SecureMessageTextRepository;
 import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xmpp.Jid;
 import eu.siacs.conversations.xmpp.XmppConnection;
+import im.conversations.android.xmpp.model.occupant.OccupantId;
 import im.conversations.android.xmpp.model.stanza.Iq;
 import im.conversations.android.xmpp.model.stanza.Presence;
 import java.lang.reflect.Proxy;
@@ -385,9 +386,13 @@ public class MucRecoverySystemTest {
     }
     private Presence peerPresence(Fixture f, String nick, String occupant) {
         Presence p = new Presence(); p.setFrom(f.room.getJid().asBareJid().withResource(nick));
-        p.addChild("x", Namespace.MUC_USER).addChild("item")
+        p.addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
                 .setAttribute("affiliation", "member").setAttribute("role", "participant");
-        if (occupant != null) p.addChild("occupant-id", "urn:xmpp:occupant-id:0").setAttribute("id", occupant);
+        if (occupant != null) {
+            final var occ = new OccupantId();
+            occ.setAttribute("id", occupant);
+            p.addExtension(occ);
+        }
         return p;
     }
     private Conversation restoreConversation(android.content.ContentValues row, Account account) {

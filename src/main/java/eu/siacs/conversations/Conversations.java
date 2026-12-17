@@ -175,6 +175,10 @@ public class Conversations extends Application {
         SecureMessageSearchRuntime.enableProduction();
         SecureMediaPerfRuntime.initialize(getApplicationContext());
         CallDiagnosticsRuntime.initialize(getApplicationContext());
+        final var xmlPrefs = PreferenceManager.getDefaultSharedPreferences(this);
+        eu.siacs.conversations.xmpp.xml.security.XmlObservation.setEnabled(
+                !Config.XMPP_XML_SECURITY_LAYER && xmlPrefs.getBoolean("developer_mode_enabled", false)
+                        && xmlPrefs.getBoolean(eu.siacs.conversations.xmpp.xml.security.XmlObservation.PREFERENCE, true));
         secureContentAccountRegistry = new SecureContentAccountRegistry();
         secureContentStoreProvider =
                 new SecureContentStoreProvider(getApplicationContext(), secureContentAccountRegistry);

@@ -54,7 +54,7 @@ public class MucMamJoinGateTest {
         if (id != null) packet.setId(id);
         var x = packet.addChild("x", Namespace.MUC_USER);
         x.addChild("status").setAttribute("code", code);
-        x.addChild("item").setAttribute("role", "participant").setAttribute("affiliation", "member")
+        x.addChild("item", Namespace.MUC_USER).setAttribute("role", "participant").setAttribute("affiliation", "member")
                 .setAttribute("jid", f.account.getJid().toString());
         return packet;
     }

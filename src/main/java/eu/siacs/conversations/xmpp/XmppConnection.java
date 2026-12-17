@@ -120,6 +120,7 @@ import eu.siacs.conversations.xml.Namespace;
 import eu.siacs.conversations.xml.Tag;
 import eu.siacs.conversations.xml.TagWriter;
 import eu.siacs.conversations.xml.XmlReader;
+import eu.siacs.conversations.xmpp.xml.security.XmlProtocolException;
 import eu.siacs.conversations.xmpp.bind.Bind2;
 import eu.siacs.conversations.xmpp.forms.Data;
 import eu.siacs.conversations.xmpp.jingle.OnJinglePacketReceived;
@@ -523,6 +524,8 @@ public class XmppConnection implements Runnable {
                             account.getJid().asBareJid()
                                     + ": thread was interrupted before beginning stream");
                     return;
+                } catch (final XmlProtocolException e) {
+                    throw e;
                 } catch (final Exception e) {
                     throw new IOException("Could not start stream", e);
                 }
@@ -656,6 +659,8 @@ public class XmppConnection implements Runnable {
                                 account.getJid().asBareJid()
                                         + ": thread was interrupted before beginning stream");
                         return;
+                    } catch (final XmlProtocolException e) {
+                        throw e;
                     } catch (final Throwable e) {
                         Log.d(
                                 Config.LOGTAG,
@@ -682,6 +687,8 @@ public class XmppConnection implements Runnable {
             this.changeStatus(Account.State.SERVER_NOT_FOUND);
         } catch (final SocksSocketFactory.SocksProxyNotFoundException e) {
             this.changeStatus(Account.State.TOR_NOT_AVAILABLE);
+        } catch (final XmlProtocolException e) {
+            rejectXmlStream(e);
         } catch (final IOException | XmlPullParserException e) {
             Log.d(Config.LOGTAG, account.getJid().asBareJid().toString() + ": " + e.getMessage());
             this.changeStatus(Account.State.OFFLINE);
@@ -700,24 +707,28 @@ public class XmppConnection implements Runnable {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException();
         }
-        final XmlReader reader = new XmlReader();
+        final XmlReader reader = XmlReader.forXmppStream();
         final TagWriter writer = new TagWriter();
         try {
             writer.setOutputStream(socket.getOutputStream());
             reader.setInputStream(socket.getInputStream());
             writer.beginDocument();
         } catch (final Exception e) {
+            reader.close();
             writer.forceClose();
             throw e;
         }
         final TagWriter previousWriter;
+        final XmlReader previousReader;
         final boolean rejected;
         synchronized (this) {
             rejected = connectionAttemptTerminated || !ownsCurrentAttempt()
                     || Thread.currentThread().isInterrupted();
             if (rejected) {
                 previousWriter = null;
+                previousReader = null;
             } else {
+                previousReader = this.tagReader;
                 previousWriter = this.tagWriter;
                 this.socket = socket;
                 this.connectingSocket = null;
@@ -726,9 +737,11 @@ public class XmppConnection implements Runnable {
             }
         }
         if (rejected) {
+            reader.close();
             writer.forceClose();
             throw new InterruptedException();
         }
+        if (previousReader != null) previousReader.close();
         if (previousWriter != null) previousWriter.forceClose();
         if (!ownsCurrentAttempt() || connectionAttemptTerminated) throw new InterruptedException();
         final boolean quickStart;
@@ -1670,6 +1683,35 @@ public class XmppConnection implements Runnable {
             }
         }
         return acknowledgedMessages;
+    }
+
+    private void rejectXmlStream(final XmlProtocolException error) {
+        final TransportToClose transport;
+        final TagWriter writer;
+
+        synchronized (this) {
+            if (!ownsCurrentAttempt() || connectionAttemptTerminated
+                    || Thread.currentThread().isInterrupted()) {
+                return;
+            }
+
+            connectionAttemptTerminated = true;
+            writer = this.tagWriter;
+            transport = detachTransportLocked();
+        }
+
+        try {
+            final boolean sent = writer != null
+                    && writer.writeTerminalXmlError(error.getCondition());
+
+            Log.w(Config.LOGTAG,
+                    "XMPP XML rejected: "
+                            + error.getCondition().getWireName()
+                            + ", stream_error_sent=" + sent);
+        } finally {
+            closeTransportAfterTimeout(transport);
+            changeStatus(Account.State.STREAM_ERROR);
+        }
     }
 
     private void rejectHandledCountTooHigh(final int serverCount)

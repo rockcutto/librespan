@@ -116,7 +116,7 @@ public class MucLiveAffiliationTest {
         unchanged(f, otherAccount);
         Presence missingJid = new Presence();
         missingJid.setFrom(f.options().getSelf().getFullJid());
-        missingJid.addChild("x", Namespace.MUC_USER).addChild("item")
+        missingJid.addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
                 .setAttribute("affiliation", "admin").setAttribute("role", "moderator");
         unchanged(f, missingJid);
     }
@@ -141,7 +141,7 @@ public class MucLiveAffiliationTest {
         final var f = active();
         Presence peer = new Presence();
         peer.setFrom(f.room.getJid().asBareJid().withResource("peer"));
-        peer.addChild("x", Namespace.MUC_USER).addChild("item")
+        peer.addChild("x", Namespace.MUC_USER).addChild("item", Namespace.MUC_USER)
                 .setAttribute("affiliation", "member").setAttribute("role", "participant")
                 .setAttribute("jid", "peer@example.test");
         final int before = f.service.roster;
@@ -183,7 +183,7 @@ public class MucLiveAffiliationTest {
         if (id != null) packet.setId(id);
         final var x = packet.addChild("x", Namespace.MUC_USER);
         if (selfCode) x.addChild("status").setAttribute("code", "110");
-        final var item = x.addChild("item").setAttribute("affiliation", affiliation);
+        final var item = x.addChild("item", Namespace.MUC_USER).setAttribute("affiliation", affiliation);
         if (role != null) item.setAttribute("role", role);
         item.setAttribute("jid", f.account.getJid().toString());
         return packet;

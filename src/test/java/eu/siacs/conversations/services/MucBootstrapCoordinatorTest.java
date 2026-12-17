@@ -339,7 +339,7 @@ public class MucBootstrapCoordinatorTest {
             Element x = packet.addChild("x", Namespace.MUC_USER);
             if (self) x.addChild("status").setAttribute("code", "110");
             if (created) x.addChild("status").setAttribute("code", "201");
-            x.addChild("item").setAttribute("affiliation", affiliation).setAttribute("role", "moderator")
+            x.addChild("item", Namespace.MUC_USER).setAttribute("affiliation", affiliation).setAttribute("role", "moderator")
                     .setAttribute("jid", account.getJid());
             return packet;
         }

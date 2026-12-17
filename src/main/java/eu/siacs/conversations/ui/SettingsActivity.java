@@ -346,6 +346,7 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
                     }
                     developerUnlockTapCount = 0;
                     preferences.edit().putBoolean(PREFERENCE_DEVELOPER_MODE, true).apply();
+                    XmlObservationActivity.configure(preferences);
                     final Preference developerPreference =
                             mSettingsFragment.findPreference("neocont_advanced");
                     if (developerPreference != null) {
@@ -2742,6 +2743,13 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
                     });
         }
 
+        final Preference xmlObservation = mSettingsFragment.findPreference("xml_observation");
+        if (xmlObservation != null) {
+            xmlObservation.setOnPreferenceClickListener(preference -> {
+                startActivity(new Intent(this, XmlObservationActivity.class));
+                return true;
+            });
+        }
         final Preference uiPerformancePreference = mSettingsFragment.findPreference("ui_performance");
         if (uiPerformancePreference != null) {
             uiPerformancePreference.setOnPreferenceClickListener(preference -> {

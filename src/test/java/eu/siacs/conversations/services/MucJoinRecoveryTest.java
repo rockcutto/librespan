@@ -189,7 +189,7 @@ public class MucJoinRecoveryTest {
         p.setId(id);
         var x = p.addChild("x", Namespace.MUC_USER);
         x.addChild("status").setAttribute("code", "110");
-        x.addChild("item").setAttribute("affiliation", "member").setAttribute("role", "participant")
+        x.addChild("item", Namespace.MUC_USER).setAttribute("affiliation", "member").setAttribute("role", "participant")
                 .setAttribute("jid", room.getAccount().getJid().asBareJid().toString());
         return p;
     }

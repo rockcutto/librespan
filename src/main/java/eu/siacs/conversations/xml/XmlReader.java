@@ -14,20 +14,44 @@ import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 
 import eu.siacs.conversations.Config;
+import eu.siacs.conversations.xmpp.xml.security.XmlObservation;
+import eu.siacs.conversations.xmpp.xml.security.StrictXmlTokenReader;
 import im.conversations.android.xmpp.ExtensionFactory;
 import im.conversations.android.xmpp.model.StreamElement;
 
 public class XmlReader implements Closeable {
 	private final XmlPullParser parser;
-	private InputStream is;
+	private final StrictXmlTokenReader strictReader;
+	private volatile InputStream is;
+	private final boolean observeStream;
+	private XmlObservation observation;
 
+	/** Reads trusted XML fragments such as stored payloads; never applies stream-level policy. */
 	public XmlReader() {
+		this(false);
+	}
+
+	/**
+	 * Reads an untrusted XMPP stream. Stream-level rules (whitespace between stanzas, restricted
+	 * XML, resource budgets) apply only when the experimental security layer is enabled.
+	 */
+	public static XmlReader forXmppStream() {
+		return new XmlReader(Config.XMPP_XML_SECURITY_LAYER, true);
+	}
+
+	XmlReader(final boolean strictStream) {
+		this(strictStream, false);
+	}
+
+	private XmlReader(final boolean strictStream, final boolean network) {
+		this.observeStream = network && !strictStream;
 		this.parser = Xml.newPullParser();
 		try {
 			this.parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);
 		} catch (XmlPullParserException e) {
 			Log.d(Config.LOGTAG, "error setting namespace feature on parser");
 		}
+		this.strictReader = strictStream ? new StrictXmlTokenReader(this.parser) : null;
 	}
 
 	public void setInputStream(InputStream inputStream) throws IOException {
@@ -35,22 +59,29 @@ public class XmlReader implements Closeable {
 			throw new IOException();
 		}
 		this.is = inputStream;
-		try {
-			parser.setInput(newUtf8Reader(this.is));
-		} catch (XmlPullParserException e) {
-			throw new IOException("error resetting parser");
-		}
+		reset();
 	}
 
 	public void reset() throws IOException {
-		if (this.is == null) {
-			throw new IOException();
+		final InputStream source;
+		synchronized (this) {
+			if (this.is == null) throw new IOException();
+			finishObservation();
+			observation = observeStream ? XmlObservation.open(this.is) : null;
+			source = observation == null ? this.is : observation;
 		}
 		try {
-			parser.setInput(newUtf8Reader(this.is));
+			if (strictReader != null) strictReader.setInput(newUtf8Reader(source));
+			else parser.setInput(newUtf8Reader(source));
 		} catch (XmlPullParserException e) {
-			throw new IOException("error resetting parser");
+			finishObservation();
+			throw new IOException("error resetting parser", e);
 		}
+	}
+
+	private synchronized void finishObservation() {
+		if (observation != null) observation.finish();
+		observation = null;
 	}
 
 	private static InputStreamReader newUtf8Reader(final InputStream inputStream) {
@@ -63,11 +94,15 @@ public class XmlReader implements Closeable {
 	}
 
 	@Override
-	public void close() {
+	public synchronized void close() {
+		finishObservation();
 		this.is = null;
 	}
 
 	public Tag readTag() throws IOException {
+		if (strictReader != null) {
+			return this.is == null ? null : strictReader.readTag();
+		}
 		try {
 			while (this.is != null && parser.next() != XmlPullParser.END_DOCUMENT) {
 				if (parser.getEventType() == XmlPullParser.START_TAG) {
