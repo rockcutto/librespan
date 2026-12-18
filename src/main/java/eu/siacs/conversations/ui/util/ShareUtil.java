@@ -464,7 +464,8 @@ public class ShareUtil {
     }
 
     public static void copyLinkToClipboard(final Context context, final String url) {
-        final Uri uri = Uri.parse(url);
+        final String cleaned = WebLinkUtil.stripTrackingParams(url);
+        final Uri uri = Uri.parse(cleaned);
         if ("xmpp".equals(uri.getScheme())) {
             try {
                 final Jid jid = new XmppUri(uri).getJid();
@@ -473,7 +474,7 @@ public class ShareUtil {
                 }
             } catch (final Exception e) { }
         } else {
-            if (copyTextToClipboard(context, url, R.string.web_address)) {
+            if (copyTextToClipboard(context, cleaned, R.string.web_address)) {
                 Toast.makeText(context, R.string.url_copied_to_clipboard, Toast.LENGTH_SHORT).show();
             }
         }
@@ -493,7 +494,8 @@ public class ShareUtil {
     public static void copyLinkToClipboard(final XmppActivity activity, final Message message) {
         final SpannableStringBuilder body = message.getBodyForDisplaying();
         for (final String url : MyLinkify.extractLinks(body)) {
-            final Uri uri = Uri.parse(url);
+            final String cleaned = WebLinkUtil.stripTrackingParams(url);
+            final Uri uri = Uri.parse(cleaned);
             if ("xmpp".equals(uri.getScheme())) {
                 try {
                     final Jid jid = new XmppUri(uri).getJid();
@@ -510,7 +512,7 @@ public class ShareUtil {
                     return;
                 }
             } else {
-                if (activity.copyTextToClipboard(url, R.string.web_address)) {
+                if (activity.copyTextToClipboard(cleaned, R.string.web_address)) {
                     Toast.makeText(activity, R.string.url_copied_to_clipboard, Toast.LENGTH_SHORT)
                             .show();
                 }

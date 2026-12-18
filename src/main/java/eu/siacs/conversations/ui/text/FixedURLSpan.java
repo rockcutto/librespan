@@ -76,7 +76,7 @@ public class FixedURLSpan extends URLSpan {
 
 	@Override
 	public void onClick(View widget) {
-		final Uri uri = Uri.parse(getURL());
+		final Uri uri = Uri.parse(eu.siacs.conversations.ui.util.WebLinkUtil.stripTrackingParams(getURL()));
 		final Context context = widget.getContext();
 		final boolean candidateToProcessDirectly = "xmpp".equals(uri.getScheme());
 		if (candidateToProcessDirectly && context instanceof ConversationsActivity) {

@@ -31,6 +31,7 @@ package eu.siacs.conversations.ui.util;
 
 import android.os.Build;
 import android.text.Editable;
+import android.text.Spanned;
 import android.text.style.URLSpan;
 import android.text.util.Linkify;
 
@@ -125,6 +126,28 @@ public class MyLinkify {
             Linkify.addLinks(body, GeoHelper.GEO_URI, "geo");
         }
         FixedURLSpan.fix(body);
+        compactLinks(body);
+    }
+
+    /**
+     * Visually shorten long web links to domain/path/…, keeping the original URL on the span.
+     * Note: the displayed text is shortened, so manual selection/copy yields the shortened form;
+     * the full URL remains available via FixedURLSpan.getURL() and the "copy link" action (ShareUtil).
+     */
+    private static void compactLinks(final Editable body) {
+        final URLSpan[] spans = body.getSpans(0, body.length(), URLSpan.class);
+        // Sort descending by start so a replacement never shifts the spans we still process.
+        Arrays.sort(spans, (a, b) -> Integer.compare(body.getSpanStart(b), body.getSpanStart(a)));
+        for (final URLSpan span : spans) {
+            final String url = span.getURL();
+            final String display = WebLinkUtil.displayUrl(url);
+            if (display == null || display.equals(url)) continue;
+            final int start = body.getSpanStart(span);
+            final int end = body.getSpanEnd(span);
+            body.removeSpan(span);
+            body.replace(start, end, display);
+            body.setSpan(new FixedURLSpan(url), start, start + display.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
     }
 
     public static List<String> extractLinks(final Editable body) {
