@@ -56,6 +56,38 @@ class SecureContentRecoveryInstrumentationTest {
     }
 
     @Test
+    fun initialTextReservationIsExclusiveAndRecoveredBeforeTheSqlJournal() {
+        val account = freshId("account")
+        val message = freshId("message")
+        val content = freshId("content")
+        val metadata = SecureContentMetadata(
+            accountUuid = account, contentId = content,
+            namespace = SecureMessagePayloadContext.NAMESPACE, messageUuid = message,
+        )
+        registry.replaceRegisteredAccountUuids(listOf(account))
+        val store = RuntimeSecureContentStore(context, registry)
+        val writer = store.beginInitialTextWrite(metadata)
+        try {
+            assertEquals(SecureContentState.WRITING, writer.state)
+            assertEquals(SecureContentState.WRITING, freshMetadataStore().find(account, content)?.metadata?.state)
+            assertTrue(freshMetadataStore().incompleteRecords().any { it.accountUuid == account && it.contentId == content })
+            assertEquals(content, freshMetadataStore().findByMessageUuid(account, message).single().contentId)
+            assertTrue(runCatching { store.open(writer.handle).close() }.exceptionOrNull() is IOException)
+            assertTrue(runCatching { store.beginWrite(writer.handle) }.exceptionOrNull() is IllegalStateException)
+            assertTrue(runCatching { store.beginInitialTextWrite(metadata) }.exceptionOrNull() is IllegalStateException)
+            assertEquals(SecureContentState.WRITING, freshMetadataStore().find(account, content)?.metadata?.state)
+
+            // Simulate process restart before createSecureMessagePayloadPublication().
+            val reopened = RuntimeSecureContentStore(context, registry)
+            assertEquals(SecureContentState.FAILED, reopened.find(account, content)?.state)
+            assertTrue(runCatching { reopened.open(account, content).close() }.exceptionOrNull() is IOException)
+        } finally {
+            writer.abort()
+            store.delete(account, content)
+        }
+    }
+
+    @Test
     fun unjournaledWritingAttemptFailsClosedWithoutGlobalMetadataScan() {
         val accountUuid = freshId("account")
         val contentId = freshId("content")

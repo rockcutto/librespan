@@ -2,6 +2,8 @@ package eu.siacs.conversations.persistance
 
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContextWrapper
+import android.content.SharedPreferences
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import eu.siacs.conversations.crypto.axolotl.SQLiteAxolotlStore
@@ -225,6 +227,97 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertEquals(corrections.toSet(), databaseBackend.getSettledMamCorrections(room, namespace).toSet())
         assertEquals(corrections.toSet(), databaseBackend.expireMamCorrections(room, 21L) { true }.toSet())
         assertTrue(databaseBackend.getSettledMamCorrections(room, namespace).isEmpty())
+    }
+
+    /** Count the real metadata editor calls, independently of debug timing counters. */
+    private class CountingMetadataContext(base: Context) : ContextWrapper(base) {
+        var commits = 0
+        var afterCommit: (() -> Unit)? = null
+        override fun getApplicationContext(): Context = this
+
+        override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
+            val prefs = super.getSharedPreferences(name, mode)
+            if (name != "secure_content_metadata_v1") return prefs
+            return object : SharedPreferences by prefs {
+                override fun edit(): SharedPreferences.Editor {
+                    val editor = prefs.edit()
+                    return object : SharedPreferences.Editor by editor {
+                        override fun putString(key: String, value: String?): SharedPreferences.Editor {
+                            editor.putString(key, value)
+                            return this
+                        }
+
+                        override fun remove(key: String): SharedPreferences.Editor {
+                            editor.remove(key)
+                            return this
+                        }
+
+                        override fun commit(): Boolean {
+                            commits++
+                            val durable = editor.commit()
+                            if (durable) afterCommit?.invoke()
+                            return durable
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun ownerRevokedDuringInitialTextReservationCannotObtainWriter() {
+        val account = freshId("account")
+        val registry = registeredRegistry(account)
+        val counter = CountingMetadataContext(context)
+        val store = RuntimeSecureContentStore(counter, registry)
+        val metadata = SecureContentMetadata(
+            accountUuid = account, contentId = freshId("content"),
+            namespace = SecureMessagePayloadContext.NAMESPACE, messageUuid = freshId("message"),
+        )
+        counter.afterCommit = { registry.replaceRegisteredAccountUuids(emptyList()) }
+        try {
+            val attempt = runCatching { store.beginInitialTextWrite(metadata) }
+            attempt.getOrNull()?.abort()
+            assertTrue(attempt.exceptionOrNull() is IllegalArgumentException)
+            assertFalse(registry.isRegisteredAccount(account))
+        } finally {
+            counter.afterCommit = null
+            registry.replaceRegisteredAccountUuids(listOf(account))
+            val recovered = RuntimeSecureContentStore(context, registry)
+            recovered.delete(account, metadata.contentId)
+        }
+    }
+
+    @Test
+    fun firstProtectedTextUsesThreeMetadataCommitsAndSurvivesReopen() {
+        val (room, _, _) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val registry = registeredRegistry(account)
+        val counter = CountingMetadataContext(context)
+        val store = RuntimeSecureContentStore(counter, registry)
+        val coordinator = DatabaseSecureMessagePayloadCoordinator(store, databaseBackend)
+        val message = mamReplay(room, "first protected text").also { it.serverMsgId = freshId("initial") }
+        counter.commits = 0
+        val reference = SecureMessageTextRepository(coordinator, databaseBackend).publishInitial(message)
+        try {
+            // WRITING (including the relation and incomplete marker), READY_TO_COMMIT, COMMITTED.
+            assertEquals(3, counter.commits)
+            databaseBackend.close()
+            databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
+            assertEquals(reference, databaseBackend.findSecureMessagePayloadReference(account, message.uuid))
+            assertEquals(SecureMessagePayloadMode.PROTECTED, databaseBackend.getSecureMessagePayloadMode(account, message.uuid))
+            assertTrue(databaseBackend.getSecureMessagePayloadPublications(account, message.uuid).isEmpty())
+            val reopened = RuntimeSecureContentStore(context, registry)
+            reopened.open(account, reference.contentId).use { session ->
+                val bytes = session.openPlaintextInputStream().use { it.readBytes() }
+                assertEquals(message.uuid, session.verifyTerminal().messageUuid)
+                assertArrayEquals("first protected text".toByteArray(Charsets.UTF_8), bytes)
+            }
+        } finally {
+            store.delete(account, reference.contentId)
+        }
     }
 
     @Test

@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.util.Base64
 import com.google.crypto.tink.Aead
+import eu.siacs.conversations.services.ContentPersistenceDiagnostics.Stage
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
@@ -94,7 +95,9 @@ internal class AccountProtectedSecureContentMetadataStore(
         var durable = false
         var restored = false
         try {
-            durable = editor.commit()
+            persistenceStage(Stage.SCS_METADATA_PREFS_COMMIT) {
+                durable = editor.commit()
+            }
             return durable
         } finally {
             // commit(false) still modified the preference object's in-memory map. Restore the

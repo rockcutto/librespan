@@ -87,22 +87,66 @@ class RuntimeSecureContentStore private constructor(
     override fun allocate(metadata: SecureContentMetadata): SecureContentHandle {
         val epoch = ensureCryptoReady()
         return objectLocks.acquire(metadata.accountUuid to metadata.contentId).use {
-            requireRegisteredAccount(metadata.accountUuid)
-            check(keyMaterialStore.isCryptoEpochValid(epoch)) { "Secure content crypto session is locked" }
-            require(metadata.state == SecureContentState.ALLOCATED) {
-                "Secure content allocation must start in ALLOCATED"
-            }
-            require(metadata.cryptoVersion == null || metadata.cryptoVersion == CRYPTO_VERSION) {
-                "Unsupported crypto version"
-            }
-            check(metadataStore.find(metadata.accountUuid, metadata.contentId) == null) {
-                "Secure content identity is already allocated"
-            }
-            val record = metadataStore.create(
-                metadata.copy(cryptoVersion = CRYPTO_VERSION),
-                storageLocator = null,
-            )
+            val record = createLocked(metadata, epoch, startWriting = false)
             SecureContentHandle(record.accountUuid, record.contentId, record.metadata.mimeType)
+        }
+    }
+
+    private fun createLocked(
+        metadata: SecureContentMetadata,
+        epoch: Long?,
+        startWriting: Boolean,
+    ): SecureContentMetadataRecord {
+        requireRegisteredAccount(metadata.accountUuid)
+        check(keyMaterialStore.isCryptoEpochValid(epoch)) { "Secure content crypto session is locked" }
+        require(metadata.state == SecureContentState.ALLOCATED) {
+            "Secure content allocation must start in ALLOCATED"
+        }
+        require(metadata.cryptoVersion == null || metadata.cryptoVersion == CRYPTO_VERSION) {
+            "Unsupported crypto version"
+        }
+        check(metadataStore.find(metadata.accountUuid, metadata.contentId) == null) {
+            "Secure content identity is already allocated"
+        }
+        return metadataStore.create(
+            metadata.copy(
+                cryptoVersion = CRYPTO_VERSION,
+                state = if (startWriting) SecureContentState.WRITING else SecureContentState.ALLOCATED,
+            ),
+            storageLocator = null,
+        )
+    }
+
+    /**
+     * A first protected text publication has no separate allocation consumer. Durably create
+     * WRITING, its message relation and the incomplete marker in one metadata edit. Recovery
+     * already handles WRITING before a publication journal exists. Never resume an old writer.
+     */
+    internal fun beginInitialTextWrite(metadata: SecureContentMetadata): SecureContentWriteSession {
+        require(metadata.namespace == SecureMessagePayloadContext.NAMESPACE && !metadata.messageUuid.isNullOrBlank())
+        val epoch = ensureCryptoReady()
+        val handle = SecureContentHandle(metadata.accountUuid, metadata.contentId, metadata.mimeType)
+        var created = false
+        try {
+            return objectLocks.acquire(handle.accountUuid to handle.contentId).use {
+                val record = persistenceStage(Stage.SCS_INITIAL_TEXT_RESERVE) {
+                    createLocked(metadata, epoch, startWriting = true).also { created = true }
+                }
+                // Account or session revocation may race the synchronous metadata commit.
+                check(keyMaterialStore.isCryptoEpochValid(epoch)) { "Secure content crypto session is locked" }
+                check(requireRecord(handle) == record) { "Secure content writer lost ownership" }
+                openWriterLocked(handle, record, epoch)
+            }
+        } catch (error: Exception) {
+            // Clean up only our own successful reservation, never a pre-existing object.
+            if (created) {
+                try {
+                    delete(handle)
+                } catch (cleanup: Exception) {
+                    error.addSuppressed(cleanup)
+                }
+            }
+            throw error
         }
     }
 
@@ -118,33 +162,41 @@ class RuntimeSecureContentStore private constructor(
             check(metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.WRITING)) {
                 "Unable to transition secure content to WRITING"
             }
-            val context = contextFor(record.metadata)
-            val keySession = keyMaterialStore.beginWrite(context).orThrow("Unable to allocate key material")
+            openWriterLocked(handle, record, cryptoEpoch)
+        }
+    }
+
+    private fun openWriterLocked(
+        handle: SecureContentHandle,
+        record: SecureContentMetadataRecord,
+        cryptoEpoch: Long?,
+    ): SecureContentWriteSession {
+        val context = contextFor(record.metadata)
+        val keySession = keyMaterialStore.beginWrite(context).orThrow("Unable to allocate key material")
+        return try {
+            val blobSession = blobStore.put().orThrow("Unable to allocate protected storage")
             try {
-                val blobSession = blobStore.put().orThrow("Unable to allocate protected storage")
-                try {
-                    val writer = cryptoEngine.beginWrite(
-                        context,
-                        keySession.writerHandle,
-                        blobSession.protectedSink,
-                    ).orThrow("Unable to start protected write")
-                    WriteSession(
-                        handle,
-                        context,
-                        keySession,
-                        blobSession,
-                        writer,
-                        cryptoEpoch,
-                    )
-                } catch (error: Exception) {
-                    blobSession.abort()
-                    throw error
-                }
+                val writer = cryptoEngine.beginWrite(
+                    context,
+                    keySession.writerHandle,
+                    blobSession.protectedSink,
+                ).orThrow("Unable to start protected write")
+                WriteSession(
+                    handle,
+                    context,
+                    keySession,
+                    blobSession,
+                    writer,
+                    cryptoEpoch,
+                )
             } catch (error: Exception) {
-                keySession.abort()
-                metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.FAILED)
+                blobSession.abort()
                 throw error
             }
+        } catch (error: Exception) {
+            keySession.abort()
+            metadataStore.updateState(handle.accountUuid, handle.contentId, SecureContentState.FAILED)
+            throw error
         }
     }
 

@@ -118,9 +118,17 @@ class SecureContentMetadataCommitTest {
         }
     }
 
-    private fun exerciseCommit(writeSucceeds: Boolean) {
+    @Test
+    fun failedWritingReservationRestoresRecordRelationAndIncompleteMarker() {
+        exerciseCommit(writeSucceeds = false, initialState = SecureContentState.WRITING)
+    }
+
+    private fun exerciseCommit(
+        writeSucceeds: Boolean,
+        initialState: SecureContentState = SecureContentState.ALLOCATED,
+    ) {
         val ctx = RuntimeEnvironment.getApplication()
-        val backing = ctx.getSharedPreferences("metadata-commit", Context.MODE_PRIVATE)
+        val backing = ctx.getSharedPreferences("metadata-commit-$initialState-$writeSucceeds", Context.MODE_PRIVATE)
         val entered = CountDownLatch(1)
         val resume = CountDownLatch(1)
         val blockOnce = AtomicBoolean(true)
@@ -148,7 +156,9 @@ class SecureContentMetadataCommitTest {
             override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
         }
         val store = AccountProtectedSecureContentMetadataStore(paused, { aead }, { aead })
-        val metadata = SecureContentMetadata(accountUuid = "account", messageUuid = "message", contentId = "content")
+        val metadata = SecureContentMetadata(
+            accountUuid = "account", messageUuid = "message", contentId = "content", state = initialState,
+        )
         val pool = Executors.newFixedThreadPool(2)
         try {
             val writer = pool.submit<Boolean> {
@@ -165,6 +175,8 @@ class SecureContentMetadataCommitTest {
             val expected = if (writeSucceeds) listOf("content") else emptyList()
             assertEquals(expected, reopened.findByMessageUuid("account", "message").map { it.contentId })
             assertEquals(writeSucceeds, reopened.find("account", "content") != null)
+            assertEquals(writeSucceeds, reopened.incompleteRecords().any { it.contentId == "content" })
+            if (!writeSucceeds) assertTrue(backing.all.keys.none { it.startsWith("incomplete.") })
         } finally {
             resume.countDown()
             pool.shutdownNow()

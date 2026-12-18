@@ -123,6 +123,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             context,
             outgoingTextModeTracked = true,
             previousReference = previous,
+            initialProtectedText = mode == SecureMessagePayloadMode.PENDING,
         )
     }
 
@@ -394,6 +395,7 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
         outgoingTextModeTracked: Boolean,
         previousReference: SecureMessagePayloadReference?,
         edit: FirstArchivedEdit? = null,
+        initialProtectedText: Boolean = false,
         creatingLocalRow: Boolean = false,
         generation: Long = privacyGeneration(),
         incomingAcceptance: ((SecureMessagePayloadReference) -> Boolean)? = null,
@@ -438,12 +440,18 @@ class DatabaseSecureMessagePayloadCoordinator @JvmOverloads constructor(
             if (incomingAcceptance != null && !databaseBackend.createSecureMessagePayloadPublication(publication)) {
                 throw IOException("Unable to prepare incoming correction")
             }
-            handle = store.allocate(metadata)
-            storeWriter = try {
-                store.beginWrite(handle)
-            } catch (error: Exception) {
-                if (!publication.hasEditIntent) store.delete(handle)
-                throw error
+            if (initialProtectedText && store is RuntimeSecureContentStore) {
+                check(previousReference == null && !publication.hasEditIntent && incomingAcceptance == null)
+                storeWriter = store.beginInitialTextWrite(metadata)
+                handle = storeWriter.handle
+            } else {
+                handle = store.allocate(metadata)
+                storeWriter = try {
+                    store.beginWrite(handle)
+                } catch (error: Exception) {
+                    if (!publication.hasEditIntent) store.delete(handle)
+                    throw error
+                }
             }
             if (incomingAcceptance == null && !publication.hasEditIntent) {
                 val journaled = persistenceStage(Stage.SCS_JOURNAL_WRITE) {
