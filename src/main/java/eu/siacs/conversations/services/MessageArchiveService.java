@@ -458,6 +458,9 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
     private static final long GAP_CONTENT_MAX_AGE_MS = TimeUnit.DAYS.toMillis(7);
     private static final int GAP_CURSOR_LOOKUP_MAX_PAGES = 3;
     private static final int OLDER_ANCHOR_LOOKUP_MAX_PAGES = 8;
+    // Older-anchor reverse lookup must not scan an unbounded archive: bound the total stanzas
+    // received across a pass, independently of the page budget, then fall back to bounded recovery.
+    private static final int OLDER_ANCHOR_LOOKUP_MAX_MESSAGES = 400;
     private static final int CORRECTION_LOOKUP_MAX_PAGES_PER_DIRECTION = 8;
     private static final int CORRECTION_LOOKUP_MAX_REQUESTS_PER_MANUAL_PASS =
             2 * CORRECTION_LOOKUP_MAX_PAGES_PER_DIRECTION;
@@ -518,6 +521,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         int retries;
         final java.util.concurrent.atomic.AtomicLong ioAttempts = new java.util.concurrent.atomic.AtomicLong();
         int gapLookupPages;
+        int gapLookupMessages;
         long gapLookupFloor;
         String gapLookupRoomId;
         Jid gapLookupSender;
@@ -756,6 +760,13 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
             final var trace = MamDiagnostics.recoveryTrace(room, marker.isReconnectGap());
             trace.archiveClock(clock.source(), retention.known() ? "CLEAR_BOUNDARY" : "RETENTION_WAIT");
             trace.stop(MamDiagnostics.Reason.UNTRUSTED_WINDOW, false, null);
+            if (!retention.known() && clock.source().contains("TIMEOUT")) {
+                // A transient clock timeout must not leave the room INCOMPLETE until a manual
+                // retry. Re-resolve the policy clock once its cache entry expires.
+                mXmppConnectionService.scheduleMamRecoveryTask(
+                        () -> mXmppConnectionService.retryMucHistoryRecovery(room),
+                        ARCHIVE_CLOCK_TTL_MS + 1_000);
+            }
             completed.accept(HistoryActionResult.RECOVERY_INCOMPLETE);
             return;
         }
@@ -2666,14 +2677,22 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
                 }
                 final int lookupLimit = page.recovery.reconnectGap
                         ? GAP_CURSOR_LOOKUP_MAX_PAGES : OLDER_ANCHOR_LOOKUP_MAX_PAGES;
-                if (page.recovery.gapLookupPages < lookupLimit) {
+                final boolean messageBudgetExhausted = !page.recovery.reconnectGap
+                        && page.recovery.gapLookupMessages >= OLDER_ANCHOR_LOOKUP_MAX_MESSAGES;
+                if (page.recovery.gapLookupPages < lookupLimit && !messageBudgetExhausted) {
                     writeGapCursorLookup(page, before, () -> startGapCursorLookupPage(page, before));
                 } else if (page.recovery.reconnectGap) {
                     startGapContentRecovery(page, MamDiagnostics.Reason.CAP);
                 } else {
-                    writeGapCursorLookup(page, before, () -> {
-                        page.diagnosticReason = MamDiagnostics.Reason.CAP;
-                        finishTerminalQuery(page, false);
+                    // Older-anchor search budget exhausted: stop the reverse scan and recover the
+                    // recent range forward instead of discarding the budget with no result. Bound
+                    // the fallback to the automatic window using the device clock, so an unproven
+                    // anchor can never walk the whole archive.
+                    writeGapCursorLookup(page, null, () -> {
+                        page.recovery.verifyingUnscopedAnchor = false;
+                        page.recovery.floor = Math.max(page.recovery.floor,
+                                mucAutomaticCutoff(System.currentTimeMillis()));
+                        continueRecovery(page, null);
                     });
                 }
             } else if (page.recovery.reconnectGap) {
@@ -3767,6 +3786,7 @@ public class MessageArchiveService implements OnAdvancedStreamFeaturesLoaded {
         public boolean isGapCursorLookup() { return gapCursorLookup; }
 
         public boolean acceptGapCursorEvidence(String archiveId, String roomStanzaId, Jid sender) {
+            recovery.gapLookupMessages++;
             if (!recovery.gapLookupRoomId.equals(roomStanzaId)) return true;
             if (!recovery.gapLookupSender.equals(sender)) return false;
             if (recovery.rejectedCursors.contains(archiveId)) {

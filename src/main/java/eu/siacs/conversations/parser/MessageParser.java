@@ -2309,6 +2309,13 @@ public class MessageParser extends AbstractParser
                         }
                         if (!provenRoomOwner && !provenArchiveOriginal && database.hasUnresolvedMucPeer(conversation, exact, message.getRemoteMsgId(), packet.getId(),
                                 conversation.getMucOptions().acceptedOccupantId(message.getOccupantId()))) {
+                            // A weak identity whose sender, verified content and time match the
+                            // existing original is a logical duplicate, not a rejection.
+                            if (weakIdentityDuplicate(conversation, message, exact)) {
+                                query.noteMucResult(mamResult, MamDiagnostics.Disposition.DUPLICATE);
+                                mamOutcome(query, mamResult, true, null);
+                                return;
+                            }
                             mamOutcome(query, mamResult, false, MamDiagnostics.Reason.MUC_ID_CLIENT_ONLY);
                             return;
                         }

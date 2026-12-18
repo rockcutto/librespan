@@ -316,6 +316,17 @@ public class MucAutomaticHistoryWindowTest {
     }
 
     @Test
+    public void retentionWaitAfterClockTimeoutSchedulesAutomaticRetry() throws Exception {
+        final var h = new MamTestHarness();
+        h.service.archiveTimeOffset = null;
+        h.service.archiveRetentionSeconds = TimeUnit.DAYS.toSeconds(7);
+        h.join();
+        // Both archive and account clocks timed out: retention can't be computed, so a delayed
+        // automatic retry is scheduled instead of leaving the room INCOMPLETE forever.
+        assertFalse("a delayed clock retry must be scheduled", h.service.mamRecoveryTasks.isEmpty());
+    }
+
+    @Test
     public void durableUnresolvedClearFencesAutomaticAndManualArchiveRequests() throws Exception {
         final var h = new MamTestHarness();
         h.f.room.setUnresolvedMucClear("clear-before-restart");

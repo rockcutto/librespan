@@ -4159,8 +4159,8 @@ public class ConversationFragment extends XmppFragment
             final int waitingEdits = conversation.getMucCorrectionsWaitingForOriginal();
             retryHistory.setTitle(waitingEdits == 0 ? getString(R.string.muc_history_retry)
                     : getResources().getQuantityString(R.plurals.muc_history_retry_waiting_edits, waitingEdits, waitingEdits));
-            menu.findItem(R.id.action_deferred_muc_history).setVisible(
-                    conversation.getMode() == Conversation.MODE_MULTI && !conversation.getMucDeferredHistory().isEmpty());
+            // Older-than-window history is loaded by scrolling up (load more), not by a menu item.
+            menu.findItem(R.id.action_deferred_muc_history).setVisible(false);
             ConversationMenuConfigurator.configureAttachmentMenu(conversation, menu);
             ConversationMenuConfigurator.configureEncryptionMenu(conversation, menu);
 
