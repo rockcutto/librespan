@@ -995,6 +995,8 @@
     <string name="pref_category_server_connection">Serververbindung</string>
     <string name="pref_accept_invites_from_strangers">Einladungen von Unbekannten</string>
     <string name="pref_accept_invites_from_strangers_summary">Einladungen zu Gruppenchats von Unbekannten annehmen</string>
+    <string name="pref_clean_tracking_params">Tracking-Parameter aus Links entfernen</string>
+    <string name="pref_clean_tracking_params_summary">Tracking-Parameter (utm_*, fbclid, gclid u. a.) beim Öffnen oder Kopieren von Weblinks entfernen</string>
     <string name="pref_backup_recurring">Wiederkehrende Sicherung</string>
     <string name="pref_fullscreen_notification">Benachrichtigungen im Vollbildmodus</string>
     <string name="unsupported_operation">Nicht unterstützte Operation</string>

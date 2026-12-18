@@ -1269,6 +1269,8 @@ Your server administrator may then be able to read message contents in transit o
     <string name="pref_call_integration_summary">Calls from this app interact with regular phone calls, such as ending one call when another starts.</string>
     <string name="pref_accept_invites_from_strangers">Invites from strangers</string>
     <string name="pref_accept_invites_from_strangers_summary">Accept invites to group chats from strangers</string>
+    <string name="pref_clean_tracking_params">Clean tracking parameters from links</string>
+    <string name="pref_clean_tracking_params_summary">Remove tracking parameters (utm_*, fbclid, gclid and others) from web links before opening or copying them</string>
     <string name="pref_title_trust_system_ca_store">Certificate authorities</string>
     <string name="pref_title_trust_system_ca_store_summary">Trust the system’s CA certificates</string>
     <string name="detect_mim">Require channel binding</string>

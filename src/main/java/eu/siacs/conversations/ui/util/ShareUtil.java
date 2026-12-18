@@ -48,6 +48,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 
+import eu.siacs.conversations.AppSettings;
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.Conversations;
 import eu.siacs.conversations.R;
@@ -464,7 +465,8 @@ public class ShareUtil {
     }
 
     public static void copyLinkToClipboard(final Context context, final String url) {
-        final String cleaned = WebLinkUtil.stripTrackingParams(url);
+        final String cleaned = new AppSettings(context).isCleanTrackingParams()
+                ? WebLinkUtil.stripTrackingParams(url) : url;
         final Uri uri = Uri.parse(cleaned);
         if ("xmpp".equals(uri.getScheme())) {
             try {
@@ -494,7 +496,8 @@ public class ShareUtil {
     public static void copyLinkToClipboard(final XmppActivity activity, final Message message) {
         final SpannableStringBuilder body = message.getBodyForDisplaying();
         for (final String url : MyLinkify.extractLinks(body)) {
-            final String cleaned = WebLinkUtil.stripTrackingParams(url);
+            final String cleaned = new AppSettings(activity).isCleanTrackingParams()
+                    ? WebLinkUtil.stripTrackingParams(url) : url;
             final Uri uri = Uri.parse(cleaned);
             if ("xmpp".equals(uri.getScheme())) {
                 try {

@@ -62,6 +62,7 @@
     <bool name="show_account_indicator">true</bool>
     <bool name="allow_screenshots">true</bool>
     <bool name="accept_invites_from_strangers">true</bool>
+    <bool name="clean_tracking_params">true</bool>
     <bool name="call_integration">true</bool>
     <bool name="require_channel_binding">false</bool>
     <bool name="trust_system_ca_store">true</bool>

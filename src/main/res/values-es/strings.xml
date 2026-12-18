@@ -846,6 +846,8 @@
     <string name="pref_call_integration_summary">Las llamadas de esta aplicación interactúan con las llamadas telefónicas normales, por ejemplo, al finalizar una llamada cuando recibes otra.</string>
     <string name="pref_accept_invites_from_strangers">Invitaciones de desconocidos</string>
     <string name="pref_accept_invites_from_strangers_summary">Aceptar invitaciones a chats de grupo de desconocidos</string>
+    <string name="pref_clean_tracking_params">Limpiar parámetros de rastreo de los enlaces</string>
+    <string name="pref_clean_tracking_params_summary">Elimina los parámetros de rastreo (utm_*, fbclid, gclid y otros) de los enlaces web antes de abrirlos o copiarlos</string>
     <string name="pref_title_trust_system_ca_store">Autoridades de certificación</string>
     <string name="pref_title_trust_system_ca_store_summary">Confiar en las autoridades de certificación del sistema</string>
     <string name="detect_mim">Requerir vinculación de canal</string>

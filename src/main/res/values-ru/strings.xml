@@ -1681,6 +1681,8 @@
     <string name="pref_call_integration_summary">Звонки LibreSpan взаимодействуют с обычными телефонными звонками, например завершают один звонок при начале другого.</string>
     <string name="pref_accept_invites_from_strangers">Приглашения от незнакомых</string>
     <string name="pref_accept_invites_from_strangers_summary">Принимать приглашения в группы от незнакомых пользователей</string>
+    <string name="pref_clean_tracking_params">Очищать трекинг-параметры из ссылок</string>
+    <string name="pref_clean_tracking_params_summary">Удалять трекинг-параметры (utm_*, fbclid, gclid и другие) из веб-ссылок перед открытием или копированием</string>
     <string name="pref_title_trust_system_ca_store">Центры сертификации</string>
     <string name="pref_title_trust_system_ca_store_summary">Доверять системным сертификатам центров сертификации</string>
     <string name="detect_mim">Требовать привязку канала</string>

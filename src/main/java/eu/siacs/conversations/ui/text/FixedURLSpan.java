@@ -42,10 +42,12 @@ import android.view.View;
 import android.widget.Toast;
 
 
+import eu.siacs.conversations.AppSettings;
 import eu.siacs.conversations.R;
 import eu.siacs.conversations.entities.Account;
 import eu.siacs.conversations.ui.ConversationsActivity;
 import eu.siacs.conversations.ui.ShowLocationActivity;
+import eu.siacs.conversations.ui.util.WebLinkUtil;
 
 @SuppressLint("ParcelCreator")
 public class FixedURLSpan extends URLSpan {
@@ -76,8 +78,11 @@ public class FixedURLSpan extends URLSpan {
 
 	@Override
 	public void onClick(View widget) {
-		final Uri uri = Uri.parse(eu.siacs.conversations.ui.util.WebLinkUtil.stripTrackingParams(getURL()));
 		final Context context = widget.getContext();
+		final String original = getURL();
+		final String url = new AppSettings(context).isCleanTrackingParams()
+				? WebLinkUtil.stripTrackingParams(original) : original;
+		final Uri uri = Uri.parse(url);
 		final boolean candidateToProcessDirectly = "xmpp".equals(uri.getScheme());
 		if (candidateToProcessDirectly && context instanceof ConversationsActivity) {
 			if (((ConversationsActivity) context).onXmppUriClicked(uri)) {
