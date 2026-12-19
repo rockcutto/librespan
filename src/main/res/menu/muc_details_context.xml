@@ -17,6 +17,10 @@
         android:title="@string/send_private_message"
         android:visible="false" />
     <item
+        android:id="@+id/muc_ignore_occupant"
+        android:title="@string/muc_ignore_occupant"
+        android:visible="false" />
+    <item
         android:id="@+id/manage_permissions"
         android:title="@string/manage_permission"
         android:visible="false">

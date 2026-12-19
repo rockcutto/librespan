@@ -1706,6 +1706,15 @@ public class FileBackend {
         return getUriForFile(mXmppConnectionService, file);
     }
 
+    public Uri getTakeVideoUri() {
+        final String filename =
+                String.format("VID_%s.%s", IMAGE_DATE_FORMAT.format(new Date()), "mp4");
+        final File directory = new File(mXmppConnectionService.getCacheDir(), "Camera");
+        final File file = new File(directory, filename);
+        file.getParentFile().mkdirs();
+        return getUriForFile(mXmppConnectionService, file);
+    }
+
     public Avatar getPepAvatar(Uri image, int size, Bitmap.CompressFormat format) {
 
         final Avatar uncompressAvatar = getUncompressedAvatar(image);

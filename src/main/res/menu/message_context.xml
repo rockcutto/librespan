@@ -21,6 +21,7 @@
     <item android:id="@+id/delete_file" android:title="@string/delete_x_file" android:visible="false" />
 
     <!-- MUC moderation is contextual: visible only to room moderators/admins on other users' messages. -->
+    <item android:id="@+id/muc_ignore_occupant" android:title="@string/muc_ignore_occupant" android:visible="false" />
     <item android:id="@+id/muc_moderate_message" android:title="@string/muc_delete_message" android:visible="false" />
     <item
         android:id="@+id/muc_manage_participant"

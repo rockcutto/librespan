@@ -1772,6 +1772,12 @@ Your server administrator may then be able to read message contents in transit o
 <string name="muc_make_read_only">Make read-only</string>
 <string name="muc_admin_users_hint">Tap a participant to manage roles and moderation.</string>
 <string name="muc_manage_participant">Manage participant</string>
+    <string name="muc_ignore_occupant">Ignore participant</string>
+    <string name="muc_unignore_occupant">Unignore participant</string>
+    <string name="muc_ignored_occupants">Ignored participants</string>
+    <string name="pref_camera">Camera</string>
+    <string name="pref_camera_summary">Camera app opened for photos and videos from a chat</string>
+    <string name="pref_camera_system">System camera</string>
 <string name="muc_ban_confirm_message">Ban %1$s? They will not be able to rejoin this room until the ban is removed.</string>
     <string name="network_diagnostics_title">Network quality</string>
     <string name="network_diagnostics_pref_summary">One-shot network, DNS and XMPP latency check</string>

@@ -1805,6 +1805,12 @@
 <string name="muc_make_read_only">Только чтение</string>
 <string name="muc_admin_users_hint">Нажмите на участника, чтобы управлять ролями и модерацией.</string>
 <string name="muc_manage_participant">Управление участником</string>
+    <string name="muc_ignore_occupant">Игнорировать участника</string>
+    <string name="muc_unignore_occupant">Снять игнорирование</string>
+    <string name="muc_ignored_occupants">Игнорируемые участники</string>
+    <string name="pref_camera">Камера</string>
+    <string name="pref_camera_summary">Приложение камеры для фото и видео из чата</string>
+    <string name="pref_camera_system">Системная камера</string>
 <string name="muc_ban_confirm_message">Заблокировать %1$s? Участник не сможет войти в эту комнату, пока блокировка не будет снята.</string>
     <string name="network_diagnostics_title">Качество сети</string>
     <string name="network_diagnostics_pref_summary">Разовая проверка сети, DNS и задержки XMPP</string>

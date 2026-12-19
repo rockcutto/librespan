@@ -60,6 +60,7 @@
 
     <queries>
         <package android:name="org.torproject.android" />
+        <package android:name="net.sourceforge.opencamera" />
 
         <intent>
             <action android:name="eu.siacs.conversations.location.request" />

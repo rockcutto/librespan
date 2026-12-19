@@ -12,7 +12,8 @@ public final class MucUserGrouping {
         PARTICIPANTS,
         VISITORS,
         NOT_IN_ROOM,
-        BANNED
+        BANNED,
+        IGNORED
     }
 
     private MucUserGrouping() {}

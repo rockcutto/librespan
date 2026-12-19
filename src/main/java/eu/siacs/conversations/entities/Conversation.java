@@ -187,6 +187,7 @@ public class Conversation extends AbstractEntity
     private static final String ATTRIBUTE_MUC_ARCHIVE_COVERAGE = "muc_archive_coverage";
     private static final String ATTRIBUTE_MUC_RECONNECT_GAP = "muc_reconnect_gap";
     static final String ATTRIBUTE_MUC_PASSWORD = "muc_password";
+    private static final String ATTRIBUTE_MUC_IGNORED_OCCUPANTS = "muc_ignored_occupants";
     static final String ATTRIBUTE_MEMBERS_ONLY = "members_only";
     static final String ATTRIBUTE_MODERATED = "moderated";
     static final String ATTRIBUTE_NON_ANONYMOUS = "non_anonymous";
@@ -1746,6 +1747,52 @@ public class Conversation extends AbstractEntity
             this.mucOptions = new MucOptions(this);
         }
         return this.mucOptions;
+    }
+
+    /** Locally ignored MUC occupants. Persisted in the conversation attributes; UI-only, never
+     *  fed back to MAM, SCS, storage or deduplication. */
+    public List<MucOccupantIgnore> getIgnoredMucOccupants() {
+        return MucOccupantIgnore.fromJson(getAttribute(ATTRIBUTE_MUC_IGNORED_OCCUPANTS));
+    }
+
+    public boolean isMucOccupantIgnored(final Message message) {
+        return message != null && isMucOccupantIgnored(getMucOptions().resolveUser(message));
+    }
+
+    public boolean isMucOccupantIgnored(final MucOptions.User user) {
+        if (user == null) {
+            return false;
+        }
+        for (final MucOccupantIgnore ignored : getIgnoredMucOccupants()) {
+            if (ignored.matches(user)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public boolean ignoreMucOccupant(final MucOptions.User user) {
+        final MucOccupantIgnore occupant = MucOccupantIgnore.fromUser(user);
+        if (occupant == null) {
+            return false;
+        }
+        final List<MucOccupantIgnore> list = new ArrayList<>(getIgnoredMucOccupants());
+        if (list.contains(occupant)) {
+            return false;
+        }
+        list.add(occupant);
+        return setAttribute(ATTRIBUTE_MUC_IGNORED_OCCUPANTS, MucOccupantIgnore.toJson(list));
+    }
+
+    public boolean unignoreMucOccupant(final MucOccupantIgnore occupant) {
+        if (occupant == null) {
+            return false;
+        }
+        final List<MucOccupantIgnore> list = new ArrayList<>(getIgnoredMucOccupants());
+        if (!list.remove(occupant)) {
+            return false;
+        }
+        return setAttribute(ATTRIBUTE_MUC_IGNORED_OCCUPANTS, MucOccupantIgnore.toJson(list));
     }
 
     public synchronized void resetMucOptions() {

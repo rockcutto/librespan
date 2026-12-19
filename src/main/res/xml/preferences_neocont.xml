@@ -443,6 +443,10 @@
                 android:key="video_compression"
                 android:summary="@string/neocont_video_quality_summary"
                 android:title="@string/neocont_video_quality" />
+            <eu.siacs.conversations.ui.appearance.AppearanceChoicePreference
+                android:key="camera_app"
+                android:summary="@string/pref_camera_summary"
+                android:title="@string/pref_camera" />
         </PreferenceCategory>
 
         <PreferenceCategory

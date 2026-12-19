@@ -17,6 +17,7 @@ import eu.siacs.conversations.entities.Contact;
 import eu.siacs.conversations.entities.Conversation;
 import eu.siacs.conversations.entities.MucOptions;
 import eu.siacs.conversations.entities.MucOptions.User;
+import eu.siacs.conversations.entities.MucOccupantIgnore;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.ui.ConferenceDetailsActivity;
 import eu.siacs.conversations.ui.ConversationFragment;
@@ -66,6 +67,18 @@ public final class MucDetailsContextMenuHelper {
                         && (user.realJidMatchesAccount()
                                 || (user.getFullJid() != null
                                         && user.getFullJid().equals(self.getFullJid())));
+
+        final MenuItem ignoreOccupant = menu.findItem(R.id.muc_ignore_occupant);
+        if (ignoreOccupant != null) {
+            if (user != null && !targetIsSelf) {
+                final boolean ignored = conversation.isMucOccupantIgnored(user);
+                ignoreOccupant.setVisible(true);
+                ignoreOccupant.setTitle(
+                        ignored ? R.string.muc_unignore_occupant : R.string.muc_ignore_occupant);
+            } else {
+                ignoreOccupant.setVisible(false);
+            }
+        }
         if (user != null && (user.getRealJid() != null || targetIsSelf)) {
             final MenuItem showContactDetails = menu.findItem(R.id.action_contact_details);
             final MenuItem startConversation = menu.findItem(R.id.start_conversation);
@@ -424,6 +437,19 @@ public final class MucDetailsContextMenuHelper {
                     }
                 }
                 activity.privateMsgInMuc(conversation, user.getName());
+                return true;
+            case R.id.muc_ignore_occupant:
+                if (conversation.isMucOccupantIgnored(user)) {
+                    conversation.unignoreMucOccupant(MucOccupantIgnore.fromUser(user));
+                } else {
+                    conversation.ignoreMucOccupant(user);
+                }
+                if (activity instanceof ConversationsActivity) {
+                    final ConversationFragment fragment = ConversationFragment.get(activity);
+                    if (fragment != null) {
+                        fragment.refreshMucIgnore();
+                    }
+                }
                 return true;
             case R.id.invite:
                 activity.startMucInvitations(conversation, java.util.Collections.singleton(jid));

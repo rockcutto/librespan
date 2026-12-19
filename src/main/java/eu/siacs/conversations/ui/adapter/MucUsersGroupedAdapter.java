@@ -80,7 +80,10 @@ public final class MucUsersGroupedAdapter
         return selectedUser;
     }
 
-    public void submitUsers(final List<MucOptions.User> users, final String search) {
+    public void submitUsers(
+            final List<MucOptions.User> users,
+            final List<MucOptions.User> ignoredUsers,
+            final String search) {
         final String needle = search == null ? "" : search.toLowerCase(Locale.getDefault());
         final EnumMap<MucUserGrouping.Section, List<MucOptions.User>> groups =
                 new EnumMap<>(MucUserGrouping.Section.class);
@@ -93,6 +96,12 @@ public final class MucUsersGroupedAdapter
             }
             groups.get(MucUserGrouping.sectionFor(user.getAffiliation(), user.getRole()))
                     .add(user);
+        }
+        for (MucOptions.User user : ignoredUsers) {
+            if (!matches(user, needle)) {
+                continue;
+            }
+            groups.get(MucUserGrouping.Section.IGNORED).add(user);
         }
         final List<Row> rows = new ArrayList<>();
         for (MucUserGrouping.Section section : MucUserGrouping.Section.values()) {
@@ -162,6 +171,8 @@ public final class MucUsersGroupedAdapter
                 return R.string.muc_users_not_in_room;
             case BANNED:
                 return R.string.muc_users_banned;
+            case IGNORED:
+                return R.string.muc_ignored_occupants;
             default:
                 return R.string.muc_users_participants;
         }

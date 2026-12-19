@@ -24,6 +24,7 @@ public class AppSettings {
     public static final String SHOW_DYNAMIC_TAGS = "show_dynamic_tags";
     public static final String OMEMO = "omemo";
     public static final String CLEAN_TRACKING_PARAMS = "clean_tracking_params";
+    public static final String CAMERA_APP = "camera_app";
     public static final String ALLOW_SCREENSHOTS = "allow_screenshots";
     public static final String PREVENT_SCREENSHOTS = "prevent_screenshots";
     public static final String RINGTONE = "call_ringtone";
@@ -139,6 +140,14 @@ public class AppSettings {
                 PreferenceManager.getDefaultSharedPreferences(context);
         return sharedPreferences.getString(
                 OMEMO, context.getString(R.string.omemo_setting_default));
+    }
+
+    /** Returns the selected camera package, or {@code null} for the system camera. */
+    public String getCameraPackage() {
+        final SharedPreferences sharedPreferences =
+                PreferenceManager.getDefaultSharedPreferences(context);
+        final String value = sharedPreferences.getString(CAMERA_APP, "");
+        return value == null || value.isEmpty() ? null : value;
     }
 
     public boolean isSendCrashReports() {

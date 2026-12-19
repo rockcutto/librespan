@@ -106,6 +106,7 @@ import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.common.base.Optional;
 import com.google.common.collect.ImmutableList;
 import eu.siacs.conversations.AppSettings;
+import eu.siacs.conversations.ui.util.CameraAppDiscovery;
 import eu.siacs.conversations.Config;
 import eu.siacs.conversations.storage.secure.ScsTextDiagnosticsRuntime;
 import eu.siacs.conversations.Conversations;
@@ -127,6 +128,7 @@ import eu.siacs.conversations.entities.OwnEditOpening;
 import eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1;
 import eu.siacs.conversations.entities.MucOptions;
 import eu.siacs.conversations.entities.MucOptions.User;
+import eu.siacs.conversations.entities.MucOccupantIgnore;
 import eu.siacs.conversations.entities.Presence;
 import eu.siacs.conversations.entities.Reaction;
 import eu.siacs.conversations.entities.Transferable;
@@ -296,6 +298,8 @@ public class ConversationFragment extends XmppFragment
             ConversationFragment.class.getName() + ".scroll_position";
     public static final String STATE_PHOTO_URI =
             ConversationFragment.class.getName() + ".media_previews";
+    private static final String STATE_VIDEO_URI =
+            ConversationFragment.class.getName() + ".take_video_uri";
     public static final String STATE_MEDIA_PREVIEWS =
             ConversationFragment.class.getName() + ".take_photo_uri";
     private static final String STATE_LAST_MESSAGE_UUID = "state_last_message_uuid";
@@ -401,6 +405,7 @@ public class ConversationFragment extends XmppFragment
     private final PendingItem<ArrayList<Attachment>> pendingMediaPreviews = new PendingItem<>();
     private final PendingItem<Bundle> pendingExtras = new PendingItem<>();
     private final PendingItem<Uri> pendingTakePhotoUri = new PendingItem<>();
+    private final PendingItem<Uri> pendingTakeVideoUri = new PendingItem<>();
     private final PendingItem<Uri> pendingEditedImageUri = new PendingItem<>();
     private final PendingItem<Boolean> pendingEditedImageWasPreview = new PendingItem<>();
     private final PendingItem<Uri> pendingEditedVideoUri = new PendingItem<>();
@@ -1136,6 +1141,7 @@ public class ConversationFragment extends XmppFragment
         synchronized (messageList) {
             final VisualScrollAnchor preservedScrollAnchor = captureVisualScrollAnchor();
             loadedConversation.populateWithMessages(messageList);
+            removeIgnoredMucMessages(loadedConversation);
             if (UiPerformanceDiagnostics.isEnabled()) UiPerformanceDiagnostics.timelineSizes(messageList.size(), -1, -1);
             appendOutgoingMediaPreparingMessages();
             try {
@@ -3612,15 +3618,28 @@ public class ConversationFragment extends XmppFragment
                 }
                 break;
             case ATTACHMENT_CHOICE_RECORD_VIDEO:
-                final List<Attachment> recordedVideos =
-                        Attachment.extractAttachments(getActivity(), data, Attachment.Type.FILE);
-                if (recordedVideos.size() == 1
-                        && recordedVideos.get(0).getMime() != null
-                        && recordedVideos.get(0).getMime().startsWith("video/")
-                        && !skipVideoEditor()) {
-                    editVideo(recordedVideos.get(0).getUri());
+                final Uri recordedVideoUri = pendingTakeVideoUri.pop();
+                final boolean stagingHasVideo =
+                        recordedVideoUri != null
+                                && FileBackend.getFileSize(getActivity(), recordedVideoUri) > 0;
+                if (!stagingHasVideo) {
+                    // Some cameras ignore EXTRA_OUTPUT and hand the video back in the result.
+                    final List<Attachment> recordedVideos =
+                            Attachment.extractAttachments(getActivity(), data, Attachment.Type.FILE);
+                    if (recordedVideos.size() == 1
+                            && recordedVideos.get(0).getMime() != null
+                            && recordedVideos.get(0).getMime().startsWith("video/")
+                            && !skipVideoEditor()) {
+                        editVideo(recordedVideos.get(0).getUri());
+                    } else {
+                        mediaPreviewAdapter.addMediaPreviews(recordedVideos);
+                        toggleInputMethod();
+                    }
+                } else if (!skipVideoEditor()) {
+                    editVideo(recordedVideoUri);
                 } else {
-                    mediaPreviewAdapter.addMediaPreviews(recordedVideos);
+                    mediaPreviewAdapter.addMediaPreviews(
+                            Attachment.of(getActivity(), recordedVideoUri, Attachment.Type.FILE));
                     toggleInputMethod();
                 }
                 break;
@@ -3976,6 +3995,15 @@ public class ConversationFragment extends XmppFragment
                     Log.d(
                             Config.LOGTAG,
                             "retired pending photo staging after negative activity result");
+                }
+                break;
+            case ATTACHMENT_CHOICE_RECORD_VIDEO:
+                final Uri canceledVideoUri = pendingTakeVideoUri.pop();
+                if (canceledVideoUri != null) {
+                    retireControlledVideoStaging(canceledVideoUri);
+                    Log.d(
+                            Config.LOGTAG,
+                            "retired pending video staging after negative activity result");
                 }
                 break;
             case ATTACHMENT_CHOICE_EDIT_PHOTO:
@@ -5505,6 +5533,20 @@ public class ConversationFragment extends XmppFragment
                                 && MucDetailsContextMenuHelper.configureMessageModerationMenu(
                                         activity, manageMucParticipant.getSubMenu(), c, target));
             }
+            final MenuItem ignoreMucOccupant = menu.findItem(R.id.muc_ignore_occupant);
+            if (conversational instanceof Conversation c
+                    && c.getMode() == Conversational.MODE_MULTI
+                    && m.getStatus() == Message.STATUS_RECEIVED
+                    && ignoreMucOccupant != null) {
+                final User target = resolveMucUserForMessage(m);
+                final boolean ignored = c.isMucOccupantIgnored(target);
+                ignoreMucOccupant.setVisible(
+                        target != null
+                                && target.getFullJid() != null
+                                && !c.getMucOptions().isSelf(target.getFullJid()));
+                ignoreMucOccupant.setTitle(
+                        ignored ? R.string.muc_unignore_occupant : R.string.muc_ignore_occupant);
+            }
             if (!m.isFileOrImage()
                     && !encrypted
                     && !m.isGeoUri()
@@ -5625,7 +5667,24 @@ public class ConversationFragment extends XmppFragment
             return null;
         }
 
-        return mucConversation.getMucOptions().resolveUser(message);
+        final User resolved = mucConversation.getMucOptions().resolveUser(message);
+        if (resolved != null) {
+            return resolved;
+        }
+        // Fall back to the message's own identity so archived messages from users who have left
+        // the room can still be ignored.
+        final Jid fullJid = message.getCounterpart();
+        if (fullJid == null) {
+            return null;
+        }
+        final User user = new User(mucConversation.getMucOptions(), fullJid);
+        if (message.getTrueCounterpart() != null) {
+            user.setRealJid(message.getTrueCounterpart());
+        }
+        if (message.getOccupantId() != null) {
+            user.setOccupantId(message.getOccupantId());
+        }
+        return user;
     }
 
     private void forwardToSavedMessages(final Message message) {
@@ -5836,6 +5895,9 @@ public class ConversationFragment extends XmppFragment
                                                     }
                                                 }))
                         .show();
+                return true;
+            case R.id.muc_ignore_occupant:
+                toggleMucOccupantIgnore(selectedMessage);
                 return true;
             case R.id.delete_locally:
                 deleteLocally(selectedMessage);
@@ -7111,6 +7173,21 @@ public class ConversationFragment extends XmppFragment
         activity.invalidateOptionsMenu();
     }
 
+    private void applyCameraPackage(final Intent intent, final boolean video) {
+        final Context context = getActivity();
+        if (context == null) {
+            return;
+        }
+        final String packageName = new AppSettings(context).getCameraPackage();
+        if (packageName == null || !CameraAppDiscovery.isAvailable(context, packageName)) {
+            return; // fall back to the system camera
+        }
+        if (video && !CameraAppDiscovery.resolvesVideo(context, packageName)) {
+            return; // selected app cannot record video
+        }
+        intent.setPackage(packageName);
+    }
+
     protected void invokeAttachFileIntent(final int attachmentChoice) {
         Intent intent = new Intent();
         boolean chooser = false;
@@ -7122,7 +7199,14 @@ public class ConversationFragment extends XmppFragment
                 chooser = true;
                 break;
             case ATTACHMENT_CHOICE_RECORD_VIDEO:
+                final Uri videoUri =
+                        activity.xmppConnectionService.getFileBackend().getTakeVideoUri();
+                pendingTakeVideoUri.push(videoUri);
+                intent.putExtra(MediaStore.EXTRA_OUTPUT, videoUri);
+                intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 intent.setAction(MediaStore.ACTION_VIDEO_CAPTURE);
+                applyCameraPackage(intent, true);
                 break;
             case ATTACHMENT_CHOICE_TAKE_PHOTO:
                 final Uri uri = activity.xmppConnectionService.getFileBackend().getTakePhotoUri();
@@ -7131,6 +7215,7 @@ public class ConversationFragment extends XmppFragment
                 intent.addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
                 intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
                 intent.setAction(MediaStore.ACTION_IMAGE_CAPTURE);
+                applyCameraPackage(intent, false);
                 break;
             case ATTACHMENT_CHOICE_CHOOSE_FILE:
                 chooser = true;
@@ -7786,6 +7871,10 @@ public class ConversationFragment extends XmppFragment
             if (uri != null) {
                 outState.putString(STATE_PHOTO_URI, uri.toString());
             }
+            final Uri videoUri = pendingTakeVideoUri.peek();
+            if (videoUri != null) {
+                outState.putString(STATE_VIDEO_URI, videoUri.toString());
+            }
             final ScrollState scrollState = getScrollPosition();
             if (scrollState != null) {
                 outState.putParcelable(STATE_SCROLL_POSITION, scrollState);
@@ -7831,6 +7920,10 @@ public class ConversationFragment extends XmppFragment
             String takePhotoUri = savedInstanceState.getString(STATE_PHOTO_URI);
             if (takePhotoUri != null) {
                 pendingTakePhotoUri.push(Uri.parse(takePhotoUri));
+            }
+            String takeVideoUri = savedInstanceState.getString(STATE_VIDEO_URI);
+            if (takeVideoUri != null) {
+                pendingTakeVideoUri.push(Uri.parse(takeVideoUri));
             }
             pendingScrollState.push(savedInstanceState.getParcelable(STATE_SCROLL_POSITION));
         }
@@ -9118,6 +9211,36 @@ public class ConversationFragment extends XmppFragment
         return false;
     }
 
+    private void removeIgnoredMucMessages(final Conversation room) {
+        if (room == null || room.getMode() != Conversation.MODE_MULTI || room.getIgnoredMucOccupants().isEmpty()) {
+            return;
+        }
+        synchronized (messageList) {
+            messageList.removeIf(message -> room.isMucOccupantIgnored(message));
+        }
+    }
+
+    private void toggleMucOccupantIgnore(final Message message) {
+        if (message == null || !(message.getConversation() instanceof Conversation room)
+                || room.getMode() != Conversation.MODE_MULTI) {
+            return;
+        }
+        final MucOptions.User target = resolveMucUserForMessage(message);
+        if (target == null) {
+            return;
+        }
+        if (room.isMucOccupantIgnored(target)) {
+            room.unignoreMucOccupant(MucOccupantIgnore.fromUser(target));
+        } else {
+            room.ignoreMucOccupant(target);
+        }
+        refresh(false);
+    }
+
+    public void refreshMucIgnore() {
+        refresh(false);
+    }
+
     private void refresh(boolean notifyConversationRead) {
         final long __uiPerf = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_REFRESH_BODY);
         final long listWait=UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.FRAGMENT_LIST_WAIT);
@@ -9253,6 +9376,7 @@ public class ConversationFragment extends XmppFragment
                 try {
                 if (fullRebuild) {
                     conversation.populateWithMessages(this.messageList);
+                    removeIgnoredMucMessages(conversation);
             if (UiPerformanceDiagnostics.isEnabled()) UiPerformanceDiagnostics.timelineSizes(messageList.size(), -1, -1);
                     appendOutgoingMediaPreparingMessages();
                     coalesceIncomingMediaPresentation();
@@ -10395,6 +10519,9 @@ public class ConversationFragment extends XmppFragment
             if (pendingTakePhotoUri.clear()) {
                 Log.e(Config.LOGTAG, "cleared pending photo uri");
             }
+            if (pendingTakeVideoUri.clear()) {
+                Log.e(Config.LOGTAG, "cleared pending video uri");
+            }
         }
         if (pendingScrollState.clear()) {
             Log.e(Config.LOGTAG, "cleared scroll state");
@@ -10432,7 +10559,7 @@ public class ConversationFragment extends XmppFragment
                 if (cp == null || cp.isBareJid()) {
                     return;
                 }
-                final User user = conversation.getMucOptions().resolveUser(message);
+                final User user = resolveMucUserForMessage(message);
                 popupMenu.inflate(R.menu.muc_details_context);
                 final Menu menu = popupMenu.getMenu();
                 MucDetailsContextMenuHelper.configureMucDetailsContextMenu(

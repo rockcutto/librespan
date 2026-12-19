@@ -11,6 +11,8 @@ import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
 import android.content.SharedPreferences;
 import android.content.SharedPreferences.OnSharedPreferenceChangeListener;
 import android.content.pm.PackageManager;
@@ -107,6 +109,8 @@ import eu.siacs.conversations.ui.activity.result.PickRingtone;
 import eu.siacs.conversations.ui.appearance.AppearanceApplier;
 import eu.siacs.conversations.ui.navigation.ProfileNavigation;
 import eu.siacs.conversations.ui.appearance.AppearanceChoicePreference;
+import eu.siacs.conversations.ui.util.CameraAppDiscovery;
+import com.google.android.material.color.MaterialColors;
 import eu.siacs.conversations.ui.appearance.AppearanceController;
 import eu.siacs.conversations.ui.appearance.AppearancePreviewPreference;
 import eu.siacs.conversations.ui.appearance.MessageTextSizePreference;
@@ -764,6 +768,20 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
                     });
         }
 
+        final Preference cameraPreference =
+                mSettingsFragment.findPreference(AppSettings.CAMERA_APP);
+        if (cameraPreference instanceof AppearanceChoicePreference) {
+            final AppearanceChoicePreference camera =
+                    (AppearanceChoicePreference) cameraPreference;
+            camera.setPersistent(false);
+            updateCameraChoice(camera, preferences);
+            camera.setOnPreferenceClickListener(
+                    preference -> {
+                        showCameraDialog(camera, preferences);
+                        return true;
+                    });
+        }
+
         final Preference autoDownloadPreference =
                 mSettingsFragment.findPreference("auto_accept_file_size");
         if (autoDownloadPreference instanceof AppearanceChoicePreference) {
@@ -958,6 +976,117 @@ public class SettingsActivity extends XmppActivity implements OnSharedPreference
                 entries,
                 values,
                 selected);
+    }
+
+    private void updateCameraChoice(
+            final AppearanceChoicePreference preference,
+            final SharedPreferences preferences) {
+        final String packageName =
+                getStringPreference(preferences, AppSettings.CAMERA_APP, "");
+        if (packageName == null || packageName.isEmpty()) {
+            preference.setValueLabel(R.string.pref_camera_system);
+        } else {
+            preference.setValueLabel(resolveCameraLabel(packageName));
+        }
+    }
+
+    private CharSequence resolveCameraLabel(final String packageName) {
+        for (final CameraAppDiscovery.CameraApp app : CameraAppDiscovery.list(this)) {
+            if (app.packageName.equals(packageName)) {
+                return app.label;
+            }
+        }
+        return packageName;
+    }
+
+    private Drawable systemCameraIcon(final View themeView) {
+        final float density = getResources().getDisplayMetrics().density;
+        final int size = Math.round(40 * density);
+        final int radius = Math.round(10 * density);
+        final int inset = Math.round(8 * density); // (40 - 24) / 2 → 24dp glyph
+
+        final GradientDrawable background = new GradientDrawable();
+        background.setShape(GradientDrawable.RECTANGLE);
+        background.setCornerRadius(radius);
+        background.setColor(
+                MaterialColors.getColor(
+                        themeView, com.google.android.material.R.attr.colorPrimaryContainer));
+
+        final Drawable glyph = ContextCompat.getDrawable(this, R.drawable.ic_camera_alt_24dp);
+        glyph.setTint(
+                MaterialColors.getColor(
+                        themeView, com.google.android.material.R.attr.colorOnPrimaryContainer));
+
+        final LayerDrawable layer = new LayerDrawable(new Drawable[] {background, glyph});
+        layer.setBounds(0, 0, size, size);
+        layer.setLayerGravity(1, Gravity.CENTER);
+        layer.setLayerInset(1, inset, inset, inset, inset);
+        return layer;
+    }
+
+    private void showCameraDialog(
+            final AppearanceChoicePreference preference,
+            final SharedPreferences preferences) {
+        final List<CameraAppDiscovery.CameraApp> apps = CameraAppDiscovery.list(this);
+        final int count = apps.size() + 1;
+        final String[] values = new String[count];
+        final CharSequence[] labels = new CharSequence[count];
+        values[0] = "";
+        labels[0] = getText(R.string.pref_camera_system);
+        for (int i = 0; i < apps.size(); i++) {
+            values[i + 1] = apps.get(i).packageName;
+            labels[i + 1] = apps.get(i).label;
+        }
+
+        final PackageManager pm = getPackageManager();
+        final Drawable systemIcon = systemCameraIcon(getWindow().getDecorView());
+        final Drawable[] icons = new Drawable[count];
+        icons[0] = systemIcon;
+        for (int i = 0; i < apps.size(); i++) {
+            try {
+                icons[i + 1] = pm.getApplicationIcon(apps.get(i).packageName);
+            } catch (final PackageManager.NameNotFoundException e) {
+                icons[i + 1] = systemIcon;
+            }
+        }
+
+        final String current = getStringPreference(preferences, AppSettings.CAMERA_APP, "");
+        int selected = 0;
+        for (int i = 0; i < count; i++) {
+            if (Objects.equals(values[i], current)) {
+                selected = i;
+                break;
+            }
+        }
+
+        final ArrayAdapter<CharSequence> adapter =
+                new ArrayAdapter<CharSequence>(
+                        this,
+                        R.layout.item_camera_choice,
+                        R.id.camera_label,
+                        labels) {
+                    @Override
+                    public @NonNull View getView(
+                            final int position, final View convertView, final @NonNull ViewGroup parent) {
+                        final View view = super.getView(position, convertView, parent);
+                        final ImageView icon = view.findViewById(R.id.camera_icon);
+                        icon.setImageDrawable(icons[position]);
+                        return view;
+                    }
+                };
+        new MaterialAlertDialogBuilder(this)
+                .setTitle(preference.getTitle())
+                .setSingleChoiceItems(
+                        adapter,
+                        selected,
+                        (dialog, which) -> {
+                            preferences.edit()
+                                    .putString(AppSettings.CAMERA_APP, values[which])
+                                    .apply();
+                            preference.setValueLabel(labels[which]);
+                            dialog.dismiss();
+                        })
+                .show();
     }
 
     private void showDataChoiceDialog(

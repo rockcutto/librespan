@@ -17,10 +17,12 @@ import androidx.appcompat.widget.PopupMenu;
 import androidx.databinding.DataBindingUtil;
 
 import java.util.ArrayList;
+import java.util.List;
 
 import eu.siacs.conversations.R;
 import eu.siacs.conversations.databinding.ActivityMucUsersBinding;
 import eu.siacs.conversations.entities.Conversation;
+import eu.siacs.conversations.entities.MucOccupantIgnore;
 import eu.siacs.conversations.entities.MucOptions;
 import eu.siacs.conversations.services.XmppConnectionService;
 import eu.siacs.conversations.ui.adapter.MucUsersGroupedAdapter;
@@ -37,6 +39,7 @@ public class MucUsersActivity extends XmppActivity implements XmppConnectionServ
     private EditText mSearchEditText;
 
     private ArrayList<MucOptions.User> allUsers = new ArrayList<>();
+    private ArrayList<MucOptions.User> ignoredUsers = new ArrayList<>();
 
     @Override
     protected void refreshUiReal() {
@@ -67,17 +70,56 @@ public class MucUsersActivity extends XmppActivity implements XmppConnectionServ
                     && (self.getAffiliation().ranks(MucOptions.Affiliation.ADMIN)
                             || self.getRole().ranks(MucOptions.Role.MODERATOR));
             binding.mucAdminUsersHint.setVisibility(canManage ? View.VISIBLE : View.GONE);
-            allUsers = mucOptions.getUsers();
+            final ArrayList<MucOptions.User> occupants = mucOptions.getUsers();
             if (mucOptions.online()) {
                 // The local occupant does not appear in getUsers(), but belongs in the list.
-                allUsers.add(mucOptions.getSelf());
+                occupants.add(mucOptions.getSelf());
+            }
+            allUsers = new ArrayList<>();
+            ignoredUsers = new ArrayList<>();
+            final List<MucOccupantIgnore> ignored = mConversation.getIgnoredMucOccupants();
+            for (final MucOptions.User user : occupants) {
+                if (isIgnored(user, ignored)) {
+                    ignoredUsers.add(user);
+                } else {
+                    allUsers.add(user);
+                }
+            }
+            // Ignored participants who have left the room are no longer in the occupant list.
+            for (final MucOccupantIgnore ignore : ignored) {
+                if (!matchesAny(ignoredUsers, ignore)) {
+                    final MucOptions.User reconstructed = ignore.toUser(mucOptions);
+                    if (reconstructed != null) {
+                        ignoredUsers.add(reconstructed);
+                    }
+                }
             }
             submitFilteredList(mSearchEditText != null ? mSearchEditText.getText().toString() : null);
         }
     }
 
+    private static boolean isIgnored(
+            final MucOptions.User user, final List<MucOccupantIgnore> ignored) {
+        for (final MucOccupantIgnore ignore : ignored) {
+            if (ignore.matches(user)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchesAny(
+            final List<MucOptions.User> users, final MucOccupantIgnore ignore) {
+        for (final MucOptions.User user : users) {
+            if (ignore.matches(user)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private void submitFilteredList(final String search) {
-        userAdapter.submitUsers(allUsers, search);
+        userAdapter.submitUsers(allUsers, ignoredUsers, search);
     }
 
     @Override
