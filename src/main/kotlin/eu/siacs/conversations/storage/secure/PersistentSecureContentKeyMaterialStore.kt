@@ -158,7 +158,7 @@ class PersistentSecureContentKeyMaterialStore internal constructor(
                 !hierarchyTransitionBlocksWrites() &&
                     !preferences.contains(stateKey(recordKey)) &&
                     scsAccountSnapshot(context.accountUuid) == account.snapshot &&
-                    writeRecord(recordKey, STATE_CANDIDATE, protectedEnvelope)
+                    writeRecordBestEffort(recordKey, STATE_CANDIDATE, protectedEnvelope)
             }
             if (!written) {
                 return SecureContentKeyMaterialResult.Failure(
@@ -1410,6 +1410,26 @@ class PersistentSecureContentKeyMaterialStore internal constructor(
             .putString(payloadKey(recordKey), Base64.encodeToString(payload, Base64.NO_WRAP))
             .commit()
 
+    /**
+     * Best-effort persistence of a content keyset candidate. The candidate is recovered from the
+     * incomplete metadata marker or the recovery journal if the process dies before [activate]
+     * durably flushes the accumulated state, so a synchronous fsync is not required here.
+     */
+    private fun writeRecordBestEffort(
+        recordKey: String,
+        state: String,
+        payload: ByteArray,
+    ): Boolean =
+        try {
+            preferences.edit()
+                .putString(stateKey(recordKey), state)
+                .putString(payloadKey(recordKey), Base64.encodeToString(payload, Base64.NO_WRAP))
+                .apply()
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
+
     private fun readPayload(recordKey: String): ByteArray? =
         try {
             preferences.getString(payloadKey(recordKey), null)?.let {
@@ -1474,7 +1494,9 @@ class PersistentSecureContentKeyMaterialStore internal constructor(
                     SecureContentKeyMaterialFailure.RECOVERY_IN_DOUBT,
                 )
             }
-            if (!preferences.edit().putString(stateKey(recordKey), STATE_READY_TO_COMMIT).commit()) {
+            try {
+                preferences.edit().putString(stateKey(recordKey), STATE_READY_TO_COMMIT).apply()
+            } catch (_: RuntimeException) {
                 state = SecureContentKeyMaterialState.FAILED
                 return SecureContentKeyMaterialResult.Failure(
                     SecureContentKeyMaterialFailure.PREPARATION_FAILED,
@@ -1488,10 +1510,15 @@ class PersistentSecureContentKeyMaterialStore internal constructor(
             if (state == SecureContentKeyMaterialState.CANDIDATE ||
                 state == SecureContentKeyMaterialState.READY_TO_COMMIT
             ) {
-                preferences.edit()
-                    .putString(stateKey(recordKey), STATE_ABORTED)
-                    .remove(payloadKey(recordKey))
-                    .commit()
+                try {
+                    preferences.edit()
+                        .putString(stateKey(recordKey), STATE_ABORTED)
+                        .remove(payloadKey(recordKey))
+                        .apply()
+                } catch (_: RuntimeException) {
+                    // An aborted candidate is recovered from the incomplete marker; the in-memory
+                    // state still moves to ABORTED so this session cannot be reused.
+                }
                 state = SecureContentKeyMaterialState.ABORTED
             }
         }

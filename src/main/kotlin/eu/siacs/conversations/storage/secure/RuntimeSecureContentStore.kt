@@ -386,7 +386,6 @@ class RuntimeSecureContentStore private constructor(
             check(metadataStore.deleteMetadata(accountUuid, contentId)) {
                 "Unable to retire secure content metadata"
             }
-            recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.METADATA_RETIRED)
             check(recoveryStore.remove(recovery)) { "Unable to retire secure content recovery record" }
         }
     }
@@ -813,7 +812,6 @@ class RuntimeSecureContentStore private constructor(
                     )) {
                         "Unable to publish secure content metadata"
                     }
-                    recovery = recoveryStore.advance(recovery, SecureContentRecoveryPhase.METADATA_COMMITTED)
                     check(recoveryStore.remove(recovery)) { "Unable to retire secure content recovery record" }
                     state = SecureContentState.COMMITTED
                     metadataStore.find(handle.accountUuid, handle.contentId)

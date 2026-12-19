@@ -84,6 +84,28 @@ internal class AccountProtectedSecureContentMetadataStore(
         }
     }
 
+    /**
+     * Best-effort publication for recoverable intermediate states (ALLOCATED, WRITING,
+     * READY_TO_COMMIT, FAILED, ABORTED). [SharedPreferences.Editor.apply] updates the in-memory
+     * image immediately and defers the disk write; the later durable COMMITTED [commit] flushes the
+     * accumulated state in a single write. An interrupted best-effort write is recovered from the
+     * recovery journal or the incomplete marker, so no rollback is performed here and the caller is
+     * not blocked on a synchronous fsync.
+     */
+    private fun applyBestEffort(
+        editor: SharedPreferences.Editor,
+        publish: () -> Unit,
+    ): Boolean =
+        try {
+            synchronized(this) {
+                editor.apply()
+                publish()
+            }
+            true
+        } catch (_: RuntimeException) {
+            false
+        }
+
     private inline fun commit(
         editor: SharedPreferences.Editor,
         keys: Collection<String>,
@@ -216,11 +238,21 @@ internal class AccountProtectedSecureContentMetadataStore(
             check(record.messageUuid?.let {
                 updateRelationEditor(editor, record.accountUuid, it, record.contentId, add = true)
             } != false) { "Secure media relation index is unreadable" }
-            check(commit(editor, changedKeys(record.accountUuid, record.contentId, record.messageUuid)) {
+            val publish = {
                 authenticatedCache.put(record)
                 notePublication(record)
                 messageRelationIndex.add(record)
-            }) { "Unable to persist secure content metadata" }
+            }
+            // An initial-text reservation starts directly in WRITING and must be durable before the
+            // SQL publication journal is written. A media allocation (ALLOCATED) is recovered from
+            // its incomplete marker and may be published best-effort.
+            if (record.metadata.state == SecureContentState.WRITING) {
+                check(commit(editor, changedKeys(record.accountUuid, record.contentId, record.messageUuid)) {
+                    publish()
+                }) { "Unable to persist secure content metadata" }
+            } else {
+                check(applyBestEffort(editor, publish)) { "Unable to persist secure content metadata" }
+            }
             record
         }
     }
@@ -400,11 +432,19 @@ internal class AccountProtectedSecureContentMetadataStore(
     override fun findByAccount(accountUuid: String): List<SecureContentMetadataRecord> =
         withFullSnapshot { authenticatedCache.findByAccount(accountUuid) }
 
+    // updateState only transitions into WRITING (the no-journal recovery anchor), COMMITTED (the
+    // publication barrier) or terminal FAILED/ABORTED tombstones. Each must stay durable so a crash
+    // never leaves the object in an ambiguous, non-recoverable state. The recoverable
+    // READY_TO_COMMIT intermediate is the only best-effort transition and is set by prepareCommit.
     override fun updateState(
         accountUuid: String,
         contentId: String,
         state: SecureContentState,
-    ): Boolean = update(accountUuid, contentId) { current ->
+    ): Boolean = update(
+        accountUuid,
+        contentId,
+        durable = true,
+    ) { current ->
         current.copy(metadata = current.metadata.copy(state = state), updatedAt = System.currentTimeMillis())
     }
 
@@ -429,6 +469,7 @@ internal class AccountProtectedSecureContentMetadataStore(
     private fun update(
         accountUuid: String,
         contentId: String,
+        durable: Boolean = false,
         transform: (SecureContentMetadataRecord) -> SecureContentMetadataRecord,
     ): Boolean {
         val key = recordKey(accountUuid, contentId)
@@ -439,9 +480,14 @@ internal class AccountProtectedSecureContentMetadataStore(
             val editor = editorFor(updated)
             metadataWriter.withLock {
                 if (before != snapshot(key)) return false
-                commit(editor, changedKeys(accountUuid, contentId)) {
+                val publish = {
                     authenticatedCache.put(updated)
                     notePublication(updated)
+                }
+                if (durable) {
+                    commit(editor, changedKeys(accountUuid, contentId), publish)
+                } else {
+                    applyBestEffort(editor, publish)
                 }
             }
         } catch (_: Exception) {

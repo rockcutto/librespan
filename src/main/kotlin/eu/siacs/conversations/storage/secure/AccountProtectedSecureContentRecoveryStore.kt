@@ -60,7 +60,7 @@ internal class AccountProtectedSecureContentRecoveryStore(
         phase: SecureContentRecoveryPhase,
     ): SecureContentRecoveryRecord {
         val next = record.copy(phase = phase, updatedAt = System.currentTimeMillis())
-        check(write(next, allowCreate = false)) { "Unable to persist secure content recovery phase" }
+        check(writeBestEffort(next)) { "Unable to persist secure content recovery phase" }
         return next
     }
 
@@ -163,6 +163,32 @@ internal class AccountProtectedSecureContentRecoveryStore(
             val key = recordKey(accountUuid, record.transactionId)
             if (preferences.contains(key) == allowCreate) return false
             preferences.edit().putString(key, value).commit()
+        }
+    } catch (_: Exception) { false }
+    }
+
+    /**
+     * Best-effort phase advancement. Recovery decides the outcome from the durable anchor record
+     * created by [create] plus the actual metadata/key/blob state, not from the journal phase, so an
+     * intermediate phase does not need its own synchronous fsync. The final [remove] flushes the
+     * accumulated state in a single write.
+     */
+    private fun writeBestEffort(record: SecureContentRecoveryRecord): Boolean {
+        return try {
+        val accountUuid = record.context.accountUuid
+        val aead = keyMaterialStore.metadataAeadForRead(accountUuid) ?: return false
+        val protected = aead.encrypt(encode(record).toString().toByteArray(StandardCharsets.UTF_8),
+            SecureContentAssociatedData.forRecovery(accountUuid, record.transactionId))
+        val outer = JSONObject()
+            .put("account", accountUuid)
+            .put("transaction", record.transactionId)
+            .put("payload", Base64.encodeToString(protected, Base64.NO_WRAP))
+        val value = Base64.encodeToString(outer.toString().toByteArray(StandardCharsets.ISO_8859_1), Base64.NO_WRAP)
+        synchronized(this) {
+            val key = recordKey(accountUuid, record.transactionId)
+            if (!preferences.contains(key)) return false
+            preferences.edit().putString(key, value).apply()
+            true
         }
     } catch (_: Exception) { false }
     }

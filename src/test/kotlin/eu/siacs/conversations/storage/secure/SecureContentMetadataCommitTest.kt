@@ -19,12 +19,43 @@ import org.robolectric.annotation.Config
 class SecureContentMetadataCommitTest {
     @Test
     fun readersSeeOnlyCommittedMetadataWhileWriterWaits() {
-        exerciseCommit(writeSucceeds = true)
+        exerciseCommit(writeSucceeds = true, initialState = SecureContentState.WRITING)
     }
 
     @Test
     fun failedInitialCommitRestoresBothRecordAndRelation() {
-        exerciseCommit(writeSucceeds = false)
+        exerciseCommit(writeSucceeds = false, initialState = SecureContentState.WRITING)
+    }
+
+    @Test
+    fun bestEffortAllocationPublishesImmediatelyWithoutSynchronousCommit() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val backing = ctx.getSharedPreferences("metadata-best-effort", Context.MODE_PRIVATE)
+        val commitCalls = java.util.concurrent.atomic.AtomicInteger()
+        val counting = object : SharedPreferences by backing {
+            override fun edit(): SharedPreferences.Editor {
+                val delegate = backing.edit()
+                return object : SharedPreferences.Editor by delegate {
+                    override fun commit(): Boolean {
+                        commitCalls.incrementAndGet()
+                        return delegate.commit()
+                    }
+                }
+            }
+        }
+        val aead = object : Aead {
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray) = plaintext.copyOf()
+            override fun decrypt(ciphertext: ByteArray, associatedData: ByteArray) = ciphertext.copyOf()
+        }
+        val store = AccountProtectedSecureContentMetadataStore(counting, { aead }, { aead })
+        val metadata = SecureContentMetadata(
+            accountUuid = "account", messageUuid = "message", contentId = "content",
+        )
+        store.create(metadata, null)
+        // ALLOCATED is published best-effort: visible immediately, without a synchronous commit.
+        assertNotNull(store.find("account", "content"))
+        assertEquals(listOf("content"), store.findByMessageUuid("account", "message").map { it.contentId })
+        assertEquals(0, commitCalls.get())
     }
 
     @Test
@@ -72,6 +103,7 @@ class SecureContentMetadataCommitTest {
             accountUuid = "account",
             messageUuid = "message",
             contentId = "content",
+            state = SecureContentState.WRITING,
         )
 
         assertFalse(runCatching { store.create(metadata, null) }.isSuccess)
@@ -125,7 +157,7 @@ class SecureContentMetadataCommitTest {
 
     private fun exerciseCommit(
         writeSucceeds: Boolean,
-        initialState: SecureContentState = SecureContentState.ALLOCATED,
+        initialState: SecureContentState = SecureContentState.WRITING,
     ) {
         val ctx = RuntimeEnvironment.getApplication()
         val backing = ctx.getSharedPreferences("metadata-commit-$initialState-$writeSucceeds", Context.MODE_PRIVATE)
