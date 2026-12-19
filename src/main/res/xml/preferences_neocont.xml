@@ -341,6 +341,13 @@
                 android:summary="@string/neocont_stranger_invites_summary"
                 android:title="@string/neocont_stranger_invites"
                 android:widgetLayout="@layout/preference_app_switch" />
+            <SwitchPreference
+                android:defaultValue="@bool/clean_tracking_params"
+                android:key="clean_tracking_params"
+                android:layout="@layout/preference_setting_row"
+                android:summary="@string/pref_clean_tracking_params_summary"
+                android:title="@string/pref_clean_tracking_params"
+                android:widgetLayout="@layout/preference_app_switch" />
         </PreferenceCategory>
 
         <PreferenceCategory
