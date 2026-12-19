@@ -99,6 +99,16 @@
                             android:src="@drawable/ic_done_all_24dp"
                             android:visibility="gone"
                             app:tint="?colorPrimary" />
+
+                        <eu.siacs.conversations.ui.widget.UnreadCountCustomView
+                            android:id="@+id/unread_count"
+                            android:layout_width="20dp"
+                            android:layout_height="20dp"
+                            android:layout_gravity="end"
+                            android:layout_marginTop="2dp"
+                            android:visibility="gone"
+                            app:backgroundColor="?colorPrimaryContainer"
+                            app:textColor="?colorOnPrimaryContainer" />
                     </LinearLayout>
 
                     <androidx.constraintlayout.widget.ConstraintLayout
@@ -181,23 +191,13 @@
                             android:textAppearance="@style/TextAppearance.App.Conversation.Preview"
                             android:textColor="?colorOnSurfaceVariant" />
 
-                        <eu.siacs.conversations.ui.widget.UnreadCountCustomView
-                            android:id="@+id/unread_count"
-                            android:layout_width="20dp"
-                            android:layout_height="20dp"
-                            android:layout_alignParentEnd="true"
-                            android:layout_centerVertical="true"
-                            android:visibility="gone"
-                            app:backgroundColor="?colorPrimaryContainer"
-                            app:textColor="?colorOnPrimaryContainer" />
-
                         <ImageView
                             android:id="@+id/notification_status"
                             android:layout_width="18dp"
                             android:layout_height="18dp"
+                            android:layout_alignParentEnd="true"
                             android:layout_centerVertical="true"
                             android:layout_marginEnd="6dp"
-                            android:layout_toStartOf="@id/unread_count"
                             android:src="@drawable/ic_notifications_24dp"
                             android:visibility="gone"
                             app:tint="?colorOnSurfaceVariant" />
