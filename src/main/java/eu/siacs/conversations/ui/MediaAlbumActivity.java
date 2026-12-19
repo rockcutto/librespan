@@ -21,7 +21,9 @@ import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.app.Activity;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowManager;
@@ -35,6 +37,7 @@ import android.widget.Toast;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.core.app.ActivityOptionsCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -89,6 +92,7 @@ public class MediaAlbumActivity extends XmppActivity {
     private static final String EXTRA_CONVERSATION = "conversation";
     private static final String EXTRA_MESSAGES = "messages";
     private static final String EXTRA_INITIAL_POSITION = "initial_position";
+    public static final String SHARED_ELEMENT_PHOTO = "media_photo";
 
     private final ArrayList<Message> messages = new ArrayList<>();
     private MediaPageAdapter pageAdapter;
@@ -212,6 +216,14 @@ public class MediaAlbumActivity extends XmppActivity {
 
     public static void launch(
             final Context context, final List<Message> album, final int initialPosition) {
+        launch(context, album, initialPosition, null);
+    }
+
+    public static void launch(
+            final Context context,
+            final List<Message> album,
+            final int initialPosition,
+            @Nullable final View thumbnail) {
         if (album == null || album.isEmpty() || album.get(0).getConversation() == null) {
             return;
         }
@@ -223,12 +235,21 @@ public class MediaAlbumActivity extends XmppActivity {
         intent.putExtra(EXTRA_CONVERSATION, album.get(0).getConversation().getUuid());
         intent.putStringArrayListExtra(EXTRA_MESSAGES, messageUuids);
         intent.putExtra(EXTRA_INITIAL_POSITION, initialPosition);
-        context.startActivity(intent);
+        if (thumbnail != null && context instanceof Activity) {
+            context.startActivity(
+                    intent,
+                    ActivityOptionsCompat.makeSceneTransitionAnimation(
+                                    (Activity) context, thumbnail, SHARED_ELEMENT_PHOTO)
+                            .toBundle());
+        } else {
+            context.startActivity(intent);
+        }
     }
 
     @Override
     protected void onCreate(@Nullable final Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        postponeEnterTransition();
 
         configureViewerEdgeToEdge();
 
@@ -277,7 +298,7 @@ public class MediaAlbumActivity extends XmppActivity {
         chrome.addView(bottomScrim, bottomScrimParams);
 
         backButton = createViewerIconButton(R.drawable.ic_arrow_back_24dp, R.string.back);
-        backButton.setOnClickListener(view -> finish());
+        backButton.setOnClickListener(view -> finishAfterTransition());
         final FrameLayout.LayoutParams backParams =
                 new FrameLayout.LayoutParams(dp(48), dp(48));
         backParams.gravity = android.view.Gravity.TOP | android.view.Gravity.START;
@@ -328,6 +349,15 @@ public class MediaAlbumActivity extends XmppActivity {
                 });
 
         setContentView(root);
+        getWindow().getDecorView().getViewTreeObserver().addOnPreDrawListener(
+                new ViewTreeObserver.OnPreDrawListener() {
+                    @Override
+                    public boolean onPreDraw() {
+                        getWindow().getDecorView().getViewTreeObserver().removeOnPreDrawListener(this);
+                        startPostponedEnterTransition();
+                        return true;
+                    }
+                });
         // BaseActivity#setContentView applies ordinary activity system-bar colors. Re-apply the
         // viewer contract afterwards so media actually renders behind transparent system bars.
         configureViewerEdgeToEdge();
@@ -378,13 +408,13 @@ public class MediaAlbumActivity extends XmppActivity {
         final ArrayList<String> messageUuids =
                 intent == null ? null : intent.getStringArrayListExtra(EXTRA_MESSAGES);
         if (conversationUuid == null || messageUuids == null || messageUuids.isEmpty()) {
-            finish();
+            finishAfterTransition();
             return;
         }
         final Conversation conversation =
                 xmppConnectionService.findConversationByUuid(conversationUuid);
         if (conversation == null) {
-            finish();
+            finishAfterTransition();
             return;
         }
         messageResolutionStarted = true;
@@ -470,7 +500,7 @@ public class MediaAlbumActivity extends XmppActivity {
                         messages.add(candidate);
                     }
                     if (messages.isEmpty()) {
-                        finish();
+                        finishAfterTransition();
                         return;
                     }
                     if (resolvedInitialPosition == RecyclerView.NO_POSITION) {
@@ -590,6 +620,11 @@ public class MediaAlbumActivity extends XmppActivity {
             activeVideoHolder = null;
         }
         super.onStop();
+    }
+
+    @Override
+    public void onBackPressed() {
+        finishAfterTransition();
     }
 
     @Override
@@ -1110,6 +1145,7 @@ public class MediaAlbumActivity extends XmppActivity {
             final PhotoView image = new PhotoView(parent.getContext());
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             image.setContentDescription(null);
+            image.setTransitionName(SHARED_ELEMENT_PHOTO);
             root.addView(
                     image,
                     new FrameLayout.LayoutParams(

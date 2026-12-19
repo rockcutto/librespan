@@ -5,9 +5,9 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:background="?selectableItemBackground"
-        android:paddingLeft="8dp"
-        android:paddingBottom="8dp"
-        android:paddingTop="8dp">
+        android:paddingLeft="@dimen/space_sm"
+        android:paddingBottom="@dimen/space_sm"
+        android:paddingTop="@dimen/space_sm">
 
         <eu.siacs.conversations.ui.widget.AvatarView
             android:id="@+id/account_image"
@@ -49,8 +49,8 @@
             android:layout_height="wrap_content"
             android:orientation="horizontal"
             android:gravity="center_vertical"
-            android:paddingStart="16dp"
-            android:paddingEnd="16dp"
+            android:paddingStart="@dimen/space_lg"
+            android:paddingEnd="@dimen/space_lg"
             android:layout_alignParentRight="true"
             android:layout_centerVertical="true">
 
@@ -59,7 +59,7 @@
                 android:layout_width="32dp"
                 android:layout_height="32dp"
                 android:layout_gravity="center"
-                android:layout_marginEnd="12dp"
+                android:layout_marginEnd="@dimen/space_md"
                 android:scaleType="fitXY" />
 
             <com.google.android.material.materialswitch.MaterialSwitch

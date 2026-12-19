@@ -7,7 +7,7 @@
     android:backgroundTint="@color/green700"
     android:maxLines="1"
     android:minHeight="10dp"
-    android:paddingHorizontal="8dp"
+    android:paddingHorizontal="@dimen/space_sm"
     android:textAppearance="?textAppearanceLabelMedium"
     android:textColor="@android:color/white"
     tools:text="Friends" />

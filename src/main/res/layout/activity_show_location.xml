@@ -32,7 +32,7 @@
             android:layout_alignParentEnd="true"
             android:layout_alignParentBottom="true"
             android:layout_gravity="end|bottom"
-            android:layout_margin="16dp"
+            android:layout_margin="@dimen/space_lg"
             android:contentDescription="@string/location_route"
             android:text="@string/location_route"
             app:cornerRadius="@dimen/app_island_corner_radius"

@@ -2,9 +2,9 @@
 <TextView xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:paddingStart="24dp"
-    android:paddingTop="16dp"
-    android:paddingEnd="24dp"
+    android:paddingStart="@dimen/space_2xl"
+    android:paddingTop="@dimen/space_lg"
+    android:paddingEnd="@dimen/space_2xl"
     android:paddingBottom="6dp"
     android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
     android:textColor="?attr/colorPrimary" />

@@ -25,7 +25,7 @@
             android:id="@+id/jid_layout"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="@dimen/space_sm"
             android:hint="@string/account_settings_jabber_id">
 
             <com.google.android.material.textfield.MaterialAutoCompleteTextView
@@ -34,7 +34,7 @@
                 android:layout_height="wrap_content"
                 android:imeOptions="actionDone|flagNoExtractUi"
                 android:inputType="textEmailAddress"
-                android:padding="16dp" />
+                android:padding="@dimen/space_lg" />
         </com.google.android.material.textfield.TextInputLayout>
     </LinearLayout>
 </layout>

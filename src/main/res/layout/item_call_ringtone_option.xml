@@ -6,8 +6,8 @@
     android:background="?attr/selectableItemBackground"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="24dp"
-    android:paddingEnd="16dp">
+    android:paddingStart="@dimen/space_2xl"
+    android:paddingEnd="@dimen/space_lg">
 
     <TextView
         android:id="@+id/call_ringtone_option_title"

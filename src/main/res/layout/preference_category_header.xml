@@ -5,9 +5,9 @@
     android:layout_height="wrap_content"
     android:minHeight="48dp"
     android:gravity="bottom"
-    android:paddingStart="20dp"
+    android:paddingStart="@dimen/space_xl"
     android:paddingTop="18dp"
-    android:paddingEnd="16dp"
-    android:paddingBottom="8dp"
+    android:paddingEnd="@dimen/space_lg"
+    android:paddingBottom="@dimen/space_sm"
     android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
     android:textColor="?attr/colorOnSurfaceVariant" />

@@ -1,6 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
+    <style name="WindowAnimations.Conversations" parent="@android:style/Animation.Activity">
+        <item name="android:activityOpenEnterAnimation">@animator/fade_in</item>
+        <item name="android:activityOpenExitAnimation">@animator/fade_out</item>
+        <item name="android:activityCloseEnterAnimation">@animator/fade_in</item>
+        <item name="android:activityCloseExitAnimation">@animator/fade_out</item>
+    </style>
+
     <style name="Theme.Conversations3.FullScreen" parent="@style/Theme.Conversations3">
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
@@ -23,6 +30,9 @@
         <item name="android:windowLightStatusBar">false</item>
         <item name="android:windowLightNavigationBar">false</item>
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowContentTransitions">true</item>
+        <item name="android:windowSharedElementEnterTransition">@transition/media_shared_enter</item>
+        <item name="android:windowSharedElementReturnTransition">@transition/media_shared_return</item>
     </style>
 
 
@@ -39,6 +49,8 @@
 
 
     <style name="Theme.Conversations3" parent="Theme.Material3.Light.NoActionBar">
+        <item name="android:windowAnimationStyle">@style/WindowAnimations.Conversations</item>
+        <item name="android:windowContentTransitions">true</item>
         <item name="fontFamily">@font/onest</item>
         <item name="popupMenuStyle">@style/Widget.App.PopupMenu</item>
         <item name="actionOverflowMenuStyle">@style/Widget.App.PopupMenu.Overflow</item>
@@ -92,6 +104,8 @@
     </style>
 
     <style name="Theme.Conversations3.Dark" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowAnimationStyle">@style/WindowAnimations.Conversations</item>
+        <item name="android:windowContentTransitions">true</item>
         <item name="fontFamily">@font/onest</item>
         <item name="popupMenuStyle">@style/Widget.App.PopupMenu</item>
         <item name="actionOverflowMenuStyle">@style/Widget.App.PopupMenu.Overflow</item>
@@ -145,6 +159,8 @@
     </style>
 
     <style name="Theme.Conversations3.DarkOLED" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="android:windowAnimationStyle">@style/WindowAnimations.Conversations</item>
+        <item name="android:windowContentTransitions">true</item>
         <item name="fontFamily">@font/onest</item>
         <item name="popupMenuStyle">@style/Widget.App.PopupMenu</item>
         <item name="actionOverflowMenuStyle">@style/Widget.App.PopupMenu.Overflow</item>

@@ -3,7 +3,7 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
-    android:paddingBottom="12dp">
+    android:paddingBottom="@dimen/space_md">
 
     <View
         android:layout_width="32dp"
@@ -16,10 +16,10 @@
     <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:paddingStart="24dp"
-        android:paddingTop="4dp"
-        android:paddingEnd="24dp"
-        android:paddingBottom="12dp"
+        android:paddingStart="@dimen/space_2xl"
+        android:paddingTop="@dimen/space_xs"
+        android:paddingEnd="@dimen/space_2xl"
+        android:paddingBottom="@dimen/space_md"
         android:text="@string/neocont_call_ringtone"
         android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
         android:textColor="?attr/colorOnSurface" />
@@ -30,6 +30,6 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:clipToPadding="false"
-        android:paddingBottom="8dp" />
+        android:paddingBottom="@dimen/space_sm" />
 
 </LinearLayout>

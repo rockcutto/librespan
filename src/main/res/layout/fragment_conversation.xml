@@ -47,12 +47,12 @@
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
                     android:elevation="0dp"
-                    android:paddingTop="4dp"
-                    android:paddingBottom="4dp"
-                    android:paddingStart="16dp"
-                    android:paddingEnd="16dp"
-                    android:layout_marginStart="8dp"
-                    android:layout_marginEnd="8dp"
+                    android:paddingTop="@dimen/space_xs"
+                    android:paddingBottom="@dimen/space_xs"
+                    android:paddingStart="@dimen/space_lg"
+                    android:paddingEnd="@dimen/space_lg"
+                    android:layout_marginStart="@dimen/space_sm"
+                    android:layout_marginEnd="@dimen/space_sm"
                     android:layout_marginTop="@dimen/conversation_header_chrome_height"
                     android:background="@drawable/chat_muc_subject_surface">
 
@@ -60,7 +60,7 @@
                         android:layout_width="24dp"
                         android:layout_height="24dp"
                         android:src="@drawable/ic_subject_24dp"
-                        android:layout_marginEnd="8dp"
+                        android:layout_marginEnd="@dimen/space_sm"
                         />
 
                     <TextView
@@ -79,7 +79,7 @@
                         android:layout_width="24dp"
                         android:layout_height="24dp"
                         android:src="@drawable/ic_close_24dp"
-                        android:layout_marginStart="8dp"
+                        android:layout_marginStart="@dimen/space_sm"
                         />
 
                 </LinearLayout>
@@ -105,14 +105,14 @@
                     android:layout_height="wrap_content"
                     android:layout_alignTop="@id/messages_view"
                     android:layout_centerHorizontal="true"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="@dimen/space_sm"
                     android:alpha="0"
                     android:background="@drawable/background_message_separator"
                     android:backgroundTint="?attr/colorSurfaceContainerHigh"
                     android:elevation="3dp"
                     android:importantForAccessibility="no"
                     android:paddingHorizontal="10dp"
-                    android:paddingVertical="4dp"
+                    android:paddingVertical="@dimen/space_xs"
                     android:textAppearance="?attr/textAppearanceLabelMedium"
                     android:textColor="?attr/colorOnSurfaceVariant"
                     android:visibility="gone"
@@ -125,8 +125,8 @@
                     android:layout_height="48dp"
                     android:layout_above="@id/textsend"
                     android:layout_alignParentEnd="true"
-                    android:layout_marginEnd="12dp"
-                    android:layout_marginBottom="4dp"
+                    android:layout_marginEnd="@dimen/space_md"
+                    android:layout_marginBottom="@dimen/space_xs"
                     android:backgroundTint="?colorSurfaceContainerHigh"
                     android:contentDescription="@string/scroll_to_latest_message"
                     android:elevation="3dp"
@@ -139,7 +139,7 @@
                     android:minHeight="0dp"
                     android:padding="0dp"
                     android:visibility="gone"
-                    app:cornerRadius="24dp"
+                    app:cornerRadius="@dimen/corner_radius_xl"
                     app:icon="@drawable/ic_keyboard_double_arrow_down_24dp"
                     app:iconGravity="textStart"
                     app:iconPadding="0dp"
@@ -194,10 +194,10 @@
                     android:elevation="2dp"
                     android:clipChildren="false"
                     android:clipToPadding="false"
-                    android:paddingStart="8dp"
-                    android:paddingEnd="8dp"
+                    android:paddingStart="@dimen/space_sm"
+                    android:paddingEnd="@dimen/space_sm"
                     android:paddingTop="0dp"
-                    android:paddingBottom="8dp">
+                    android:paddingBottom="@dimen/space_sm">
 
                     <com.google.android.material.card.MaterialCardView
                         android:id="@+id/omemo_trust_banner"
@@ -206,7 +206,7 @@
                         android:layout_marginBottom="6dp"
                         android:visibility="gone"
                         app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
-                        app:cardCornerRadius="16dp"
+                        app:cardCornerRadius="@dimen/corner_radius_md"
                         app:cardElevation="0dp"
                         app:strokeWidth="0dp">
 
@@ -215,7 +215,7 @@
                             android:layout_height="wrap_content"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingHorizontal="12dp"
+                            android:paddingHorizontal="@dimen/space_md"
                             android:paddingVertical="6dp">
 
                             <TextView
@@ -235,7 +235,7 @@
                                 android:focusable="true"
                                 android:gravity="center"
                                 android:minHeight="40dp"
-                                android:paddingHorizontal="8dp"
+                                android:paddingHorizontal="@dimen/space_sm"
                                 android:text="@string/omemo_chat_verify_keys"
                                 android:textAppearance="?attr/textAppearanceLabelMedium"
                                 android:textColor="?attr/colorPrimary" />
@@ -258,7 +258,7 @@
                             android:layout_height="wrap_content"
                             android:clipChildren="false"
                             android:clipToPadding="false"
-                            android:paddingHorizontal="4dp"
+                            android:paddingHorizontal="@dimen/space_xs"
                             android:paddingVertical="2dp">
 
                             <com.google.android.material.button.MaterialButton
@@ -292,15 +292,15 @@
                                 android:gravity="center_vertical"
                                 android:minHeight="44dp"
                                 android:orientation="horizontal"
-                                android:paddingStart="12dp"
-                                android:paddingEnd="8dp"
+                                android:paddingStart="@dimen/space_md"
+                                android:paddingEnd="@dimen/space_sm"
                                 android:visibility="gone">
 
                                 <TextView
                                     android:id="@+id/voice_recording_dot"
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginEnd="8dp"
+                                    android:layout_marginEnd="@dimen/space_sm"
                                     android:text="●"
                                     android:textColor="?colorError"
                                     android:textSize="18sp" />
@@ -319,8 +319,8 @@
                                     android:id="@+id/voice_recording_cancel_hint"
                                     android:layout_width="0dp"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginStart="12dp"
-                                    android:layout_marginEnd="8dp"
+                                    android:layout_marginStart="@dimen/space_md"
+                                    android:layout_marginEnd="@dimen/space_sm"
                                     android:layout_weight="1"
                                     android:gravity="end"
                                     android:text="@string/slide_left_to_cancel"
@@ -378,7 +378,7 @@
                                         android:src="@drawable/ic_reply_24dp"
                                         android:layout_width="20dp"
                                         android:layout_height="20dp"
-                                        android:layout_marginRight="8dp"
+                                        android:layout_marginRight="@dimen/space_sm"
                                         android:contentDescription="@string/reply" />
 
                                     <LinearLayout
@@ -391,20 +391,20 @@
                                             android:layout_width="32dp"
                                             android:layout_height="32dp"
                                             android:scaleType="centerCrop"
-                                            android:layout_marginEnd="16dp"/>
+                                            android:layout_marginEnd="@dimen/space_lg"/>
 
                                         <ImageView
                                             android:id="@+id/context_preview_doc"
                                             android:layout_width="32dp"
                                             android:layout_height="32dp"
-                                            android:layout_marginEnd="16dp"
+                                            android:layout_marginEnd="@dimen/space_lg"
                                             android:src="@drawable/ic_docs_24dp" />
 
                                         <ImageView
                                             android:id="@+id/context_preview_audio"
                                             android:layout_width="32dp"
                                             android:layout_height="32dp"
-                                            android:layout_marginEnd="16dp"
+                                            android:layout_marginEnd="@dimen/space_lg"
                                             android:src="@drawable/ic_media_play_48dp" />
 
                                     </LinearLayout>
@@ -413,7 +413,7 @@
                                         android:layout_weight="1"
                                         android:layout_width="0dp"
                                         android:layout_height="wrap_content"
-                                        android:layout_marginEnd="8dp"
+                                        android:layout_marginEnd="@dimen/space_sm"
                                         android:orientation="vertical">
 
                                         <TextView
@@ -435,7 +435,7 @@
                                         android:id="@+id/context_preview_cancel"
                                         android:layout_width="28dp"
                                         android:layout_height="28dp"
-                                        android:padding="4dp"
+                                        android:padding="@dimen/space_xs"
                                         android:background="?attr/selectableItemBackgroundBorderless"
                                         android:contentDescription="@string/cancel"
                                         android:src="@drawable/ic_cancel_24dp" />
@@ -517,8 +517,8 @@
                                 android:clickable="true"
                                 android:focusable="true"
                                 android:gravity="center_vertical"
-                                android:paddingStart="12dp"
-                                android:paddingEnd="8dp"
+                                android:paddingStart="@dimen/space_md"
+                                android:paddingEnd="@dimen/space_sm"
                                 android:visibility="gone">
 
                                 <TextView
@@ -529,7 +529,7 @@
                                     android:layout_toStartOf="@+id/composer_blocking_action"
                                     android:ellipsize="end"
                                     android:maxLines="2"
-                                    android:paddingEnd="8dp"
+                                    android:paddingEnd="@dimen/space_sm"
                                     android:textAppearance="?attr/textAppearanceBodyMedium"
                                     android:textColor="?attr/colorOnSurface" />
 
@@ -562,7 +562,7 @@
                     android:layout_alignParentEnd="true"
                     android:layout_alignParentBottom="true"
                     android:layout_marginEnd="6dp"
-                    android:layout_marginBottom="4dp"
+                    android:layout_marginBottom="@dimen/space_xs"
                     android:background="@drawable/background_voice_recording_halo"
                     android:clickable="false"
                     android:elevation="4dp"
@@ -673,8 +673,8 @@
                     android:layout_height="40dp"
                     android:layout_above="@id/textsend"
                     android:layout_alignParentEnd="true"
-                    android:layout_marginEnd="16dp"
-                    android:layout_marginBottom="4dp"
+                    android:layout_marginEnd="@dimen/space_lg"
+                    android:layout_marginBottom="@dimen/space_xs"
                     android:background="@drawable/background_message_bubble"
                     android:contentDescription="@string/slide_up_to_lock_voice"
                     android:elevation="10dp"
@@ -699,8 +699,8 @@
                     android:divider="@android:color/transparent"
                     android:dividerHeight="0dp"
                     android:listSelector="@android:color/transparent"
-                    android:paddingTop="8dp"
-                    android:paddingBottom="12dp" />
+                    android:paddingTop="@dimen/space_sm"
+                    android:paddingBottom="@dimen/space_md" />
 
                 <ProgressBar
                     android:id="@+id/commands_view_progressbar"

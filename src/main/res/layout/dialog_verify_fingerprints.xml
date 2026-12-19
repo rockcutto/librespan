@@ -15,7 +15,7 @@
         android:id="@+id/trusted_source"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="@dimen/space_sm"
         android:text="@string/i_followed_this_link_from_a_trusted_source" />
 
 </LinearLayout>

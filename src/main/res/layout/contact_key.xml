@@ -11,7 +11,7 @@
         android:gravity="center_vertical"
         android:orientation="horizontal"
         android:paddingHorizontal="@dimen/list_padding"
-        android:paddingVertical="8dp">
+        android:paddingVertical="@dimen/space_sm">
 
         <ImageView
             android:layout_width="24dp"
@@ -23,7 +23,7 @@
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
+            android:layout_marginStart="@dimen/space_md"
             android:layout_weight="1"
             android:orientation="vertical">
 
@@ -53,7 +53,7 @@
             android:id="@+id/action_container"
             android:layout_width="wrap_content"
             android:layout_height="48dp"
-            android:layout_marginStart="8dp"
+            android:layout_marginStart="@dimen/space_sm"
             android:gravity="center"
             android:orientation="vertical">
 

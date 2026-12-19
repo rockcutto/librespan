@@ -4,7 +4,7 @@
     android:layout_height="56dp"
     android:background="?attr/selectableItemBackground"
     android:gravity="center_vertical"
-    android:paddingStart="24dp"
-    android:paddingEnd="24dp"
+    android:paddingStart="@dimen/space_2xl"
+    android:paddingEnd="@dimen/space_2xl"
     android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
     android:textColor="?attr/colorPrimary" />

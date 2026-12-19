@@ -4,8 +4,8 @@
     android:layout_height="wrap_content"
     android:orientation="vertical"
     android:paddingBottom="6dp"
-    android:paddingLeft="8dp"
-    android:paddingRight="8dp"
+    android:paddingLeft="@dimen/space_sm"
+    android:paddingRight="@dimen/space_sm"
     android:paddingTop="6dp">
 
     <com.google.android.material.button.MaterialButton
@@ -23,7 +23,7 @@
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_centerInParent="true"
-        android:layout_marginHorizontal="16dp"
+        android:layout_marginHorizontal="@dimen/space_lg"
         android:gravity="center"
         android:minHeight="32dp"
         android:textAppearance="?attr/textAppearanceCaption"

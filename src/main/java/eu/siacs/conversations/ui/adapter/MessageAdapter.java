@@ -2935,7 +2935,8 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
                 new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         activity.loadBitmap(message, image);
-        tile.setOnClickListener(v -> openMediaAlbum(album, index));
+        image.setTransitionName(MediaAlbumActivity.SHARED_ELEMENT_PHOTO);
+        tile.setOnClickListener(v -> openMediaAlbum(album, index, image));
         tile.setOnLongClickListener(messageActionLongClickListener(message));
         final FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(width, height);
         params.leftMargin = left;
@@ -3171,7 +3172,8 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
                 new FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         activity.loadBitmap(message, image);
-        tile.setOnClickListener(v -> openMediaAlbum(album, index));
+        image.setTransitionName(MediaAlbumActivity.SHARED_ELEMENT_PHOTO);
+        tile.setOnClickListener(v -> openMediaAlbum(album, index, image));
         tile.setOnLongClickListener(messageActionLongClickListener(message));
         final GridLayout.LayoutParams params =
                 new GridLayout.LayoutParams(
@@ -3185,8 +3187,9 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
     }
 
 
-    private void openMediaAlbum(final List<Message> album, final int initialIndex) {
-        MediaAlbumActivity.launch(activity, album, initialIndex);
+    private void openMediaAlbum(
+            final List<Message> album, final int initialIndex, @Nullable final View thumbnail) {
+        MediaAlbumActivity.launch(activity, album, initialIndex, thumbnail);
     }
 
     static boolean shouldDisplayMediaPreview(final Message message) {
@@ -3292,7 +3295,7 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
         viewHolder.image.setOnClickListener(
                 v -> {
                     if (shouldOpenInMediaViewer(message)) {
-                        openMediaAlbum(Collections.singletonList(message), 0);
+                        openMediaAlbum(Collections.singletonList(message), 0, null);
                     } else {
                         openDownloadable(message);
                     }

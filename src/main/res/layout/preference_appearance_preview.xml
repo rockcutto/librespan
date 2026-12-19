@@ -2,12 +2,12 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="228dp"
-    android:layout_marginStart="16dp"
-    android:layout_marginTop="8dp"
-    android:layout_marginEnd="16dp"
-    android:layout_marginBottom="8dp"
+    android:layout_marginStart="@dimen/space_lg"
+    android:layout_marginTop="@dimen/space_sm"
+    android:layout_marginEnd="@dimen/space_lg"
+    android:layout_marginBottom="@dimen/space_sm"
     android:orientation="vertical"
-    android:padding="16dp">
+    android:padding="@dimen/space_lg">
 
     <TextView
         android:id="@+id/appearance_preview_title"
@@ -22,12 +22,12 @@
         android:id="@+id/appearance_preview_incoming"
         android:layout_width="wrap_content"
         android:layout_height="52dp"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="@dimen/space_sm"
         android:ellipsize="end"
         android:gravity="center_vertical"
         android:maxLines="1"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
+        android:paddingStart="@dimen/space_md"
+        android:paddingEnd="@dimen/space_md"
         android:text="@string/appearance_preview_incoming" />
 
     <TextView
@@ -35,24 +35,24 @@
         android:layout_width="wrap_content"
         android:layout_height="52dp"
         android:layout_gravity="end"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="@dimen/space_sm"
         android:ellipsize="end"
         android:gravity="center_vertical"
         android:maxLines="1"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
+        android:paddingStart="@dimen/space_md"
+        android:paddingEnd="@dimen/space_md"
         android:text="@string/appearance_preview_outgoing" />
 
     <TextView
         android:id="@+id/appearance_preview_composer"
         android:layout_width="match_parent"
         android:layout_height="40dp"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="@dimen/space_md"
         android:ellipsize="end"
         android:gravity="center_vertical"
         android:maxLines="1"
-        android:paddingStart="12dp"
-        android:paddingEnd="12dp"
+        android:paddingStart="@dimen/space_md"
+        android:paddingEnd="@dimen/space_md"
         android:text="@string/appearance_preview_composer"
         android:textAppearance="@style/TextAppearance.Material3.BodyMedium" />
 

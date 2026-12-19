@@ -29,7 +29,7 @@
                 android:id="@+id/manual_verification_area"
                 android:layout_width="fill_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
+                android:layout_marginTop="@dimen/space_lg"
                 android:orientation="vertical">
 
                 <TextView
@@ -50,7 +50,7 @@
                     android:id="@+id/remote_fingerprint"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="20dp"
+                    android:layout_marginTop="@dimen/space_xl"
                     android:fontFamily="monospace"
                     android:textAppearance="?attr/textAppearanceBodyLarge"
                     android:typeface="monospace" />
@@ -58,7 +58,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="20dp"
+                    android:layout_marginBottom="@dimen/space_xl"
                     android:text="@string/remote_fingerprint"
                     android:textAppearance="?attr/textAppearanceCaption" />
 
@@ -68,7 +68,7 @@
                 android:id="@+id/smp_verification_area"
                 android:layout_width="fill_parent"
                 android:layout_height="fill_parent"
-                android:layout_marginTop="16dp"
+                android:layout_marginTop="@dimen/space_lg"
                 android:orientation="vertical">
 
                 <TextView
@@ -85,7 +85,7 @@
                     android:id="@+id/shared_secret_hint"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
+                    android:layout_marginBottom="@dimen/space_sm"
                     android:textAppearance="?attr/textAppearanceBodyLarge"
                     android:textStyle="bold"
                     android:visibility="gone" />
@@ -94,7 +94,7 @@
                     android:id="@+id/shared_secret_hint_editable"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="8dp"
+                    android:layout_marginBottom="@dimen/space_sm"
                     android:hint="@string/shared_secret_hint"
                     android:inputType="textAutoComplete"
                     android:textAppearance="?attr/textAppearanceBodyLarge"
@@ -104,7 +104,7 @@
                     android:id="@+id/shared_secret_secret"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="@dimen/space_sm"
                     android:hint="@string/shared_secret_secret"
                     android:inputType="textPassword"
                     android:textAppearance="?attr/textAppearanceBodyLarge"

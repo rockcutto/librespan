@@ -15,7 +15,7 @@
             android:id="@+id/icons_container"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginEnd="8dp"
+            android:layout_marginEnd="@dimen/space_sm"
             android:layout_centerVertical="true">
 
             <ImageView
@@ -29,7 +29,7 @@
                 android:id="@+id/context_preview_doc"
                 android:layout_width="32dp"
                 android:layout_height="32dp"
-                android:padding="4dp"
+                android:padding="@dimen/space_xs"
                 android:src="@drawable/ic_docs_24dp"
                 android:layout_toEndOf="@id/divider"
                 android:layout_below="@id/reply_body"
@@ -81,7 +81,7 @@
             style="?android:attr/progressBarStyleSmall"
             android:layout_width="14dp"
             android:layout_height="14dp"
-            android:layout_marginEnd="8dp"
+            android:layout_marginEnd="@dimen/space_sm"
             android:importantForAccessibility="no"
             android:indeterminate="true"
             android:visibility="gone" />
@@ -111,14 +111,14 @@
         android:minHeight="52dp"
         android:orientation="horizontal"
         android:paddingHorizontal="2dp"
-        android:paddingVertical="4dp"
+        android:paddingVertical="@dimen/space_xs"
         android:visibility="gone">
 
         <ImageView
             android:id="@+id/file_icon"
             android:layout_width="40dp"
             android:layout_height="40dp"
-            android:padding="8dp"
+            android:padding="@dimen/space_sm"
             android:layout_marginEnd="10dp"
             android:contentDescription="@null" />
 
@@ -152,7 +152,7 @@
         style="@style/Widget.Material3.Button.TonalButton"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
+        android:layout_marginTop="@dimen/space_xs"
         android:longClickable="true"
         android:textAllCaps="false"
         android:visibility="gone"
@@ -214,7 +214,7 @@
                 android:layout_height="40dp"
                 android:layout_toEndOf="@+id/play_pause"
                 android:layout_below="@id/audio_metadata"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="@dimen/space_sm"
                 android:progress="0" />
 
             <TextView

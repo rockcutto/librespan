@@ -8,7 +8,7 @@
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_marginBottom="8dp"
+        android:layout_marginBottom="@dimen/space_sm"
         android:text="@string/mgmt_account_delete_confirm_text"
         android:textAppearance="?textAppearanceBodyMedium" />
 

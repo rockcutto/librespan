@@ -11,9 +11,9 @@
         android:layout_height="wrap_content"
         android:gravity="center_vertical"
         android:orientation="horizontal"
-        android:paddingStart="20dp"
+        android:paddingStart="@dimen/space_xl"
         android:paddingTop="18dp"
-        android:paddingEnd="12dp"
+        android:paddingEnd="@dimen/space_md"
         android:paddingBottom="10dp">
 
         <LinearLayout
@@ -59,7 +59,7 @@
             android:layout_height="48dp"
             android:background="?attr/selectableItemBackgroundBorderless"
             android:contentDescription="@string/more_options"
-            android:padding="12dp"
+            android:padding="@dimen/space_md"
             android:src="@drawable/ic_more_horiz_24dp"
             app:tint="?attr/neoColorHeaderForeground" />
     </LinearLayout>
@@ -68,10 +68,10 @@
         android:layout_width="match_parent"
         android:layout_height="0dp"
         android:layout_weight="1"
-        android:paddingStart="16dp"
-        android:paddingTop="8dp"
-        android:paddingEnd="16dp"
-        android:paddingBottom="24dp">
+        android:paddingStart="@dimen/space_lg"
+        android:paddingTop="@dimen/space_sm"
+        android:paddingEnd="@dimen/space_lg"
+        android:paddingBottom="@dimen/space_2xl">
 
         <com.google.android.material.card.MaterialCardView
             android:id="@+id/manage_accounts_container"
@@ -89,8 +89,8 @@
                 android:clipToPadding="false"
                 android:divider="@null"
                 android:dividerHeight="0dp"
-                android:paddingTop="4dp"
-                android:paddingBottom="4dp" />
+                android:paddingTop="@dimen/space_xs"
+                android:paddingBottom="@dimen/space_xs" />
         </com.google.android.material.card.MaterialCardView>
 
         <LinearLayout
@@ -99,7 +99,7 @@
             android:layout_height="match_parent"
             android:gravity="center"
             android:orientation="vertical"
-            android:padding="24dp"
+            android:padding="@dimen/space_2xl"
             android:visibility="gone">
 
             <ImageView
@@ -113,7 +113,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="16dp"
+                android:layout_marginTop="@dimen/space_lg"
                 android:gravity="center"
                 android:text="@string/manage_accounts_empty_title"
                 android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
@@ -133,7 +133,7 @@
                 style="@style/Widget.Material3.Button.TonalButton"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="20dp"
+                android:layout_marginTop="@dimen/space_xl"
                 android:text="@string/action_add_account"
                 app:icon="@drawable/ic_person_add_24dp"
                 app:iconGravity="textStart"

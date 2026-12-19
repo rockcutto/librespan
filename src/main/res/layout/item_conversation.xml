@@ -20,10 +20,10 @@
                 android:background="?android:selectableItemBackground"
                 android:clipToPadding="false"
                 android:minHeight="76dp"
-                android:paddingStart="8dp"
-                android:paddingTop="8dp"
-                android:paddingEnd="12dp"
-                android:paddingBottom="8dp">
+                android:paddingStart="@dimen/space_sm"
+                android:paddingTop="@dimen/space_sm"
+                android:paddingEnd="@dimen/space_md"
+                android:paddingBottom="@dimen/space_sm">
 
                 <eu.siacs.conversations.ui.widget.AccountIndicator
                     android:id="@+id/account_indicator"
@@ -38,7 +38,7 @@
                     android:layout_height="@dimen/avatar_on_conversation_overview"
                     android:layout_alignParentStart="true"
                     android:layout_centerVertical="true"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="@dimen/space_sm"
                     android:scaleType="centerCrop" />
 
                 <eu.siacs.conversations.ui.widget.PresenceIndicator
@@ -70,7 +70,7 @@
                     android:layout_height="wrap_content"
                     android:layout_centerVertical="true"
                     android:layout_toEndOf="@id/conversation_image"
-                    android:paddingStart="12dp">
+                    android:paddingStart="@dimen/space_md">
 
                     <LinearLayout
                         android:id="@+id/conversation_right_meta"
@@ -117,7 +117,7 @@
                         android:layout_height="wrap_content"
                         android:layout_alignParentStart="true"
                         android:layout_toStartOf="@id/conversation_right_meta"
-                        android:paddingEnd="8dp">
+                        android:paddingEnd="@dimen/space_sm">
 
                         <LinearLayout
                             android:id="@+id/conversation_title_content"
@@ -144,7 +144,7 @@
                                 android:id="@+id/contact_status_message"
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="8dp"
+                                android:layout_marginStart="@dimen/space_sm"
                                 android:layout_weight="1"
                                 android:ellipsize="end"
                                 android:maxLines="1"
@@ -159,7 +159,7 @@
                             android:id="@+id/pinned_on_top"
                             android:layout_width="15dp"
                             android:layout_height="15dp"
-                            android:layout_marginStart="4dp"
+                            android:layout_marginStart="@dimen/space_xs"
                             android:alpha="0.72"
                             android:contentDescription="@string/add_to_favorites"
                             android:src="@drawable/ic_pin_black"
@@ -176,14 +176,14 @@
                         android:layout_height="wrap_content"
                         android:layout_below="@id/conversation_name_wrapper"
                         android:layout_toStartOf="@id/conversation_right_meta"
-                        android:layout_marginTop="4dp">
+                        android:layout_marginTop="@dimen/space_xs">
 
                         <TextView
                             android:id="@+id/sender_name"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_centerVertical="true"
-                            android:layout_marginEnd="4dp"
+                            android:layout_marginEnd="@dimen/space_xs"
                             android:layout_alignParentStart="true"
                             android:ellipsize="end"
                             android:maxLines="1"

@@ -5,6 +5,6 @@
     android:gravity="center"
     app:fontFamily="@font/onest_medium"
     android:textSize="20sp"
-    android:paddingTop="16dp"
-    android:paddingBottom="16dp"
+    android:paddingTop="@dimen/space_lg"
+    android:paddingBottom="@dimen/space_lg"
     xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto" />

@@ -43,8 +43,8 @@
                 android:divider="@android:color/transparent"
                 android:dividerHeight="0dp"
                 android:listSelector="@android:color/transparent"
-                android:paddingTop="8dp"
-                android:paddingBottom="20dp"
+                android:paddingTop="@dimen/space_sm"
+                android:paddingBottom="@dimen/space_xl"
                 android:scrollbars="vertical"
                 android:stackFromBottom="true" />
 
@@ -69,7 +69,7 @@
                     android:id="@+id/search_empty_title"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     android:gravity="center"
                     android:text="@string/search_messages"
                     android:textAppearance="?attr/textAppearanceTitleMedium"
@@ -79,7 +79,7 @@
                     android:id="@+id/search_empty_text"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="@dimen/space_sm"
                     android:gravity="center"
                     android:maxWidth="320dp"
                     android:text="@string/search_messages_empty_hint"

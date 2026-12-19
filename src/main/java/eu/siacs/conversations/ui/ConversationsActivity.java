@@ -1379,13 +1379,17 @@ public class ConversationsActivity extends XmppActivity
         final int bottom = overviewWallpaperBottomColor == null
                 ? surface : overviewWallpaperBottomColor;
         final boolean darkIcons = ChatChromeTint.shouldUseDarkSystemIcons(top);
-        binding.conversationHeaderIsland.setCardBackgroundColor(defaultConversationHeaderColor);
+        final int onSurface =
+                com.google.android.material.color.MaterialColors.getColor(
+                        binding.getRoot(), com.google.android.material.R.attr.colorOnSurface);
+        binding.conversationHeaderIsland.setCardBackgroundColor(
+                ChatChromeTint.resolveIslandColor(
+                        defaultConversationHeaderColor, top, onSurface));
         binding.statusBarProtection.setVisibility(View.VISIBLE);
         binding.statusBarProtection.setBackground(
                 ChatChromeTint.createSystemBarProtection(top, darkIcons, true));
-        binding.overviewHeaderProtection.setVisibility(View.VISIBLE);
-        binding.overviewHeaderProtection.setBackground(
-                ChatChromeTint.createOverviewHeaderProtection(top));
+        binding.overviewHeaderProtection.setVisibility(View.GONE);
+        binding.overviewHeaderProtection.setBackground(null);
 
         final WindowInsetsControllerCompat controller =
                 WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
@@ -1656,7 +1660,6 @@ public class ConversationsActivity extends XmppActivity
                     break;
             }
             startActivity(intent);
-            overridePendingTransition(R.animator.fade_in, R.animator.fade_out);
             return true;
         });
         popup.show();

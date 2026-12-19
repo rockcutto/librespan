@@ -7,10 +7,10 @@
     android:background="?attr/selectableItemBackground"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="20dp"
-    android:paddingTop="8dp"
-    android:paddingEnd="16dp"
-    android:paddingBottom="8dp">
+    android:paddingStart="@dimen/space_xl"
+    android:paddingTop="@dimen/space_sm"
+    android:paddingEnd="@dimen/space_lg"
+    android:paddingBottom="@dimen/space_sm">
 
     <LinearLayout
         android:layout_width="0dp"
@@ -39,7 +39,7 @@
     <ImageView
         android:layout_width="24dp"
         android:layout_height="24dp"
-        android:layout_marginStart="12dp"
+        android:layout_marginStart="@dimen/space_md"
         android:contentDescription="@null"
         android:src="@drawable/ic_chevron_right_unpadded_vector"
         app:tint="?attr/colorOnSurfaceVariant" />

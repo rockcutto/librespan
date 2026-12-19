@@ -60,12 +60,12 @@
                 android:id="@+id/conversation_header_island"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="@dimen/space_sm"
                 android:transitionName="contact_container_transition"
-                android:layout_marginEnd="8dp"
-                app:cardBackgroundColor="@color/chat_chrome_island"
+                android:layout_marginEnd="@dimen/space_sm"
+                app:cardBackgroundColor="@color/conversation_header_island_bg"
                 app:cardCornerRadius="@dimen/app_island_corner_radius"
-                app:cardElevation="2dp"
+                app:cardElevation="4dp"
                 app:strokeWidth="0dp">
 
                 <include

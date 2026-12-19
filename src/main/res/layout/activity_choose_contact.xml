@@ -23,10 +23,10 @@
             android:id="@+id/invite_context"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:paddingStart="20dp"
-            android:paddingTop="8dp"
-            android:paddingEnd="20dp"
-            android:paddingBottom="8dp"
+            android:paddingStart="@dimen/space_xl"
+            android:paddingTop="@dimen/space_sm"
+            android:paddingEnd="@dimen/space_xl"
+            android:paddingBottom="@dimen/space_sm"
             android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
             android:textColor="?attr/colorOnSurfaceVariant"
             android:visibility="gone" />
@@ -64,7 +64,7 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="8dp"
+                    android:layout_marginTop="@dimen/space_sm"
                     android:gravity="center"
                     android:text="@string/group_add_members_empty_text"
                     android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
@@ -76,7 +76,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="end|bottom"
-                android:layout_margin="16dp"
+                android:layout_margin="@dimen/space_lg"
                 android:src="@drawable/ic_person_add_24dp"
                 android:visibility="gone" />
         </FrameLayout>
@@ -85,13 +85,13 @@
             android:id="@+id/invite_action_bar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginStart="12dp"
-            android:layout_marginTop="8dp"
-            android:layout_marginEnd="12dp"
-            android:layout_marginBottom="12dp"
+            android:layout_marginStart="@dimen/space_md"
+            android:layout_marginTop="@dimen/space_sm"
+            android:layout_marginEnd="@dimen/space_md"
+            android:layout_marginBottom="@dimen/space_md"
             android:visibility="gone"
             app:cardBackgroundColor="?attr/colorSurfaceContainer"
-            app:cardCornerRadius="20dp"
+            app:cardCornerRadius="@dimen/corner_radius_lg"
             app:cardElevation="0dp"
             app:strokeWidth="0dp">
 
@@ -100,7 +100,7 @@
                 android:layout_height="wrap_content"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
-                android:padding="8dp">
+                android:padding="@dimen/space_sm">
 
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/invite_by_address"
@@ -116,7 +116,7 @@
                     android:id="@+id/invite_add"
                     android:layout_width="0dp"
                     android:layout_height="48dp"
-                    android:layout_marginStart="8dp"
+                    android:layout_marginStart="@dimen/space_sm"
                     android:layout_weight="1"
                     android:enabled="false"
                     android:minHeight="48dp"

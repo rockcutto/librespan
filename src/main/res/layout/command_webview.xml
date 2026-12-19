@@ -11,8 +11,8 @@
             android:layout_height="wrap_content"
             android:gravity="center"
             android:minHeight="?android:attr/listPreferredItemHeightSmall"
-            android:paddingLeft="8dp"
-            android:paddingRight="8dp"
+            android:paddingLeft="@dimen/space_sm"
+            android:paddingRight="@dimen/space_sm"
             android:textAppearance="?attr/textAppearanceBodyLarge" />
 
         <WebView
@@ -25,9 +25,9 @@
             android:id="@+id/progressbar"
             android:layout_width="match_parent"
             android:layout_height="130dp"
-            android:paddingLeft="8dp"
-            android:paddingRight="8dp"
-            android:paddingBottom="16dp" />
+            android:paddingLeft="@dimen/space_sm"
+            android:paddingRight="@dimen/space_sm"
+            android:paddingBottom="@dimen/space_lg" />
 
     </RelativeLayout>
 

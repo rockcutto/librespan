@@ -21,16 +21,16 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:paddingStart="16dp"
-                android:paddingTop="16dp"
-                android:paddingEnd="16dp"
+                android:paddingStart="@dimen/space_lg"
+                android:paddingTop="@dimen/space_lg"
+                android:paddingEnd="@dimen/space_lg"
                 android:paddingBottom="32dp">
 
                 <com.google.android.material.card.MaterialCardView
                     android:id="@+id/muc_pm_info"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginBottom="16dp"
+                    android:layout_marginBottom="@dimen/space_lg"
                     android:visibility="gone"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
@@ -42,13 +42,13 @@
                         android:layout_height="wrap_content"
                         android:gravity="center_vertical"
                         android:orientation="horizontal"
-                        android:padding="16dp">
+                        android:padding="@dimen/space_lg">
 
                         <eu.siacs.conversations.ui.widget.AvatarView
                             android:id="@+id/muc_pm_counterpart_avatar"
                             android:layout_width="@dimen/avatar_on_details_screen_size"
                             android:layout_height="@dimen/avatar_on_details_screen_size"
-                            android:layout_marginEnd="16dp" />
+                            android:layout_marginEnd="@dimen/space_lg" />
 
                         <LinearLayout
                             android:layout_width="0dp"
@@ -67,7 +67,7 @@
                                 android:id="@+id/muc_pm_counterpart_name"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
+                                android:layout_marginTop="@dimen/space_xs"
                                 android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
                                 android:textColor="?attr/colorOnSurface" />
 
@@ -97,7 +97,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="20dp">
+                        android:padding="@dimen/space_xl">
 
                         <LinearLayout
                             android:layout_width="match_parent"
@@ -130,8 +130,8 @@
                                         android:background="?attr/selectableItemBackgroundBorderless"
                                         android:clickable="true"
                                         android:focusable="true"
-                                        android:paddingTop="4dp"
-                                        android:paddingBottom="4dp"
+                                        android:paddingTop="@dimen/space_xs"
+                                        android:paddingBottom="@dimen/space_xs"
                                         android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
                                         android:textColor="?attr/colorOnSurface" />
                                 </LinearLayout>
@@ -161,9 +161,9 @@
                                             android:includeFontPadding="false"
                                             android:inputType="textCapSentences"
                                             android:maxLines="1"
-                                            android:paddingStart="16dp"
+                                            android:paddingStart="@dimen/space_lg"
                                             android:paddingTop="0dp"
-                                            android:paddingEnd="16dp"
+                                            android:paddingEnd="@dimen/space_lg"
                                             android:paddingBottom="0dp"
                                             android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
                                             android:textColor="?attr/colorOnSurface"
@@ -178,7 +178,7 @@
                                     android:layout_gravity="top|end"
                                     android:background="?attr/selectableItemBackgroundBorderless"
                                     android:contentDescription="@string/more_options"
-                                    android:padding="12dp"
+                                    android:padding="@dimen/space_md"
                                     android:src="@drawable/ic_more_horiz_24dp"
                                     app:tint="?attr/colorOnSurfaceVariant" />
                             </FrameLayout>
@@ -188,7 +188,7 @@
                             android:id="@+id/muc_subject_block"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="16dp"
+                            android:layout_marginTop="@dimen/space_lg"
                             android:orientation="vertical"
                             android:visibility="gone">
 
@@ -214,7 +214,7 @@
                                 android:clickable="true"
                                 android:focusable="true"
                                 android:gravity="center_vertical"
-                                android:paddingEnd="8dp"
+                                android:paddingEnd="@dimen/space_sm"
                                 android:text="@string/muc_add_description"
                                 android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
                                 android:textColor="?attr/colorPrimary"
@@ -229,7 +229,7 @@
                                 android:clickable="true"
                                 android:focusable="true"
                                 android:gravity="center_vertical"
-                                android:paddingEnd="8dp"
+                                android:paddingEnd="@dimen/space_sm"
                                 android:text="@string/show_more"
                                 android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
                                 android:textColor="?attr/colorPrimary"
@@ -248,7 +248,7 @@
                             android:id="@+id/muc_editor_details"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="16dp"
+                            android:layout_marginTop="@dimen/space_lg"
                             android:orientation="vertical"
                             android:visibility="gone">
 
@@ -270,10 +270,10 @@
                                     android:includeFontPadding="false"
                                     android:inputType="textCapSentences|textMultiLine"
                                     android:minLines="5"
-                                    android:paddingStart="16dp"
-                                    android:paddingTop="16dp"
-                                    android:paddingEnd="16dp"
-                                    android:paddingBottom="16dp"
+                                    android:paddingStart="@dimen/space_lg"
+                                    android:paddingTop="@dimen/space_lg"
+                                    android:paddingEnd="@dimen/space_lg"
+                                    android:paddingBottom="@dimen/space_lg"
                                     android:scrollbars="vertical"
                                     android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
                                     android:textColor="?attr/colorOnSurface"
@@ -284,8 +284,8 @@
                                 android:id="@+id/edit_tags"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="12dp"
-                                android:layout_marginBottom="4dp"
+                                android:layout_marginTop="@dimen/space_md"
+                                android:layout_marginBottom="@dimen/space_xs"
                                 android:hint="Tags" />
                         </LinearLayout>
 
@@ -293,7 +293,7 @@
                             android:id="@+id/group_address_row"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="16dp"
+                            android:layout_marginTop="@dimen/space_lg"
                             android:gravity="center_vertical"
                             android:orientation="horizontal">
 
@@ -326,10 +326,10 @@
                                 android:id="@+id/group_header_share"
                                 android:layout_width="48dp"
                                 android:layout_height="48dp"
-                                android:layout_marginStart="8dp"
+                                android:layout_marginStart="@dimen/space_sm"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/group_card_share_title"
-                                android:padding="12dp"
+                                android:padding="@dimen/space_md"
                                 android:src="@drawable/ic_share_24dp"
                                 app:tint="?attr/colorOnSurfaceVariant" />
                         </LinearLayout>
@@ -338,7 +338,7 @@
                             android:id="@+id/muc_settings"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="@dimen/space_sm"
                             android:gravity="center_vertical"
                             android:orientation="horizontal">
 
@@ -356,7 +356,7 @@
                                 android:layout_height="48dp"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/action_settings"
-                                android:padding="12dp"
+                                android:padding="@dimen/space_md"
                                 android:src="@drawable/ic_settings_24dp"
                                 app:tint="?attr/colorOnSurfaceVariant" />
                         </LinearLayout>
@@ -390,7 +390,7 @@
                             android:id="@+id/muc_info_more"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="@dimen/space_sm"
                             android:shrinkColumns="0"
                             android:stretchColumns="1"
                             android:visibility="gone">
@@ -429,7 +429,7 @@
                         android:id="@+id/notification_status_action"
                         android:layout_width="0dp"
                         android:layout_height="64dp"
-                        android:layout_marginEnd="4dp"
+                        android:layout_marginEnd="@dimen/space_xs"
                         android:layout_weight="1"
                         android:clickable="true"
                         android:focusable="true"
@@ -457,7 +457,7 @@
                                 android:id="@+id/notification_status_text"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
+                                android:layout_marginTop="@dimen/space_xs"
                                 android:ellipsize="end"
                                 android:gravity="center"
                                 android:maxLines="1"
@@ -471,8 +471,8 @@
                         android:id="@+id/invite"
                         android:layout_width="0dp"
                         android:layout_height="64dp"
-                        android:layout_marginStart="4dp"
-                        android:layout_marginEnd="4dp"
+                        android:layout_marginStart="@dimen/space_xs"
+                        android:layout_marginEnd="@dimen/space_xs"
                         android:layout_weight="1"
                         android:clickable="true"
                         android:focusable="true"
@@ -498,7 +498,7 @@
                             <TextView
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
+                                android:layout_marginTop="@dimen/space_xs"
                                 android:gravity="center"
                                 android:maxLines="1"
                                 android:text="@string/group_card_add_members"
@@ -511,7 +511,7 @@
                         android:id="@+id/show_users_action"
                         android:layout_width="0dp"
                         android:layout_height="64dp"
-                        android:layout_marginStart="4dp"
+                        android:layout_marginStart="@dimen/space_xs"
                         android:layout_weight="1"
                         android:clickable="true"
                         android:focusable="true"
@@ -538,7 +538,7 @@
                                 android:id="@+id/show_users"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="4dp"
+                                android:layout_marginTop="@dimen/space_xs"
                                 android:ellipsize="end"
                                 android:gravity="center"
                                 android:maxLines="1"
@@ -553,7 +553,7 @@
                     android:id="@+id/muc_admin_card"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     android:visibility="gone"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
@@ -569,10 +569,10 @@
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:orientation="vertical"
-                            android:paddingStart="16dp"
-                            android:paddingTop="16dp"
-                            android:paddingEnd="16dp"
-                            android:paddingBottom="8dp">
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingTop="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_lg"
+                            android:paddingBottom="@dimen/space_sm">
 
                             <TextView
                                 android:layout_width="match_parent"
@@ -599,8 +599,8 @@
                             android:focusable="true"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="12dp">
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_md">
 
                             <ImageView
                                 android:layout_width="24dp"
@@ -612,7 +612,7 @@
                             <LinearLayout
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="16dp"
+                                android:layout_marginStart="@dimen/space_lg"
                                 android:layout_weight="1"
                                 android:orientation="vertical">
 
@@ -651,9 +651,9 @@
                             android:focusable="true"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="12dp"
-                            android:paddingVertical="12dp"
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_md"
+                            android:paddingVertical="@dimen/space_md"
                             android:visibility="gone">
                             <ImageView
                                 android:layout_width="24dp"
@@ -665,7 +665,7 @@
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
                                 android:layout_weight="1"
-                                android:layout_marginStart="16dp"
+                                android:layout_marginStart="@dimen/space_lg"
                                 android:orientation="vertical">
                                 <TextView
                                     android:layout_width="match_parent"
@@ -699,8 +699,8 @@
                             android:focusable="true"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="12dp">
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_md">
 
                             <ImageView
                                 android:layout_width="24dp"
@@ -712,7 +712,7 @@
                             <LinearLayout
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="16dp"
+                                android:layout_marginStart="@dimen/space_lg"
                                 android:layout_weight="1"
                                 android:orientation="vertical">
 
@@ -747,7 +747,7 @@
                     android:id="@+id/users_wrapper"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
                     app:cardElevation="0dp"
@@ -762,9 +762,9 @@
                             android:id="@+id/no_users_hints"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:paddingStart="16dp"
-                            android:paddingTop="16dp"
-                            android:paddingEnd="16dp"
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingTop="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_lg"
                             android:text="@string/no_users_hint_channel"
                             android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
                             android:textColor="?attr/colorOnSurfaceVariant" />
@@ -787,7 +787,7 @@
                     android:id="@+id/membership_card"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
                     app:cardElevation="0dp"
@@ -797,7 +797,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="16dp">
+                        android:padding="@dimen/space_lg">
 
                         <LinearLayout
                             android:layout_width="match_parent"
@@ -834,7 +834,7 @@
                                     android:id="@+id/details_account"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginTop="4dp"
+                                    android:layout_marginTop="@dimen/space_xs"
                                     android:text="@string/using_account"
                                     android:textAppearance="@style/TextAppearance.Material3.BodySmall"
                                     android:textColor="?attr/colorOnSurfaceVariant"
@@ -847,7 +847,7 @@
                                 android:layout_height="48dp"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/nickname"
-                                android:padding="12dp"
+                                android:padding="@dimen/space_md"
                                 android:src="@drawable/ic_edit_24dp"
                                 app:tint="?attr/colorOnSurfaceVariant" />
                         </LinearLayout>
@@ -858,7 +858,7 @@
                     android:id="@+id/media_wrapper"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
                     app:cardElevation="0dp"
@@ -878,8 +878,8 @@
                             android:focusable="true"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="12dp">
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_md">
 
                             <TextView
                                 android:layout_width="0dp"

@@ -46,11 +46,11 @@
                 android:id="@+id/conversation_header_island"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
-                android:layout_marginEnd="8dp"
-                app:cardBackgroundColor="@color/chat_chrome_island"
-                app:cardCornerRadius="24dp"
-                app:cardElevation="2dp"
+                android:layout_marginStart="@dimen/space_sm"
+                android:layout_marginEnd="@dimen/space_sm"
+                app:cardBackgroundColor="@color/conversation_header_island_bg"
+                app:cardCornerRadius="@dimen/corner_radius_xl"
+                app:cardElevation="4dp"
                 app:strokeWidth="0dp">
 
                 <include

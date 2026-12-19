@@ -34,7 +34,7 @@
                     android:layout_width="96dp"
                     android:layout_height="96dp"
                     android:layout_gravity="center_horizontal"
-                    android:layout_marginBottom="24dp"
+                    android:layout_marginBottom="@dimen/space_2xl"
                     android:contentDescription="@string/app_name"
                     android:src="@drawable/splash_logo" />
 
@@ -86,8 +86,8 @@
                                     android:imeOptions="actionNext"
                                     android:hint="@string/account_settings_jabber_id"
                                     android:inputType="textEmailAddress"
-                                    android:paddingStart="16dp"
-                                    android:paddingEnd="16dp"
+                                    android:paddingStart="@dimen/space_lg"
+                                    android:paddingEnd="@dimen/space_lg"
                                     android:textColor="?attr/colorOnSurface"
                                     android:textColorHint="?attr/colorOnSurfaceVariant" />
                             </com.google.android.material.textfield.TextInputLayout>
@@ -115,7 +115,7 @@
                                     android:includeFontPadding="false"
                                     android:hint="@string/password"
                                     android:inputType="textPassword"
-                                    android:paddingStart="16dp"
+                                    android:paddingStart="@dimen/space_lg"
                                     android:paddingTop="0dp"
                                     android:paddingBottom="0dp"
                                     android:paddingEnd="48dp"
@@ -129,8 +129,8 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_gravity="center_horizontal"
-                                android:paddingTop="8dp"
-                                android:paddingBottom="8dp"
+                                android:paddingTop="@dimen/space_sm"
+                                android:paddingBottom="@dimen/space_sm"
                                 android:text="@string/pref_show_connection_options"
                                 android:textColor="?attr/colorAccent" />
 
@@ -139,7 +139,7 @@
                                 android:visibility="gone"
                                 android:layout_width="fill_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="8dp"
+                                android:layout_marginTop="@dimen/space_sm"
                                 android:orientation="horizontal"
                                 android:weightSum="1">
 
@@ -165,10 +165,10 @@
                                     android:includeFontPadding="false"
                                             android:hint="@string/account_settings_hostname"
                                     android:inputType="textWebEmailAddress"
-                                            android:paddingStart="16dp"
+                                            android:paddingStart="@dimen/space_lg"
                                     android:paddingTop="0dp"
                                     android:paddingBottom="0dp"
-                                            android:paddingEnd="16dp"
+                                            android:paddingEnd="@dimen/space_lg"
                                             android:textAppearance="?attr/textAppearanceBodyLarge"
                                     android:textColor="?attr/colorOnSurface"
                                             android:textColorHint="?attr/colorOnSurfaceVariant" />
@@ -217,10 +217,10 @@
                                 android:id="@+id/account_register_new"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="8dp"
+                                android:layout_marginTop="@dimen/space_sm"
                                 android:buttonTint="?attr/colorPrimary"
-                                android:paddingTop="4dp"
-                                android:paddingBottom="4dp"
+                                android:paddingTop="@dimen/space_xs"
+                                android:paddingBottom="@dimen/space_xs"
                                 android:text="@string/register_account"
                                 android:textAppearance="?attr/textAppearanceBodyMedium"
                                 android:textColor="?attr/colorOnSurface"
@@ -263,7 +263,7 @@
                                 android:id="@+id/os_optimization_body"
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:layout_marginTop="8dp"
+                                android:layout_marginTop="@dimen/space_sm"
                                 android:text="@string/battery_optimizations_enabled_explained"
                                 android:textAppearance="?attr/textAppearanceBodyLarge" />
                         </LinearLayout>
@@ -280,8 +280,8 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:minWidth="0dp"
-                                android:paddingLeft="16dp"
-                                android:paddingRight="16dp"
+                                android:paddingLeft="@dimen/space_lg"
+                                android:paddingRight="@dimen/space_lg"
                                 android:text="@string/disable"
                                 android:textColor="?colorAccent" />
                         </LinearLayout>
@@ -312,7 +312,7 @@
                         <TextView
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginBottom="12dp"
+                            android:layout_marginBottom="@dimen/space_md"
                             android:text="@string/account_connection_info_title"
                             android:textAppearance="@style/TextAppearance.Material3.TitleMedium"
                             android:textColor="?attr/colorOnSurface" />
@@ -341,7 +341,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge" />
                             </TableRow>
 
@@ -372,7 +372,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -394,7 +394,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -416,7 +416,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -438,7 +438,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -460,7 +460,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -482,7 +482,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -504,7 +504,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -526,7 +526,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge"
                                     tools:ignore="RtlHardcoded" />
                             </TableRow>
@@ -549,7 +549,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge" />
                             </TableRow>
 
@@ -571,7 +571,7 @@
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
                                     android:layout_gravity="right"
-                                    android:paddingLeft="4dp"
+                                    android:paddingLeft="@dimen/space_xs"
                                     android:textAppearance="?attr/textAppearanceBodyLarge" />
                             </TableRow>
                         </TableLayout>
@@ -580,7 +580,7 @@
                             android:id="@+id/your_name_box"
                             android:layout_width="wrap_content"
                             android:layout_height="match_parent"
-                            android:layout_marginTop="12dp">
+                            android:layout_marginTop="@dimen/space_md">
 
                             <LinearLayout
                                 android:layout_width="wrap_content"
@@ -621,7 +621,7 @@
                             android:id="@+id/axolotl_fingerprint_box"
                             android:layout_width="wrap_content"
                             android:layout_height="match_parent"
-                            android:layout_marginTop="12dp">
+                            android:layout_marginTop="@dimen/space_md">
 
                             <LinearLayout
                                 android:layout_width="wrap_content"
@@ -731,7 +731,7 @@
                         <LinearLayout
                             android:layout_width="wrap_content"
                             android:layout_height="match_parent"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="@dimen/space_sm"
                             android:orientation="horizontal">
 
 
@@ -741,8 +741,8 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:minWidth="0dp"
-                                android:paddingLeft="16dp"
-                                android:paddingRight="16dp"
+                                android:paddingLeft="@dimen/space_lg"
+                                android:paddingRight="@dimen/space_lg"
                                 android:text="@string/scan_qr_code"
                                 android:textColor="?attr/colorAccent" />
 
@@ -752,8 +752,8 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:minWidth="0dp"
-                                android:paddingLeft="16dp"
-                                android:paddingRight="16dp"
+                                android:paddingLeft="@dimen/space_lg"
+                                android:paddingRight="@dimen/space_lg"
                                 android:text="@string/clear_other_devices"
                                 android:textColor="?attr/colorAccent" />
                         </LinearLayout>

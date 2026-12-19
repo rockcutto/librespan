@@ -6,6 +6,27 @@
     <dimen name="activity_vertical_margin">8dp</dimen>
     <dimen name="card_padding_regular">16dp</dimen>
     <dimen name="app_island_corner_radius">20dp</dimen>
+
+    <!-- Corner radius scale. Value-preserving consolidation of previously hardcoded radii. -->
+    <dimen name="corner_radius_xs">2dp</dimen>
+    <dimen name="corner_radius_thumbnail">10dp</dimen>
+    <dimen name="corner_radius_sm">12dp</dimen>
+    <dimen name="corner_radius_media">14dp</dimen>
+    <dimen name="corner_radius_md">16dp</dimen>
+    <dimen name="corner_radius_command">18dp</dimen>
+    <dimen name="corner_radius_lg">20dp</dimen>
+    <dimen name="corner_radius_xl">24dp</dimen>
+    <dimen name="corner_radius_2xl">28dp</dimen>
+    <dimen name="corner_radius_3xl">36dp</dimen>
+    <dimen name="corner_radius_full">44dp</dimen>
+
+    <!-- Spacing scale. Value-preserving consolidation of hardcoded paddings/margins. -->
+    <dimen name="space_xs">4dp</dimen>
+    <dimen name="space_sm">8dp</dimen>
+    <dimen name="space_md">12dp</dimen>
+    <dimen name="space_lg">16dp</dimen>
+    <dimen name="space_xl">20dp</dimen>
+    <dimen name="space_2xl">24dp</dimen>
     <dimen name="conversation_toolbar_height">52dp</dimen>
     <dimen name="conversation_header_chrome_height">58dp</dimen>
     <dimen name="card_padding_list">8dp</dimen> <!-- card_padding_regular minus list_padding -->

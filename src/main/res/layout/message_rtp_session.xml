@@ -6,8 +6,8 @@
     <RelativeLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:paddingHorizontal="12dp"
-        android:paddingVertical="4dp">
+        android:paddingHorizontal="@dimen/space_md"
+        android:paddingVertical="@dimen/space_xs">
 
         <LinearLayout
             android:id="@+id/message_box"
@@ -19,8 +19,8 @@
             android:gravity="center_vertical"
             android:minWidth="180dp"
             android:orientation="horizontal"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="8dp">
+            android:paddingHorizontal="@dimen/space_md"
+            android:paddingVertical="@dimen/space_sm">
 
             <ImageView
                 android:id="@+id/indicator_received"

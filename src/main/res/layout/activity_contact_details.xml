@@ -20,9 +20,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:orientation="vertical"
-                android:paddingStart="16dp"
-                android:paddingTop="16dp"
-                android:paddingEnd="16dp"
+                android:paddingStart="@dimen/space_lg"
+                android:paddingTop="@dimen/space_lg"
+                android:paddingEnd="@dimen/space_lg"
                 android:paddingBottom="32dp">
 
                 <com.google.android.material.card.MaterialCardView
@@ -39,7 +39,7 @@
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
-                        android:padding="20dp">
+                        android:padding="@dimen/space_xl">
 
                         <LinearLayout
                             android:layout_width="match_parent"
@@ -81,8 +81,8 @@
                                     android:background="?attr/selectableItemBackgroundBorderless"
                                     android:clickable="true"
                                     android:focusable="true"
-                                    android:paddingTop="4dp"
-                                    android:paddingBottom="4dp"
+                                    android:paddingTop="@dimen/space_xs"
+                                    android:paddingBottom="@dimen/space_xs"
                                     android:textAppearance="@style/TextAppearance.Material3.TitleLarge"
                                     android:textColor="?attr/colorOnSurface" />
 
@@ -90,7 +90,7 @@
                                     android:id="@+id/details_lastseen"
                                     android:layout_width="wrap_content"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginTop="4dp"
+                                    android:layout_marginTop="@dimen/space_xs"
                                     android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
                                     android:textColor="?attr/colorPrimary" />
 
@@ -98,7 +98,7 @@
                                     android:id="@+id/status_message"
                                     android:layout_width="match_parent"
                                     android:layout_height="wrap_content"
-                                    android:layout_marginTop="4dp"
+                                    android:layout_marginTop="@dimen/space_xs"
                                     android:maxLines="2"
                                     android:ellipsize="end"
                                     android:textAppearance="@style/TextAppearance.Material3.BodyMedium"
@@ -110,7 +110,7 @@
                             android:id="@+id/contact_address_row"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="16dp"
+                            android:layout_marginTop="@dimen/space_lg"
                             android:gravity="center_vertical"
                             android:orientation="horizontal">
 
@@ -145,10 +145,10 @@
                                 android:id="@+id/contact_header_share"
                                 android:layout_width="48dp"
                                 android:layout_height="48dp"
-                                android:layout_marginStart="8dp"
+                                android:layout_marginStart="@dimen/space_sm"
                                 android:background="?attr/selectableItemBackgroundBorderless"
                                 android:contentDescription="@string/contact_card_share_title"
-                                android:padding="12dp"
+                                android:padding="@dimen/space_md"
                                 android:src="@drawable/ic_share_24dp"
                                 app:tint="?attr/colorOnSurfaceVariant" />
                         </LinearLayout>
@@ -168,7 +168,7 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_gravity="start"
-                            android:layout_marginTop="8dp"
+                            android:layout_marginTop="@dimen/space_sm"
                             android:minWidth="0dp"
                             android:text="@string/add_contact"
                             android:textColor="?attr/colorPrimary" />
@@ -183,7 +183,7 @@
                     android:id="@+id/media_wrapper"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
                     app:cardElevation="0dp"
@@ -203,8 +203,8 @@
                             android:focusable="true"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:paddingStart="16dp"
-                            android:paddingEnd="12dp">
+                            android:paddingStart="@dimen/space_lg"
+                            android:paddingEnd="@dimen/space_md">
 
                             <TextView
                                 android:layout_width="0dp"
@@ -240,7 +240,7 @@
                     android:id="@+id/keys_wrapper"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
                     app:cardElevation="0dp"
@@ -256,7 +256,7 @@
                             android:layout_height="wrap_content"
                             android:gravity="center_vertical"
                             android:orientation="horizontal"
-                            android:padding="20dp">
+                            android:padding="@dimen/space_xl">
 
                             <ImageView
                                 android:layout_width="28dp"
@@ -268,7 +268,7 @@
                             <LinearLayout
                                 android:layout_width="0dp"
                                 android:layout_height="wrap_content"
-                                android:layout_marginStart="12dp"
+                                android:layout_marginStart="@dimen/space_md"
                                 android:layout_weight="1"
                                 android:orientation="vertical">
 
@@ -293,7 +293,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="20dp"
+                            android:layout_marginStart="@dimen/space_xl"
                             android:layout_marginTop="2dp"
                             android:text="@string/trust_ux_devices_title"
                             android:textAppearance="@style/TextAppearance.Material3.LabelLarge"
@@ -310,9 +310,9 @@
                             android:id="@+id/unverified_warning"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginStart="20dp"
-                            android:layout_marginTop="4dp"
-                            android:layout_marginEnd="20dp"
+                            android:layout_marginStart="@dimen/space_xl"
+                            android:layout_marginTop="@dimen/space_xs"
+                            android:layout_marginEnd="@dimen/space_xl"
                             app:cardBackgroundColor="?attr/colorSurface"
                             app:cardCornerRadius="@dimen/app_island_corner_radius"
                             app:cardElevation="0dp"
@@ -323,7 +323,7 @@
                                 android:layout_height="wrap_content"
                                 android:gravity="top"
                                 android:orientation="horizontal"
-                                android:padding="12dp">
+                                android:padding="@dimen/space_md">
 
                                 <ImageView
                                     android:id="@+id/unverified_warning_icon"
@@ -348,11 +348,11 @@
                         <LinearLayout
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="4dp"
+                            android:layout_marginTop="@dimen/space_xs"
                             android:orientation="vertical"
-                            android:paddingStart="8dp"
-                            android:paddingEnd="8dp"
-                            android:paddingBottom="8dp">
+                            android:paddingStart="@dimen/space_sm"
+                            android:paddingEnd="@dimen/space_sm"
+                            android:paddingBottom="@dimen/space_sm">
 
                             <LinearLayout
                                 android:layout_width="match_parent"
@@ -389,7 +389,7 @@
                     android:id="@+id/contact_admin_actions"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="16dp"
+                    android:layout_marginTop="@dimen/space_lg"
                     app:cardBackgroundColor="?attr/colorSurfaceContainer"
                     app:cardCornerRadius="@dimen/app_island_corner_radius"
                     app:cardElevation="0dp"
@@ -409,8 +409,8 @@
                             android:focusable="true"
                             android:minHeight="56dp"
                             android:gravity="center_vertical"
-                            android:paddingStart="20dp"
-                            android:paddingEnd="20dp"
+                            android:paddingStart="@dimen/space_xl"
+                            android:paddingEnd="@dimen/space_xl"
                             android:text="@string/action_block_contact"
                             android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
                             android:textColor="?attr/colorOnSurface" />
@@ -418,7 +418,7 @@
                         <View
                             android:layout_width="match_parent"
                             android:layout_height="1dp"
-                            android:layout_marginStart="20dp"
+                            android:layout_marginStart="@dimen/space_xl"
                             android:background="?attr/colorOutlineVariant" />
 
                         <TextView
@@ -430,8 +430,8 @@
                             android:focusable="true"
                             android:minHeight="56dp"
                             android:gravity="center_vertical"
-                            android:paddingStart="20dp"
-                            android:paddingEnd="20dp"
+                            android:paddingStart="@dimen/space_xl"
+                            android:paddingEnd="@dimen/space_xl"
                             android:text="@string/action_delete_contact"
                             android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
                             android:textColor="?attr/colorOnSurface" />

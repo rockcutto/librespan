@@ -41,7 +41,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="@dimen/publish_avatar_top_margin"
-                    android:layout_marginBottom="8dp"
+                    android:layout_marginBottom="@dimen/space_sm"
                     android:background="@drawable/background_account_profile_picture">
 
                     <ImageView
@@ -69,14 +69,14 @@
                     android:id="@+id/contact_only"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginVertical="12dp"
+                    android:layout_marginVertical="@dimen/space_md"
                     android:text="@string/show_to_contacts_only" />
 
                 <TextView
                     android:id="@+id/hint_or_warning"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginVertical="12dp"
+                    android:layout_marginVertical="@dimen/space_md"
                     android:textAppearance="?textAppearanceBodyMedium"
                     android:textColor="?colorError"
                     tools:text="@string/error_saving_avatar" />
@@ -92,8 +92,8 @@
             android:layout_alignParentStart="true"
             android:layout_alignParentEnd="true"
             android:layout_alignParentBottom="true"
-            android:paddingHorizontal="16dp"
-            android:paddingVertical="8dp">
+            android:paddingHorizontal="@dimen/space_lg"
+            android:paddingVertical="@dimen/space_sm">
 
             <Button
                 android:id="@+id/cancel_button"

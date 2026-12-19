@@ -5,9 +5,9 @@
     <com.google.android.material.card.MaterialCardView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_margin="8dp"
+        android:layout_margin="@dimen/space_sm"
         app:cardBackgroundColor="?attr/colorSurfaceContainerLow"
-        app:cardCornerRadius="18dp"
+        app:cardCornerRadius="@dimen/corner_radius_command"
         app:cardElevation="0dp"
         app:strokeWidth="0dp">
 
@@ -17,7 +17,7 @@
             android:layout_height="wrap_content"
             android:columnCount="2"
             android:orientation="horizontal"
-            android:padding="12dp"
+            android:padding="@dimen/space_md"
             android:useDefaultMargins="true" />
     </com.google.android.material.card.MaterialCardView>
 </layout>

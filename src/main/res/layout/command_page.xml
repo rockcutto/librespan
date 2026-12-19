@@ -13,10 +13,10 @@
             android:layout_above="@+id/actions"
             android:clipToPadding="false"
             android:orientation="vertical"
-            android:paddingStart="8dp"
-            android:paddingTop="8dp"
-            android:paddingEnd="8dp"
-            android:paddingBottom="8dp"
+            android:paddingStart="@dimen/space_sm"
+            android:paddingTop="@dimen/space_sm"
+            android:paddingEnd="@dimen/space_sm"
+            android:paddingBottom="@dimen/space_sm"
             app:layoutManager="androidx.recyclerview.widget.GridLayoutManager" />
 
         <GridView
@@ -29,10 +29,10 @@
             android:clipToPadding="false"
             android:horizontalSpacing="0dp"
             android:numColumns="2"
-            android:paddingStart="4dp"
-            android:paddingTop="4dp"
-            android:paddingEnd="4dp"
-            android:paddingBottom="4dp"
+            android:paddingStart="@dimen/space_xs"
+            android:paddingTop="@dimen/space_xs"
+            android:paddingEnd="@dimen/space_xs"
+            android:paddingBottom="@dimen/space_xs"
             android:verticalSpacing="0dp" />
 
     </RelativeLayout>

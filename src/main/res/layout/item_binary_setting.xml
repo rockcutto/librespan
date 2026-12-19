@@ -8,15 +8,15 @@
     android:focusable="true"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="16dp"
-    android:paddingEnd="8dp">
+    android:paddingStart="@dimen/space_lg"
+    android:paddingEnd="@dimen/space_sm">
 
     <TextView
         android:id="@+id/binary_setting_title"
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:paddingEnd="16dp"
+        android:paddingEnd="@dimen/space_lg"
         android:textAppearance="@style/TextAppearance.Material3.BodyLarge"
         android:textColor="?attr/colorOnSurface" />
 

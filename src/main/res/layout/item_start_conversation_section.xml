@@ -3,9 +3,9 @@
     android:id="@+id/section_title"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:paddingStart="16dp"
-    android:paddingTop="16dp"
-    android:paddingEnd="16dp"
+    android:paddingStart="@dimen/space_lg"
+    android:paddingTop="@dimen/space_lg"
+    android:paddingEnd="@dimen/space_lg"
     android:paddingBottom="6dp"
     android:textAppearance="@style/TextAppearance.Material3.TitleSmall"
     android:textColor="?attr/colorOnSurfaceVariant" />

@@ -44,8 +44,8 @@
                 android:layout_height="wrap_content"
                 android:layout_gravity="end"
                 android:minWidth="0dp"
-                android:paddingLeft="16dp"
-                android:paddingRight="16dp"
+                android:paddingLeft="@dimen/space_lg"
+                android:paddingRight="@dimen/space_lg"
                 android:text="@string/trust_ux_open_contact_security" />
         </LinearLayout>
     </com.google.android.material.card.MaterialCardView>

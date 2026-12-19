@@ -8,14 +8,14 @@
         android:id="@+id/calendarDayBackground"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
-        android:layout_margin="4dp" />
+        android:layout_margin="@dimen/space_xs" />
 
     <ImageView
         android:id="@+id/calendarDayImagePreview"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:foreground="@color/grey700_40"
-        android:layout_margin="4dp" />
+        android:layout_margin="@dimen/space_xs" />
 
     <TextView android:id="@+id/calendarDayText"
         android:layout_width="match_parent"

@@ -10,13 +10,13 @@
         android:id="@+id/contact_action_chat"
         android:layout_width="0dp"
         android:layout_height="64dp"
-        android:layout_marginEnd="4dp"
+        android:layout_marginEnd="@dimen/space_xs"
         android:layout_weight="1"
         android:clickable="true"
         android:contentDescription="@string/contact_action_chat"
         android:focusable="true"
         app:cardBackgroundColor="?attr/colorSurfaceContainer"
-        app:cardCornerRadius="16dp"
+        app:cardCornerRadius="@dimen/corner_radius_md"
         app:cardElevation="0dp"
         app:rippleColor="?attr/colorPrimaryContainer"
         app:strokeWidth="0dp">
@@ -26,8 +26,8 @@
             android:layout_height="match_parent"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingTop="4dp"
-            android:paddingBottom="4dp">
+            android:paddingTop="@dimen/space_xs"
+            android:paddingBottom="@dimen/space_xs">
 
             <ImageView
                 android:layout_width="24dp"
@@ -39,7 +39,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="@dimen/space_xs"
                 android:text="@string/contact_action_chat"
                 android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
                 android:textColor="?attr/colorOnSurface" />
@@ -50,14 +50,14 @@
         android:id="@+id/contact_action_call"
         android:layout_width="0dp"
         android:layout_height="64dp"
-        android:layout_marginStart="4dp"
-        android:layout_marginEnd="4dp"
+        android:layout_marginStart="@dimen/space_xs"
+        android:layout_marginEnd="@dimen/space_xs"
         android:layout_weight="1"
         android:clickable="true"
         android:contentDescription="@string/contact_action_call"
         android:focusable="true"
         app:cardBackgroundColor="?attr/colorSurfaceContainer"
-        app:cardCornerRadius="16dp"
+        app:cardCornerRadius="@dimen/corner_radius_md"
         app:cardElevation="0dp"
         app:rippleColor="?attr/colorPrimaryContainer"
         app:strokeWidth="0dp">
@@ -67,8 +67,8 @@
             android:layout_height="match_parent"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingTop="4dp"
-            android:paddingBottom="4dp">
+            android:paddingTop="@dimen/space_xs"
+            android:paddingBottom="@dimen/space_xs">
 
             <ImageView
                 android:layout_width="24dp"
@@ -80,7 +80,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="@dimen/space_xs"
                 android:text="@string/contact_action_call"
                 android:textAppearance="@style/TextAppearance.Material3.LabelMedium"
                 android:textColor="?attr/colorOnSurface" />
@@ -91,13 +91,13 @@
         android:id="@+id/contact_action_sound"
         android:layout_width="0dp"
         android:layout_height="64dp"
-        android:layout_marginStart="4dp"
+        android:layout_marginStart="@dimen/space_xs"
         android:layout_weight="1"
         android:clickable="true"
         android:contentDescription="@string/contact_action_sound"
         android:focusable="true"
         app:cardBackgroundColor="?attr/colorSurfaceContainer"
-        app:cardCornerRadius="16dp"
+        app:cardCornerRadius="@dimen/corner_radius_md"
         app:cardElevation="0dp"
         app:rippleColor="?attr/colorPrimaryContainer"
         app:strokeWidth="0dp">
@@ -107,8 +107,8 @@
             android:layout_height="match_parent"
             android:gravity="center"
             android:orientation="vertical"
-            android:paddingTop="4dp"
-            android:paddingBottom="4dp">
+            android:paddingTop="@dimen/space_xs"
+            android:paddingBottom="@dimen/space_xs">
 
             <ImageView
                 android:id="@+id/contact_action_sound_icon"
@@ -122,7 +122,7 @@
                 android:id="@+id/contact_action_sound_label"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:layout_marginTop="4dp"
+                android:layout_marginTop="@dimen/space_xs"
                 android:ellipsize="end"
                 android:gravity="center"
                 android:maxLines="1"

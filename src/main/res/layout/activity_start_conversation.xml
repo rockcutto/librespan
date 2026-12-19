@@ -21,11 +21,11 @@
                 <com.google.android.material.card.MaterialCardView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:layout_marginStart="8dp"
-                    android:layout_marginEnd="8dp"
-                    app:cardBackgroundColor="@color/chat_chrome_island"
-                    app:cardCornerRadius="24dp"
-                    app:cardElevation="2dp"
+                    android:layout_marginStart="@dimen/space_sm"
+                    android:layout_marginEnd="@dimen/space_sm"
+                    app:cardBackgroundColor="@color/conversation_header_island_bg"
+                    app:cardCornerRadius="@dimen/corner_radius_xl"
+                    app:cardElevation="4dp"
                     app:strokeWidth="0dp">
 
                     <include
@@ -38,11 +38,11 @@
                 android:id="@+id/search_container"
                 android:layout_width="match_parent"
                 android:layout_height="56dp"
-                android:layout_marginStart="16dp"
-                android:layout_marginTop="12dp"
-                android:layout_marginEnd="16dp"
+                android:layout_marginStart="@dimen/space_lg"
+                android:layout_marginTop="@dimen/space_md"
+                android:layout_marginEnd="@dimen/space_lg"
                 app:cardBackgroundColor="?attr/colorSurfaceContainerHigh"
-                app:cardCornerRadius="28dp"
+                app:cardCornerRadius="@dimen/corner_radius_2xl"
                 app:cardElevation="0dp"
                 app:strokeWidth="0dp">
 
@@ -51,8 +51,8 @@
                     android:layout_height="match_parent"
                     android:gravity="center_vertical"
                     android:orientation="horizontal"
-                    android:paddingStart="16dp"
-                    android:paddingEnd="12dp">
+                    android:paddingStart="@dimen/space_lg"
+                    android:paddingEnd="@dimen/space_md">
 
                     <ImageView
                         android:layout_width="24dp"
@@ -65,7 +65,7 @@
                         android:id="@+id/search_field"
                         android:layout_width="0dp"
                         android:layout_height="match_parent"
-                        android:layout_marginStart="12dp"
+                        android:layout_marginStart="@dimen/space_md"
                         android:layout_weight="1"
                         android:background="@null"
                         android:hint="@string/start_conversation_search_hint"
@@ -89,9 +89,9 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:orientation="horizontal"
-                    android:paddingStart="8dp"
-                    android:paddingTop="4dp"
-                    android:paddingEnd="8dp">
+                    android:paddingStart="@dimen/space_sm"
+                    android:paddingTop="@dimen/space_xs"
+                    android:paddingEnd="@dimen/space_sm">
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/add_contact_action"
@@ -125,9 +125,9 @@
             <FrameLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
-                android:paddingStart="16dp"
-                android:paddingEnd="16dp"
-                android:paddingBottom="4dp">
+                android:paddingStart="@dimen/space_lg"
+                android:paddingEnd="@dimen/space_lg"
+                android:paddingBottom="@dimen/space_xs">
 
                 <com.google.android.material.chip.Chip
                     android:id="@+id/online_only_filter"
@@ -148,7 +148,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="match_parent"
                     android:clipToPadding="false"
-                    android:paddingBottom="16dp"
+                    android:paddingBottom="@dimen/space_lg"
                     android:scrollbars="vertical" />
 
                 <LinearLayout
@@ -157,7 +157,7 @@
                     android:layout_height="match_parent"
                     android:gravity="center"
                     android:orientation="vertical"
-                    android:padding="16dp"
+                    android:padding="@dimen/space_lg"
                     android:visibility="gone">
 
                     <ImageView
@@ -173,7 +173,7 @@
                         android:id="@+id/empty_state_title"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="16dp"
+                        android:layout_marginTop="@dimen/space_lg"
                         android:gravity="center"
                         android:textAppearance="?attr/textAppearanceTitleMedium"
                         android:textColor="?colorOnSurface" />
@@ -182,7 +182,7 @@
                         android:id="@+id/empty_state_text"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="8dp"
+                        android:layout_marginTop="@dimen/space_sm"
                         android:gravity="center"
                         android:textAppearance="?attr/textAppearanceBodyMedium"
                         android:textColor="?colorOnSurfaceVariant" />
@@ -197,8 +197,8 @@
                 android:layout_height="wrap_content"
                 android:gravity="center"
                 android:orientation="vertical"
-                android:paddingHorizontal="16dp"
-                android:paddingBottom="8dp"
+                android:paddingHorizontal="@dimen/space_lg"
+                android:paddingBottom="@dimen/space_sm"
                 android:visibility="gone">
 
                 <com.google.android.material.button.MaterialButton
@@ -214,7 +214,7 @@
                     style="@style/Widget.Material3.Button.TextButton"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
+                    android:layout_marginTop="@dimen/space_xs"
                     android:visibility="gone" />
             </LinearLayout>
 

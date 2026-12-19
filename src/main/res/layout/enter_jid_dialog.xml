@@ -41,7 +41,7 @@
             android:id="@+id/bookmark"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="@dimen/space_sm"
             android:checked="true"
             android:text="@string/save_as_contact_or_bookmark"/>
     </LinearLayout>

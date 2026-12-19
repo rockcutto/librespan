@@ -22,7 +22,7 @@
             android:layout_height="wrap_content"
             android:layout_below="@+id/emojis"
             android:layout_centerHorizontal="true"
-            android:layout_marginTop="8dp"
+            android:layout_marginTop="@dimen/space_sm"
             android:contentDescription="@string/more_reactions"
             app:icon="@drawable/ic_more_horiz_24dp" />
 
