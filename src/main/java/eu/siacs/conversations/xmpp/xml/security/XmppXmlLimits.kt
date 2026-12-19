@@ -18,7 +18,7 @@ package eu.siacs.conversations.xmpp.xml.security
  */
 internal data class XmppXmlLimits(
     /** Nesting levels below the stream element. Legitimate XMPP stays under about 12. */
-    val maxDepth: Int = 32,
+    val maxDepth: Int = 64,
     /** Elements per stanza; a roster or disco result of ~15k entries fits. */
     val maxElements: Int = 32768,
     /** Attributes plus namespace declarations on one element. */

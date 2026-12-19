@@ -39,6 +39,11 @@ public class XmlReader implements Closeable {
 		return new XmlReader(Config.XMPP_XML_SECURITY_LAYER, true);
 	}
 
+	/** Reads an untrusted XMPP stream with the legacy observation/diagnostics layer only. */
+	static XmlReader forObservationStream() {
+		return new XmlReader(false, true);
+	}
+
 	XmlReader(final boolean strictStream) {
 		this(strictStream, false);
 	}

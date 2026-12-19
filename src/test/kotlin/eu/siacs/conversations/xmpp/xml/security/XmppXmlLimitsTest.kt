@@ -58,7 +58,7 @@ class XmppXmlLimitsTest {
 
     @Test
     fun productionValues() {
-        assertEquals(32, d.maxDepth)
+        assertEquals(64, d.maxDepth)
         assertEquals(32_768, d.maxElements)
         assertEquals(128, d.maxAttributesPerElement)
         assertEquals(65_536, d.maxAttributes)

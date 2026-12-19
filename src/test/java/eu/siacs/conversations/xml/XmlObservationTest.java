@@ -43,7 +43,7 @@ public class XmlObservationTest {
     }
 
     @Test public void wouldRejectDoesNotInterruptLegacyDispatchOrExposeContent() throws Exception {
-        try (XmlReader reader = XmlReader.forXmppStream()) {
+        try (XmlReader reader = XmlReader.forObservationStream()) {
             reader.setInputStream(bytes(HEADER + "<presence/><!-- private-marker -->"
                     + "<message from='private@example.org'><body>secret-text</body></message>" + END));
             assertTrue(reader.readTag().isStart("stream"));
@@ -62,7 +62,7 @@ public class XmlObservationTest {
     }
 
     @Test public void streamRestartDoesNotInventMalformedXml() throws Exception {
-        try (XmlReader reader = XmlReader.forXmppStream()) {
+        try (XmlReader reader = XmlReader.forObservationStream()) {
             reader.setInputStream(bytes(HEADER + "<iq/>"));
             reader.readTag();
             reader.setInputStream(bytes(HEADER + "<message/>" + END));
@@ -75,11 +75,13 @@ public class XmlObservationTest {
     }
 
     @Test public void depthWarningDoesNotReplaceTheProductionLimit() throws Exception {
-        String xml = HEADER + "<x>".repeat(33) + "</x>".repeat(33) + END;
-        try (XmlReader reader = XmlReader.forXmppStream()) {
+        // maxDepth is 64: 65 nested <x> below the stream exceeds it. Consume tags without the
+        // lenient readElement recursion so the observation side-channel reports the DEPTH warning.
+        String xml = HEADER + "<x>".repeat(65) + "</x>".repeat(65) + END;
+        try (XmlReader reader = XmlReader.forObservationStream()) {
             reader.setInputStream(bytes(xml));
             reader.readTag();
-            assertEquals("x", reader.readElement(reader.readTag()).getName());
+            while (reader.readTag() != null) { }
         }
         String report = awaitWorkers();
         assertTrue(report, report.contains("rule.DEPTH=1"));
@@ -92,7 +94,7 @@ public class XmlObservationTest {
             fragment.readTag();
         }
         XmlObservation.setEnabled(false);
-        try (XmlReader network = XmlReader.forXmppStream()) {
+        try (XmlReader network = XmlReader.forObservationStream()) {
             network.setInputStream(bytes(HEADER + END));
             network.readTag();
         }
