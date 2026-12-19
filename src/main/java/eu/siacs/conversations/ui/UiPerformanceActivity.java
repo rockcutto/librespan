@@ -3,13 +3,10 @@ package eu.siacs.conversations.ui;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
-import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
-import com.google.android.material.button.MaterialButton;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import java.io.OutputStream;
 import java.io.OutputStreamWriter;
@@ -21,12 +18,11 @@ import eu.siacs.conversations.R;
 import eu.siacs.conversations.ui.diagnostics.UiPerformanceDiagnostics;
 
 /** Explicit diagnostic management. Report formatting and user-requested export stay off main. */
-public final class UiPerformanceActivity extends ActionBarActivity implements UiPerformanceDiagnostics.ManagementActivity {
+public final class UiPerformanceActivity extends DiagnosticsActivity implements UiPerformanceDiagnostics.ManagementActivity {
     private static final int EXPORT = 701;
     private final ExecutorService reports = Executors.newSingleThreadExecutor();
     private final TextView[] values = new TextView[9];
     private MaterialSwitch toggle;
-    private LinearLayout rows;
     private boolean extended;
     private boolean pendingRefresh, exportPending, exportPickerOpen;
     private int reportJobs;
@@ -38,32 +34,23 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
         UiPerformanceDiagnostics.managementEntered(this);
         super.onCreate(state);
         exportPickerOpen = state != null && state.getBoolean("ui_perf_export_picker", false);
-        setContentView(R.layout.activity_ui_performance);
-        setSupportActionBar(findViewById(R.id.toolbar));
-        configureActionBar(getSupportActionBar());
         setTitle(R.string.ui_perf_title);
-        rows = findViewById(R.id.ui_performance_rows);
-        text(R.string.ui_perf_summary, false);
-        toggle = new MaterialSwitch(this);
-        toggle.setText(R.string.ui_perf_enable);
-        toggle.setChecked(UiPerformanceDiagnostics.isEnabled());
-        rows.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
-        toggle.setOnCheckedChangeListener((button, checked) -> {
+        addSummary(R.string.ui_perf_summary);
+        toggle = addSwitch(R.string.ui_perf_enable, UiPerformanceDiagnostics.isEnabled(), (button, checked) -> {
             UiPerformanceDiagnostics.setEnabled(this, checked);
             revision++; requestReport(0, null);
         });
-        MaterialSwitch details = new MaterialSwitch(this);
-        details.setText(R.string.ui_perf_extended);
-        details.setChecked(state != null && state.getBoolean("ui_perf_extended",false));
-        extended=details.isChecked();
-        rows.addView(details,new LinearLayout.LayoutParams(-1,-2));
-        details.setOnCheckedChangeListener((button,checked)-> {extended=checked; revision++; requestReport(0,null);});
-        button(R.string.ui_perf_refresh, () -> requestReport(0, null));
-        button(R.string.ui_perf_reset, () -> {
+        final MaterialSwitch details = addSwitch(
+                R.string.ui_perf_extended,
+                state != null && state.getBoolean("ui_perf_extended", false),
+                (button, checked) -> { extended = checked; revision++; requestReport(0, null); });
+        extended = details.isChecked();
+        addButton(R.string.ui_perf_refresh, () -> requestReport(0, null));
+        addButton(R.string.ui_perf_reset, () -> {
             UiPerformanceDiagnostics.reset(this); revision++; requestReport(0, null);
         });
-        button(R.string.ui_perf_copy, () -> requestReport(1, null));
-        button(R.string.ui_perf_export, () -> {
+        addButton(R.string.ui_perf_copy, () -> requestReport(1, null));
+        addButton(R.string.ui_perf_export, () -> {
             if (exportPickerOpen || exportPending) { toast(R.string.ui_perf_busy); return; }
             Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
             intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -76,12 +63,8 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
                 R.string.ui_perf_refresh_stats, R.string.ui_perf_slow, R.string.ui_perf_hitches,
                 R.string.ui_perf_locks, R.string.ui_perf_coverage, R.string.ui_perf_worst};
         for (int i = 0; i < labels.length; i++) {
-            text(labels[i], true);
-            values[i] = new TextView(this);
-            values[i].setTextIsSelectable(true);
-            values[i].setTypeface(Typeface.MONOSPACE);
-            values[i].setTextSize(12f);
-            rows.addView(values[i], new LinearLayout.LayoutParams(-1, -2));
+            addSectionTitle(labels[i]);
+            values[i] = addReport();
         }
     }
 
@@ -201,17 +184,6 @@ public final class UiPerformanceActivity extends ActionBarActivity implements Ui
         int from = text.indexOf(start); if (from < 0) return "—";
         from += start.length(); int to = text.indexOf(end, from);
         return to < 0 ? text.substring(from) : text.substring(from, to);
-    }
-    private void text(int label, boolean heading) {
-        TextView view = new TextView(this); view.setText(label);
-        view.setTextAppearance(heading ? com.google.android.material.R.style.TextAppearance_Material3_TitleMedium
-                : com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
-        int gap = Math.round(16 * getResources().getDisplayMetrics().density);
-        view.setPadding(0, gap, 0, gap / 2); rows.addView(view, new LinearLayout.LayoutParams(-1, -2));
-    }
-    private void button(int label, Runnable action) {
-        MaterialButton button = new MaterialButton(this); button.setText(label);
-        button.setOnClickListener(view -> action.run()); rows.addView(button, new LinearLayout.LayoutParams(-1, -2));
     }
     private void toast(int label) { Toast.makeText(this, label, Toast.LENGTH_SHORT).show(); }
 }

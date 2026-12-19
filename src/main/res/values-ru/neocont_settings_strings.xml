@@ -37,6 +37,8 @@
     <string name="neocont_diagnostics_summary">Подготовить технический отчёт для поиска проблем</string>
     <string name="neocont_settings_advanced">Для разработчиков</string>
     <string name="neocont_settings_advanced_summary">Диагностика и служебные инструменты</string>
+    <string name="neocont_dev_diagnostics">Диагностика</string>
+    <string name="neocont_dev_reports">Отчёты и логи</string>
     <string name="neocont_no_xmpp_account">Нет настроенной учётной записи XMPP</string>
     <string name="neocont_accounts_count">Аккаунтов: %1$d</string>
     <string name="profile_navigation_title">Профиль</string>

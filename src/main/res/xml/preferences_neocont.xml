@@ -618,31 +618,39 @@
             <extra android:name="page" android:value="neocont_advanced" />
         </intent>
 
-        <Preference
-            android:key="xml_observation"
-            android:layout="@layout/preference_subnavigation_row"
-            android:title="@string/xml_observation_title"
-            android:summary="@string/xml_observation_summary" />
-        <Preference
-            android:key="ui_performance"
-            android:layout="@layout/preference_subnavigation_row"
-            android:title="@string/ui_perf_title"
-            android:summary="@string/ui_perf_pref_summary" />
-        <Preference
-            android:key="secure_media_perf"
+        <PreferenceCategory
+            android:layout="@layout/preference_category_header"
+            android:title="@string/neocont_dev_diagnostics">
+            <Preference
+                android:key="xml_observation"
+                android:layout="@layout/preference_subnavigation_row"
+                android:title="@string/xml_observation_title"
+                android:summary="@string/xml_observation_summary" />
+            <Preference
+                android:key="ui_performance"
+                android:layout="@layout/preference_subnavigation_row"
+                android:title="@string/ui_perf_title"
+                android:summary="@string/ui_perf_pref_summary" />
+            <Preference
+                android:key="secure_media_perf"
                 android:layout="@layout/preference_subnavigation_row"
                 android:title="@string/secure_media_perf_title"
                 android:summary="@string/secure_media_perf_summary" />
-        <Preference
-            android:key="network_diagnostics"
-            android:layout="@layout/preference_subnavigation_row"
-            android:title="@string/network_diagnostics_title"
-            android:summary="@string/network_diagnostics_pref_summary" />
-        <Preference
-            android:key="call_diagnostics"
-            android:layout="@layout/preference_subnavigation_row"
-            android:title="@string/call_diagnostics_title"
-            android:summary="@string/call_diagnostics_summary" />
+            <Preference
+                android:key="network_diagnostics"
+                android:layout="@layout/preference_subnavigation_row"
+                android:title="@string/network_diagnostics_title"
+                android:summary="@string/network_diagnostics_pref_summary" />
+            <Preference
+                android:key="call_diagnostics"
+                android:layout="@layout/preference_subnavigation_row"
+                android:title="@string/call_diagnostics_title"
+                android:summary="@string/call_diagnostics_summary" />
+        </PreferenceCategory>
+
+        <PreferenceCategory
+            android:layout="@layout/preference_category_header"
+            android:title="@string/neocont_dev_reports">
             <SwitchPreference
                 android:defaultValue="@bool/send_crash_reports"
                 android:key="send_crash_reports"
@@ -655,5 +663,6 @@
                 android:layout="@layout/preference_subnavigation_row"
                 android:title="@string/neocont_diagnostics"
                 android:summary="@string/neocont_diagnostics_summary" />
+        </PreferenceCategory>
     </PreferenceScreen>
 </PreferenceScreen>

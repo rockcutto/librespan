@@ -1728,6 +1728,8 @@
     <string name="neocont_diagnostics_summary">Technischen Bericht zur Fehlerbehebung erstellen</string>
     <string name="neocont_settings_advanced">Für Entwickler</string>
     <string name="neocont_settings_advanced_summary">Diagnose- und Dienstwerkzeuge</string>
+    <string name="neocont_dev_diagnostics">Diagnose</string>
+    <string name="neocont_dev_reports">Berichte und Protokolle</string>
     <string name="neocont_no_xmpp_account">Kein XMPP-Konto eingerichtet</string>
     <string name="neocont_accounts_count">%1$d Konten</string>
     <string name="profile_navigation_title">Profil</string>

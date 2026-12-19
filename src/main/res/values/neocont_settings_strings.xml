@@ -37,6 +37,8 @@
     <string name="neocont_diagnostics_summary">Prepare a technical report for troubleshooting</string>
     <string name="neocont_settings_advanced">For developers</string>
     <string name="neocont_settings_advanced_summary">Diagnostics and service tools</string>
+    <string name="neocont_dev_diagnostics">Diagnostics</string>
+    <string name="neocont_dev_reports">Reports and logs</string>
     <string name="neocont_no_xmpp_account">No XMPP account is configured</string>
     <string name="neocont_accounts_count">%1$d accounts</string>
     <string name="profile_navigation_title">Profile</string>

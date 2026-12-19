@@ -9,10 +9,7 @@ import android.net.NetworkCapabilities;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.text.TextUtils;
-import android.view.Gravity;
-import android.view.ViewGroup;
 import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -43,7 +40,7 @@ import im.conversations.android.xmpp.model.stanza.Iq;
  * No periodic work is scheduled. The test runs only after the user presses the button and stops
  * when this Activity is destroyed.
  */
-public final class NetworkDiagnosticsActivity extends XmppActivity {
+public final class NetworkDiagnosticsActivity extends DiagnosticsActivity {
 
     private static final int TCP_PROBES = 3;
     private static final int TCP_TIMEOUT_MS = 3500;
@@ -60,7 +57,12 @@ public final class NetworkDiagnosticsActivity extends XmppActivity {
     protected void onCreate(final Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setTitle(R.string.network_diagnostics_title);
-        setContentView(createContent());
+        addSummary(R.string.network_diagnostics_summary);
+        final LinearLayout actions = addActionRow();
+        runButton = addActionButton(actions, R.string.network_diagnostics_run, this::runDiagnostics);
+        runButton.setEnabled(false);
+        addActionButton(actions, R.string.secure_media_perf_copy, this::copyReport);
+        reportView = addReport();
         showIdleReport();
     }
 
@@ -76,70 +78,6 @@ public final class NetworkDiagnosticsActivity extends XmppActivity {
         if (runButton != null) {
             runButton.setEnabled(true);
         }
-    }
-
-    @Override
-    protected void refreshUiReal() {
-        // This screen is intentionally snapshot-based. Live service/UI refreshes do not mutate
-        // the last diagnostic result.
-    }
-
-    private ScrollView createContent() {
-        final int padding = dp(20);
-        final int gap = dp(12);
-
-        final ScrollView scroll = new ScrollView(this);
-        final LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(padding, padding, padding, padding);
-        scroll.addView(
-                root,
-                new ScrollView.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final TextView summary = new TextView(this);
-        summary.setText(R.string.network_diagnostics_summary);
-        summary.setTextAppearance(
-                com.google.android.material.R.style.TextAppearance_Material3_BodyMedium);
-        root.addView(
-                summary,
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        final LinearLayout actions = new LinearLayout(this);
-        actions.setOrientation(LinearLayout.HORIZONTAL);
-        actions.setGravity(Gravity.END);
-        actions.setPadding(0, gap, 0, 0);
-        root.addView(
-                actions,
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        runButton = new MaterialButton(this, null);
-        runButton.setText(R.string.network_diagnostics_run);
-        runButton.setEnabled(false);
-        runButton.setOnClickListener(view -> runDiagnostics());
-        actions.addView(runButton);
-
-        final MaterialButton copyButton = new MaterialButton(this, null);
-        copyButton.setText(R.string.secure_media_perf_copy);
-        copyButton.setOnClickListener(view -> copyReport());
-        actions.addView(copyButton);
-
-        reportView = new TextView(this);
-        reportView.setTextIsSelectable(true);
-        reportView.setTextSize(14f);
-        reportView.setPadding(0, gap, 0, gap);
-        root.addView(
-                reportView,
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        return scroll;
     }
 
     private void showIdleReport() {
@@ -525,10 +463,6 @@ public final class NetworkDiagnosticsActivity extends XmppActivity {
                         getString(R.string.network_diagnostics_title),
                         lastReport));
         Toast.makeText(this, R.string.network_diagnostics_copied, Toast.LENGTH_SHORT).show();
-    }
-
-    private int dp(final int value) {
-        return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
     private static final class Endpoint {

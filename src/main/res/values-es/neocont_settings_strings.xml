@@ -38,6 +38,8 @@
     <string name="neocont_diagnostics_summary">Preparar un informe técnico para solucionar problemas</string>
     <string name="neocont_settings_advanced">Para desarrolladores</string>
     <string name="neocont_settings_advanced_summary">Diagnóstico y herramientas de servicio</string>
+    <string name="neocont_dev_diagnostics">Diagnóstico</string>
+    <string name="neocont_dev_reports">Informes y registros</string>
     <string name="neocont_no_xmpp_account">No hay ninguna cuenta XMPP configurada</string>
     <string name="neocont_accounts_count">%1$d cuentas</string>
     <string name="profile_navigation_title">Perfil</string>

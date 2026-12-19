@@ -177,8 +177,8 @@ public class Conversations extends Application {
         CallDiagnosticsRuntime.initialize(getApplicationContext());
         final var xmlPrefs = PreferenceManager.getDefaultSharedPreferences(this);
         eu.siacs.conversations.xmpp.xml.security.XmlObservation.setEnabled(
-                !Config.XMPP_XML_SECURITY_LAYER && xmlPrefs.getBoolean("developer_mode_enabled", false)
-                        && xmlPrefs.getBoolean(eu.siacs.conversations.xmpp.xml.security.XmlObservation.PREFERENCE, true));
+                xmlPrefs.getBoolean("developer_mode_enabled", false)
+                        && xmlPrefs.getBoolean(eu.siacs.conversations.xmpp.xml.security.XmlObservation.PREFERENCE, false));
         secureContentAccountRegistry = new SecureContentAccountRegistry();
         secureContentStoreProvider =
                 new SecureContentStoreProvider(getApplicationContext(), secureContentAccountRegistry);

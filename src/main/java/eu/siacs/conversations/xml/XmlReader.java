@@ -49,7 +49,7 @@ public class XmlReader implements Closeable {
 	}
 
 	private XmlReader(final boolean strictStream, final boolean network) {
-		this.observeStream = network && !strictStream;
+		this.observeStream = network;
 		this.parser = Xml.newPullParser();
 		try {
 			this.parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, true);

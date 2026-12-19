@@ -2,29 +2,29 @@ package eu.siacs.conversations.ui;
 
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.Typeface;
 import android.os.Bundle;
-import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+
 import androidx.preference.PreferenceManager;
-import com.google.android.material.button.MaterialButton;
+
 import com.google.android.material.materialswitch.MaterialSwitch;
-import eu.siacs.conversations.Config;
-import eu.siacs.conversations.R;
-import eu.siacs.conversations.xmpp.xml.security.XmlObservation;
+
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
+import eu.siacs.conversations.R;
+import eu.siacs.conversations.xmpp.xml.security.XmlObservation;
+
 /** Developer-only counters. Export goes only to a user-selected document. */
-public final class XmlObservationActivity extends ActionBarActivity {
+public final class XmlObservationActivity extends DiagnosticsActivity {
     private static final int EXPORT = 735;
     private TextView counters, summary;
 
     static void configure(SharedPreferences prefs) {
-        XmlObservation.setEnabled(!Config.XMPP_XML_SECURITY_LAYER
-                && prefs.getBoolean(SettingsActivity.PREFERENCE_DEVELOPER_MODE, false)
-                && prefs.getBoolean(XmlObservation.PREFERENCE, true));
+        XmlObservation.setEnabled(
+                prefs.getBoolean(SettingsActivity.PREFERENCE_DEVELOPER_MODE, false)
+                        && prefs.getBoolean(XmlObservation.PREFERENCE, false));
     }
 
     @Override protected void onCreate(Bundle state) {
@@ -35,36 +35,24 @@ public final class XmlObservationActivity extends ActionBarActivity {
             return;
         }
         configure(prefs);
-        setContentView(R.layout.activity_ui_performance);
-        setSupportActionBar(findViewById(R.id.toolbar));
-        configureActionBar(getSupportActionBar());
         setTitle(R.string.xml_observation_title);
-        final LinearLayout rows = findViewById(R.id.ui_performance_rows);
-        final MaterialSwitch toggle = new MaterialSwitch(this);
-        toggle.setText(R.string.xml_observation_enable);
-        toggle.setChecked(XmlObservation.isEnabled());
-        toggle.setEnabled(!Config.XMPP_XML_SECURITY_LAYER);
-        rows.addView(toggle, new LinearLayout.LayoutParams(-1, -2));
-        final TextView explanation = new TextView(this);
-        explanation.setText(R.string.xml_observation_detail);
-        rows.addView(explanation);
-        summary = new TextView(this);
-        summary.setTextAppearance(com.google.android.material.R.style.TextAppearance_Material3_TitleMedium);
-        rows.addView(summary);
-        counters = new TextView(this);
-        counters.setTypeface(Typeface.MONOSPACE);
-        counters.setTextIsSelectable(true);
-        int gap = Math.round(16 * getResources().getDisplayMetrics().density);
-        counters.setPadding(0, gap, 0, gap);
-        rows.addView(counters);
-        toggle.setOnCheckedChangeListener((button, checked) -> {
-            prefs.edit().putBoolean(XmlObservation.PREFERENCE, checked).apply();
-            configure(prefs);
-            refresh();
-        });
-        button(rows, R.string.ui_perf_refresh, this::refresh);
-        button(rows, R.string.ui_perf_export, this::export);
-        button(rows, R.string.ui_perf_reset, () -> {
+
+        final MaterialSwitch toggle = addSwitch(
+                R.string.xml_observation_enable,
+                XmlObservation.isEnabled(),
+                (button, checked) -> {
+                    prefs.edit().putBoolean(XmlObservation.PREFERENCE, checked).apply();
+                    configure(prefs);
+                    refresh();
+                });
+
+        addSummary(R.string.xml_observation_detail);
+        summary = addText((CharSequence) null, true);
+        counters = addReport();
+
+        addButton(R.string.ui_perf_refresh, this::refresh);
+        addButton(R.string.ui_perf_export, this::export);
+        addButton(R.string.ui_perf_reset, () -> {
             XmlObservation.resetCounters();
             refresh();
         });
@@ -80,13 +68,6 @@ public final class XmlObservationActivity extends ActionBarActivity {
         summary.setText(getString(R.string.xml_observation_counts,
                 counts[0], counts[1], counts[2], counts[3]));
         counters.setText(XmlObservation.report());
-    }
-
-    private void button(LinearLayout rows, int label, Runnable action) {
-        MaterialButton button = new MaterialButton(this);
-        button.setText(label);
-        button.setOnClickListener(v -> action.run());
-        rows.addView(button, new LinearLayout.LayoutParams(-1, -2));
     }
 
     private void export() {

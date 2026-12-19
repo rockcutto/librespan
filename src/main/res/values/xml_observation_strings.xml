@@ -3,6 +3,6 @@
     <string name="xml_observation_title">XML diagnostics</string>
     <string name="xml_observation_summary">Incoming XMPP checks without blocking</string>
     <string name="xml_observation_enable">Observe incoming XML</string>
-    <string name="xml_observation_detail">Enforcement is off. Observation starts with the next XML stream and stops at the first rejection in each stream. Backlog can interrupt observation. Only counters are retained in memory and exported. No XML, addresses or messages are saved.</string>
+    <string name="xml_observation_detail">Observation starts with the next XML stream and stops at the first rejection in each stream. Backlog can interrupt observation. Only counters are retained in memory and exported. No XML, addresses or messages are saved.</string>
     <string name="xml_observation_counts">Streams started %1$d\nCompleted elements %2$d\nWould reject %3$d\nSkipped or interrupted checks %4$d</string>
 </resources>

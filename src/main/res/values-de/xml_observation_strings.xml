@@ -3,6 +3,6 @@
     <string name="xml_observation_title">XML-Diagnose</string>
     <string name="xml_observation_summary">Eingehendes XMPP ohne Blockierung prüfen</string>
     <string name="xml_observation_enable">Eingehendes XML beobachten</string>
-    <string name="xml_observation_detail">Die Blockierung ist aus. Die Beobachtung beginnt mit dem nächsten XML-Stream und endet beim ersten Verstoß in jedem Stream. Bei Überlastung sind Lücken möglich. Nur Zähler werden im Speicher gehalten und exportiert. XML, Adressen und Nachrichten werden nicht gespeichert.</string>
+    <string name="xml_observation_detail">Die Beobachtung beginnt mit dem nächsten XML-Stream und endet beim ersten Verstoß in jedem Stream. Bei Überlastung sind Lücken möglich. Nur Zähler werden im Speicher gehalten und exportiert. XML, Adressen und Nachrichten werden nicht gespeichert.</string>
     <string name="xml_observation_counts">Gestartete Streams %1$d\nVollständige Elemente %2$d\nTreffer %3$d\nAusgelassene oder unterbrochene Prüfungen %4$d</string>
 </resources>

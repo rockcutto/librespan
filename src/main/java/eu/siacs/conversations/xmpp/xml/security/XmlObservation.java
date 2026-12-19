@@ -53,7 +53,8 @@ public final class XmlObservation extends FilterInputStream {
 
     public static synchronized String report() {
         final StringBuilder out = new StringBuilder("LibreSpan XML observation v1\n")
-                .append("enforcement=false\nobservation=").append(enabled)
+                .append("enforcement=").append(eu.siacs.conversations.Config.XMPP_XML_SECURITY_LAYER)
+                .append("\nobservation=").append(enabled)
                 .append("\nstreams_started=").append(streams)
                 .append("\nworkers_active=").append(workers.size())
                 .append("\ntop_level_elements_completed=").append(frames.get())
