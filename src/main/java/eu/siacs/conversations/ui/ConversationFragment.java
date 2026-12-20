@@ -9234,10 +9234,13 @@ public class ConversationFragment extends XmppFragment
         } else {
             room.ignoreMucOccupant(target);
         }
-        refresh(false);
+        refreshMucIgnore();
     }
 
     public void refreshMucIgnore() {
+        // Ignore state is not part of the timeline revision, so force a structural rebuild;
+        // otherwise the gate returns NONE and the filtered message list is not re-rendered.
+        forceTimelineRebuild = true;
         refresh(false);
     }
 

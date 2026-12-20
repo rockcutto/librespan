@@ -69,6 +69,41 @@ public class MucOccupantIgnoreTest {
     }
 
     @Test
+    public void latestMessageSkipsIgnoredOccupant() {
+        final Conversation room = room();
+        room.ignoreMucOccupant(user(room, "alice", "alice@example.test", "occ-1"));
+
+        final Message aliceFirst =
+                new Message(room, "from alice", Message.ENCRYPTION_NONE);
+        aliceFirst.setTrueCounterpart(Jid.of("alice@example.test"));
+        room.add(aliceFirst);
+
+        final Message bob = new Message(room, "from bob", Message.ENCRYPTION_NONE);
+        bob.setTrueCounterpart(Jid.of("bob@example.test"));
+        room.add(bob);
+
+        final Message aliceLatest =
+                new Message(room, "from alice again", Message.ENCRYPTION_NONE);
+        aliceLatest.setTrueCounterpart(Jid.of("alice@example.test"));
+        room.add(aliceLatest);
+
+        assertEquals(bob, room.getLatestMessage());
+    }
+
+    @Test
+    public void latestMessageFallsBackToStatusWhenOnlyIgnoredMessagesRemain() {
+        final Conversation room = room();
+        room.ignoreMucOccupant(user(room, "alice", "alice@example.test", "occ-1"));
+
+        final Message aliceOnly =
+                new Message(room, "from alice", Message.ENCRYPTION_NONE);
+        aliceOnly.setTrueCounterpart(Jid.of("alice@example.test"));
+        room.add(aliceOnly);
+
+        assertEquals(Message.TYPE_STATUS, room.getLatestMessage().getType());
+    }
+
+    @Test
     public void jsonRoundTripPreservesAllIdentityFields() {
         final MucOccupantIgnore withRealJid =
                 new MucOccupantIgnore(Jid.of("alice@example.test"), Jid.of("room@conf/alice"), "occ-1");

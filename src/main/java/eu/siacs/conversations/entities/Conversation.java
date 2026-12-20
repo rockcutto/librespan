@@ -1329,13 +1329,37 @@ public class Conversation extends AbstractEntity
         UiPerformanceDiagnostics.end(__uiWait);
         final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
         try {
-            if (this.messages.size() == 0) {
+            final List<MucOccupantIgnore> ignored =
+                    mode == MODE_MULTI ? getIgnoredMucOccupants() : null;
+            if (this.messages.size() == 0 || ignored == null || ignored.isEmpty()) {
+                if (this.messages.size() == 0) {
+                    Message message = new Message(this, "", Message.ENCRYPTION_NONE);
+                    message.setType(Message.TYPE_STATUS);
+                    message.setTime(Math.max(getCreated(), getLastClearHistory().getTimestamp()));
+                    return message;
+                }
+                return this.messages.get(this.messages.size() - 1);
+            } else {
+                // The roster preview (and notifications) must not surface a locally ignored
+                // MUC occupant: skip their messages and fall back to the latest visible one.
+                for (int i = this.messages.size() - 1; i >= 0; --i) {
+                    final Message candidate = this.messages.get(i);
+                    final MucOptions.User user = getMucOptions().resolveUser(candidate);
+                    boolean isIgnored = false;
+                    for (final MucOccupantIgnore ignore : ignored) {
+                        if (ignore.matches(user)) {
+                            isIgnored = true;
+                            break;
+                        }
+                    }
+                    if (!isIgnored) {
+                        return candidate;
+                    }
+                }
                 Message message = new Message(this, "", Message.ENCRYPTION_NONE);
                 message.setType(Message.TYPE_STATUS);
                 message.setTime(Math.max(getCreated(), getLastClearHistory().getTimestamp()));
                 return message;
-            } else {
-                return this.messages.get(this.messages.size() - 1);
             }
 
         } finally { UiPerformanceDiagnostics.end(__uiHold); }
