@@ -131,6 +131,11 @@ public class SecureEditAcceptanceTest {
             db.execSQL("ALTER TABLE secure_message_payload_reference DROP COLUMN edit_basis");
             db.execSQL("ALTER TABLE secure_message_payload_publication DROP COLUMN edit_intent");
         }
+        // Schema v70 added the correction-payload trigger plus its obligations table. Drop both
+        // before removing the columns they depend on: otherwise DROP COLUMN mucDeferredArchivePeer
+        // fails on the trigger body, and the v70 migration would re-create the obligations table.
+        db.execSQL("DROP TRIGGER IF EXISTS hide_mam_correction_payload");
+        db.execSQL("DROP TABLE IF EXISTS mam_correction_obligations");
         db.execSQL("DROP INDEX muc_deferred_archive_uid");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucDeferredArchiveUid");
         db.execSQL("ALTER TABLE messages DROP COLUMN mucDeferredArchivePeer");

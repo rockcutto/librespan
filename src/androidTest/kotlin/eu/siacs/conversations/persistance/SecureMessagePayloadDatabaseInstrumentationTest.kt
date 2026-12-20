@@ -289,7 +289,7 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
     }
 
     @Test
-    fun firstProtectedTextUsesThreeMetadataCommitsAndSurvivesReopen() {
+    fun firstProtectedTextUsesTwoDurableCommitsAndSurvivesReopen() {
         val (room, _, _) = mamOriginal(
             SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING,
         )
@@ -302,8 +302,10 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         counter.commits = 0
         val reference = SecureMessageTextRepository(coordinator, databaseBackend).publishInitial(message)
         try {
-            // WRITING (including the relation and incomplete marker), READY_TO_COMMIT, COMMITTED.
-            assertEquals(3, counter.commits)
+            // WRITING (durable: record + relation + incomplete marker) and COMMITTED (durable).
+            // READY_TO_COMMIT is a best-effort apply() recovered via the journal, so it is not
+            // a synchronous commit() and is not counted here.
+            assertEquals(2, counter.commits)
             databaseBackend.close()
             databaseBackend = DatabaseBackendImpl(context, DATABASE_PASSWORD)
             assertEquals(reference, databaseBackend.findSecureMessagePayloadReference(account, message.uuid))
@@ -1398,9 +1400,17 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
             it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("client", null))
         }
 
-        // A competing row without a room ID cannot be excluded at commit time.
-        assertFalse(databaseBackend.createProtectedTextMessage(distinct, account))
-        assertNull(databaseBackend.getSecureMessagePayloadMode(account, distinct.uuid))
+        // A weak client-ID match is not proof of identity: a distinct archive event is admitted
+        // even when the competing row has no room SID (the SQL-level policy is covered by
+        // MamIndependentOriginalSqlTest). Only the authoritative archive/room identity blocks.
+        val weakProbe = mamReplay(room).also {
+            it.remoteMsgId = "client"
+            it.serverMsgId = "probe-archive"
+            it.roomStanzaId = "probe-room-id"
+            it.setHistoricalDistinctInsert(MamArchiveIdentity.DistinctInsert("client", null))
+        }
+        assertTrue(databaseBackend.createProtectedTextMessage(weakProbe, account))
+        assertEquals(SecureMessagePayloadMode.PENDING, databaseBackend.getSecureMessagePayloadMode(account, weakProbe.uuid))
 
         db.execSQL("UPDATE messages SET roomStanzaId='first-room-id' WHERE uuid=?", arrayOf(first.uuid))
         val secondRef = repository.publishInitial(distinct)
@@ -1418,7 +1428,7 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         assertNull(databaseBackend.getSecureMessagePayloadMode(account, concurrentReplay.uuid))
         assertEquals(distinct.uuid, databaseBackend.getMessageWithServerMsgId(room, "second-archive").uuid)
         db.rawQuery("SELECT body FROM messages WHERE conversationUuid=?", arrayOf(room.uuid)).use { rows ->
-            assertEquals(2, rows.count)
+            assertEquals(3, rows.count)
             while (rows.moveToNext()) assertEquals("", rows.getString(0))
         }
     }
@@ -1554,7 +1564,9 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         val liveReference = repo.replaceIncomingMuc(live, originalReference, "client", null) { true }
 
         val staleResident = head()
-        assertEquals(IncomingMucEditResult.STORED_ORDER_UNKNOWN,
+        // An untimestamped live edit is not authoritative for ordering: the trusted archived
+        // correction is accepted rather than deferred (see timestampedCorrectionOrdersAroundUntimestampedTailEdit).
+        assertEquals(IncomingMucEditResult.ACCEPTED,
             staleResident.prepareIncomingCorrection("edit-client", "z-e1", 10, null, true))
         assertEquals(IncomingMucEditResult.ARCHIVE_TIME_MISSING,
             head().prepareIncomingCorrection("edit-client", "z-e1", 0, "room/edit-one", true))
