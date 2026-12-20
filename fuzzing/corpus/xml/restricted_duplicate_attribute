@@ -1,0 +1,1 @@
+<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><message to="a@example.org" to="b@example.org"/></stream:stream>

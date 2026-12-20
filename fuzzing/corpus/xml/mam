@@ -1,0 +1,9 @@
+<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><message>
+<result xmlns="urn:xmpp:mam:2" id="1">
+<forwarded xmlns="urn:xmpp:forward:0">
+<message xmlns="jabber:client">
+<body>Archived message</body>
+</message>
+</forwarded>
+</result>
+</message></stream:stream>

@@ -1,0 +1,1 @@
+<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><message xmlns:a="urn:a" xmlns:b="urn:b" a:k="1" b:k="2" xml:lang="en"/></stream:stream>

@@ -1,0 +1,5 @@
+<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams"><presence from="room@example.org/user">
+<x xmlns="http://jabber.org/protocol/muc#user">
+<item affiliation="member" role="participant"/>
+</x>
+</presence></stream:stream>

@@ -1,0 +1,108 @@
+buildscript {
+    repositories {
+        mavenCentral()
+    }
+    dependencies {
+        classpath "org.jetbrains.kotlin:kotlin-gradle-plugin:2.3.0"
+    }
+}
+
+apply plugin: 'org.jetbrains.kotlin.jvm'
+
+repositories {
+    mavenCentral()
+}
+
+def appKotlin = file(
+    '../build/tmp/kotlin-classes/conversationsFreeDebug'
+)
+
+kotlin {
+    jvmToolchain(17)
+
+    // The fragmentation harness and oracle are shared with the app's JVM unit tests so that
+    // the same checks run on the Android platform parser.
+    sourceSets.main.kotlin.srcDir('harness/kotlin')
+
+    compilerOptions {
+        // The reduced-limit target needs the internal XmppXmlLimits constructor.
+        freeCompilerArgs.add("-Xfriend-paths=${appKotlin.absolutePath}")
+    }
+}
+
+def appJava = file(
+    '../build/intermediates/javac/conversationsFreeDebug/compileConversationsFreeDebugJavaWithJavac/classes'
+)
+
+sourceSets {
+    acceptanceHooks {}
+}
+
+def acceptanceHooksJar = tasks.register('acceptanceHooksJar', Jar) {
+    archiveFileName = 'acceptance-hooks.jar'
+    from sourceSets.acceptanceHooks.output
+}
+
+dependencies {
+    implementation files(appKotlin, appJava)
+    implementation 'net.sf.kxml:kxml2:2.3.0'
+    // The Jazzer CLI supplies this API when the acceptance target is run.
+    compileOnly 'com.code-intelligence:jazzer-api:0.30.0'
+    acceptanceHooksCompileOnly 'com.code-intelligence:jazzer-api:0.30.0'
+    compileOnly files(acceptanceHooksJar)
+}
+
+tasks.register('verifyProductionClasses') {
+    doLast {
+        assert new File(
+            appKotlin,
+            'eu/siacs/conversations/xmpp/xml/security/StrictXmlTokenReader.class'
+        ).isFile()
+
+        assert new File(
+            appJava,
+            'eu/siacs/conversations/xml/Tag.class'
+        ).isFile()
+
+        assert new File(
+            appJava,
+            'eu/siacs/conversations/xmpp/InboundStanzaRoute.class'
+        ).isFile()
+    }
+}
+
+tasks.named('compileKotlin') {
+    dependsOn 'verifyProductionClasses'
+}
+
+tasks.register('writeFuzzClasspath') {
+    dependsOn 'classes'
+
+    doLast {
+        def output = file('build/fuzz-classpath.txt')
+        output.parentFile.mkdirs()
+        output.text = sourceSets.main.runtimeClasspath.asPath
+    }
+}
+
+// Replays the public fixtures once through the fuzz drivers. Not a fuzzing run. The directory
+// must match corpus/PUBLIC_FIXTURES.sha256 exactly.
+tasks.register('replayCorpus', JavaExec) {
+    dependsOn 'classes'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'eu.siacs.conversations.xmpp.xml.security.fuzz.CorpusReplay'
+    systemProperty 'replay.mutations', (project.findProperty('mutations') ?: '300')
+    systemProperty 'replay.publicCorpus', file('corpus').absolutePath
+}
+
+// Replays the private regression corpus, which lives outside the repository:
+//   LIBRESPAN_PRIVATE_SECURITY_CORPUS=/path ./gradlew -p fuzzing replayPrivate
+// or -PprivateCorpus=/path. Fails when the directory is missing, empty or inside the repository.
+tasks.register('replayPrivate', JavaExec) {
+    dependsOn 'classes'
+    classpath = sourceSets.main.runtimeClasspath
+    mainClass = 'eu.siacs.conversations.xmpp.xml.security.fuzz.PrivateReplay'
+    systemProperty 'replay.repoRoot', rootDir.parentFile.absolutePath
+    def corpus = project.findProperty('privateCorpus') ?: System.getenv('LIBRESPAN_PRIVATE_SECURITY_CORPUS')
+    if (corpus != null) args corpus.toString()
+}
