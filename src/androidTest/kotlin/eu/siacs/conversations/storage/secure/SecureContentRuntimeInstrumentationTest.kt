@@ -10,6 +10,7 @@ import java.util.UUID
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -80,6 +81,32 @@ class SecureContentRuntimeInstrumentationTest {
             session.close()
             registry.replaceRegisteredAccountUuids(listOf(accountUuid))
             store.delete(accountUuid, contentId)
+        }
+    }
+
+    @Test
+    fun deletingWhileAccountIsUnregisteredFailsClosedInsteadOfSilentlyLeaking() {
+        val accountUuid = freshId("account")
+        val contentId = freshId("content")
+        val messageUuid = freshId("message")
+        registry.replaceRegisteredAccountUuids(listOf(accountUuid))
+
+        val store = RuntimeSecureContentStore(context, registry)
+        publish(store, accountUuid, contentId, messageUuid, "ownership-bound payload".toByteArray())
+        try {
+            // Revoking the owner must not let delete silently skip the object: that would leak it
+            // and make account cleanup later fail on the still-owned key material.
+            registry.replaceRegisteredAccountUuids(emptyList())
+            assertThrows(IllegalArgumentException::class.java) {
+                store.delete(accountUuid, contentId)
+            }
+            // The object must still be present after the rejected delete.
+            registry.replaceRegisteredAccountUuids(listOf(accountUuid))
+            assertNotNull(store.find(accountUuid, contentId))
+        } finally {
+            registry.replaceRegisteredAccountUuids(listOf(accountUuid))
+            store.delete(accountUuid, contentId)
+            assertNull(store.find(accountUuid, contentId))
         }
     }
 

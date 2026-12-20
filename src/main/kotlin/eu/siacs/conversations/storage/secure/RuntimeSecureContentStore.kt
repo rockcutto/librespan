@@ -360,13 +360,11 @@ class RuntimeSecureContentStore private constructor(
     }
 
     override fun delete(accountUuid: String, contentId: String) {
-        try {
-            ensureCryptoReady()
-        } catch (_: Exception) {
-            return
-        }
+        // Fail closed: a caller that cannot retire an object must observe the failure instead of
+        // silently leaking protected content. Deleting an already-absent object stays idempotent.
+        ensureCryptoReady()
         objectLocks.acquire(accountUuid to contentId).use {
-            if (!isRegisteredAccount(accountUuid)) return@use
+            requireRegisteredAccount(accountUuid)
             val record = metadataStore.find(accountUuid, contentId) ?: return@use
             val context = contextFor(record.metadata)
             var recovery = recoveryStore.create(
