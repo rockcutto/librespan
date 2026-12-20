@@ -19,7 +19,8 @@ public class MucUserGroupingTest {
                     MucUserGrouping.Section.PARTICIPANTS,
                     MucUserGrouping.Section.VISITORS,
                     MucUserGrouping.Section.NOT_IN_ROOM,
-                    MucUserGrouping.Section.BANNED
+                    MucUserGrouping.Section.BANNED,
+                    MucUserGrouping.Section.IGNORED
                 },
                 MucUserGrouping.Section.values());
     }
