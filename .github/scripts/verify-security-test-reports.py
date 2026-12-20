@@ -33,6 +33,17 @@ REQUIRED_CLASSES = MANDATORY_CLASSES + (
     "eu.siacs.conversations.xmpp.xml.security.fuzz.FragmentationTest",
 )
 
+# Mandatory test methods inside classes outside the package-scoped suites. A class running with
+# one of these deleted would otherwise go unnoticed, silently shrinking the security coverage.
+MANDATORY_METHODS = {
+    "eu.siacs.conversations.services.XmppReconnectLifecycleTest": (
+        "xmlProtocolRejectionIsTerminalStreamErrorAndClosesTransport",
+        "lateXmlProtocolRejectionAfterDeadlineDoesNotOverwriteTimeout",
+        "invalidStanzaNeverReachesTheConnectionAndTheStreamIsRejected",
+        "reconnectionNeverInheritsReaderStateFromAFailedAttempt",
+    ),
+}
+
 # Private reproducers are replayed on purpose, outside the public run (see fuzzing/INVARIANTS.md).
 PRIVATE_CLASS_SUFFIX = ".PrivateSecurityRegressionTest"
 
@@ -76,6 +87,7 @@ def main(argv):
         for path in sorted(glob.glob(os.path.join(variant, "TEST-*.xml"))):
             suite = ET.parse(path).getroot()
             name = suite.get("name")
+            test_names = [tc.get("name") for tc in suite.iter("testcase")]
             skipped = [
                 tc.get("name")
                 for tc in suite.iter("testcase")
@@ -85,6 +97,7 @@ def main(argv):
                 int(suite.get("tests")),
                 int(suite.get("failures")) + int(suite.get("errors")),
                 skipped,
+                test_names,
             )
 
         label = os.path.basename(variant)
@@ -94,7 +107,7 @@ def main(argv):
             if n.startswith(MANDATORY_PACKAGES) or n in MANDATORY_CLASSES
         }
 
-        for name, (tests, failed, skipped) in sorted(security.items()):
+        for name, (tests, failed, skipped, _) in sorted(security.items()):
             if tests == 0:
                 error(f"{label}: {name} ran no tests")
                 problems += 1
@@ -113,12 +126,24 @@ def main(argv):
                 error(f"{label}: mandatory test class did not run: {name}")
                 problems += 1
 
+        for name, methods in MANDATORY_METHODS.items():
+            if name not in classes:
+                continue  # already reported by the REQUIRED_CLASSES check above
+            _, _, skipped, test_names = classes[name]
+            for method in methods:
+                if method not in test_names:
+                    error(f"{label}: {name} missing mandatory test: {method}")
+                    problems += 1
+                elif method in skipped:
+                    error(f"{label}: {name} skipped mandatory test: {method}")
+                    problems += 1
+
         for name in classes:
             if name.endswith(PRIVATE_CLASS_SUFFIX):
                 error(f"{label}: private suite {name} ran in the public build")
                 problems += 1
 
-        for name, (_, _, skipped) in classes.items():
+        for name, (_, _, skipped, _) in classes.items():
             if skipped and name not in security:
                 skipped_elsewhere.append(f"{name} ({len(skipped)})")
         if skipped_elsewhere:
