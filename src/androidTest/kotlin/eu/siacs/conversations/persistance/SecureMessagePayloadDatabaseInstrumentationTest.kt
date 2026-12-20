@@ -1564,10 +1564,13 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
         val liveReference = repo.replaceIncomingMuc(live, originalReference, "client", null) { true }
 
         val staleResident = head()
-        // An untimestamped live edit is not authoritative for ordering: the trusted archived
-        // correction is accepted rather than deferred (see timestampedCorrectionOrdersAroundUntimestampedTailEdit).
-        assertEquals(IncomingMucEditResult.ACCEPTED,
+        val staleEditHistory = staleResident.getEditHistory()
+        // Without a trusted archive timestamp the archived replay cannot be ordered against the
+        // live edit, so it is deferred rather than accepted (no out-of-order overwrite).
+        assertEquals(IncomingMucEditResult.STORED_ORDER_UNKNOWN,
             staleResident.prepareIncomingCorrection("edit-client", "z-e1", 10, null, true))
+        // The deferred correction must not mutate the stored edit history.
+        assertEquals(staleEditHistory, staleResident.getEditHistory())
         assertEquals(IncomingMucEditResult.ARCHIVE_TIME_MISSING,
             head().prepareIncomingCorrection("edit-client", "z-e1", 0, "room/edit-one", true))
         val replay = head()
