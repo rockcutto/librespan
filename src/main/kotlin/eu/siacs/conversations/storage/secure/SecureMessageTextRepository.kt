@@ -118,7 +118,7 @@ class SecureMessageTextRepository @JvmOverloads constructor(
     private fun isConversationPreview(message: Message): Boolean {
         return try {
             val conversation = message.conversation as? Conversation
-            conversation != null && conversation.getLatestMessage() === message
+            conversation != null && conversation.getLatestVisibleMessage() === message
         } catch (_: RuntimeException) {
             false
         }

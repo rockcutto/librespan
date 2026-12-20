@@ -1153,7 +1153,7 @@ public class Conversation extends AbstractEntity
 
     private long getSortableTime() {
         Draft draft = getDraft();
-        long messageTime = getLatestMessage().getTimeSent();
+        long messageTime = getLatestVisibleMessage().getTimeSent();
         if (draft == null) {
             return messageTime;
         } else {
@@ -1329,38 +1329,53 @@ public class Conversation extends AbstractEntity
         UiPerformanceDiagnostics.end(__uiWait);
         final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
         try {
-            final List<MucOccupantIgnore> ignored =
-                    mode == MODE_MULTI ? getIgnoredMucOccupants() : null;
-            if (this.messages.size() == 0 || ignored == null || ignored.isEmpty()) {
-                if (this.messages.size() == 0) {
-                    Message message = new Message(this, "", Message.ENCRYPTION_NONE);
-                    message.setType(Message.TYPE_STATUS);
-                    message.setTime(Math.max(getCreated(), getLastClearHistory().getTimestamp()));
-                    return message;
-                }
-                return this.messages.get(this.messages.size() - 1);
-            } else {
-                // The roster preview (and notifications) must not surface a locally ignored
-                // MUC occupant: skip their messages and fall back to the latest visible one.
-                for (int i = this.messages.size() - 1; i >= 0; --i) {
-                    final Message candidate = this.messages.get(i);
-                    final MucOptions.User user = getMucOptions().resolveUser(candidate);
-                    boolean isIgnored = false;
-                    for (final MucOccupantIgnore ignore : ignored) {
-                        if (ignore.matches(user)) {
-                            isIgnored = true;
-                            break;
-                        }
-                    }
-                    if (!isIgnored) {
-                        return candidate;
-                    }
-                }
+            if (this.messages.size() == 0) {
                 Message message = new Message(this, "", Message.ENCRYPTION_NONE);
                 message.setType(Message.TYPE_STATUS);
                 message.setTime(Math.max(getCreated(), getLastClearHistory().getTimestamp()));
                 return message;
+            } else {
+                return this.messages.get(this.messages.size() - 1);
             }
+
+        } finally { UiPerformanceDiagnostics.end(__uiHold); }
+        }
+        }
+    }
+
+    /** Latest message a user should see. For MUC, skips locally ignored occupants so the roster
+     *  preview, notifications and ordering do not surface them. UI-only: MAM/SCS/storage/dedup
+     *  invariants must keep using {@link #getLatestMessage()}, which is unaffected by local ignore. */
+    public Message getLatestVisibleMessage() {
+        final List<MucOccupantIgnore> ignored =
+                mode == MODE_MULTI ? getIgnoredMucOccupants() : null;
+        if (ignored == null || ignored.isEmpty()) {
+            return getLatestMessage();
+        }
+        {
+        final long __uiWait = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_WAIT);
+        synchronized (this.messages) {
+        UiPerformanceDiagnostics.end(__uiWait);
+        final long __uiHold = UiPerformanceDiagnostics.begin(UiPerformanceDiagnostics.MESSAGES_HOLD);
+        try {
+            for (int i = this.messages.size() - 1; i >= 0; --i) {
+                final Message candidate = this.messages.get(i);
+                final MucOptions.User user = getMucOptions().resolveUser(candidate);
+                boolean isIgnored = false;
+                for (final MucOccupantIgnore ignore : ignored) {
+                    if (ignore.matches(user)) {
+                        isIgnored = true;
+                        break;
+                    }
+                }
+                if (!isIgnored) {
+                    return candidate;
+                }
+            }
+            Message message = new Message(this, "", Message.ENCRYPTION_NONE);
+            message.setType(Message.TYPE_STATUS);
+            message.setTime(Math.max(getCreated(), getLastClearHistory().getTimestamp()));
+            return message;
 
         } finally { UiPerformanceDiagnostics.end(__uiHold); }
         }
@@ -1935,7 +1950,7 @@ public class Conversation extends AbstractEntity
     public @Nullable Draft getDraft() {
         final Draft draft = protectedDraft;
         return draft != null && !TextUtils.isEmpty(draft.message) && draft.timestamp != 0
-                && draft.timestamp > getLatestMessage().getTimeSent() ? draft : null;
+                && draft.timestamp > getLatestVisibleMessage().getTimeSent() ? draft : null;
     }
 
     public boolean setNextMessage(final String input) {

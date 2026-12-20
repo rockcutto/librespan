@@ -69,7 +69,7 @@ public class MucOccupantIgnoreTest {
     }
 
     @Test
-    public void latestMessageSkipsIgnoredOccupant() {
+    public void latestVisibleMessageSkipsIgnoredOccupant() {
         final Conversation room = room();
         room.ignoreMucOccupant(user(room, "alice", "alice@example.test", "occ-1"));
 
@@ -87,11 +87,11 @@ public class MucOccupantIgnoreTest {
         aliceLatest.setTrueCounterpart(Jid.of("alice@example.test"));
         room.add(aliceLatest);
 
-        assertEquals(bob, room.getLatestMessage());
+        assertEquals(bob, room.getLatestVisibleMessage());
     }
 
     @Test
-    public void latestMessageFallsBackToStatusWhenOnlyIgnoredMessagesRemain() {
+    public void latestVisibleMessageFallsBackToStatusWhenOnlyIgnoredMessagesRemain() {
         final Conversation room = room();
         room.ignoreMucOccupant(user(room, "alice", "alice@example.test", "occ-1"));
 
@@ -100,7 +100,20 @@ public class MucOccupantIgnoreTest {
         aliceOnly.setTrueCounterpart(Jid.of("alice@example.test"));
         room.add(aliceOnly);
 
-        assertEquals(Message.TYPE_STATUS, room.getLatestMessage().getType());
+        assertEquals(Message.TYPE_STATUS, room.getLatestVisibleMessage().getType());
+    }
+
+    @Test
+    public void rawLatestMessageIsUnaffectedByIgnore() {
+        final Conversation room = room();
+        room.ignoreMucOccupant(user(room, "alice", "alice@example.test", "occ-1"));
+
+        final Message aliceOnly =
+                new Message(room, "from alice", Message.ENCRYPTION_NONE);
+        aliceOnly.setTrueCounterpart(Jid.of("alice@example.test"));
+        room.add(aliceOnly);
+
+        assertEquals(aliceOnly, room.getLatestMessage());
     }
 
     @Test

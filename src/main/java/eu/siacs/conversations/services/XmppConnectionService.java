@@ -5648,8 +5648,9 @@ public class XmppConnectionService extends Service {
 
                             // Restore only the latest row for every conversation first. The
                             // overview
-                            // adapter uses getLatestMessage() for text/media preview, timestamp and
-                            // ordering, so this makes the visible chat list useful before full
+                            // adapter uses getLatestVisibleMessage() for text/media preview,
+                            // timestamp and ordering, so this makes the visible chat list useful
+                            // before full
                             // pages
                             // (and their protected text payloads) are hydrated.
                             final long previewRestoreStarted = System.nanoTime();

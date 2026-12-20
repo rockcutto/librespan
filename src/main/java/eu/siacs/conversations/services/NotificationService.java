@@ -1872,7 +1872,7 @@ public class NotificationService {
                             .getShortcutService()
                             .getShortcutInfo(conversation.getMucOptions(), conversation.getNextCounterpart());
         }
-        notificationBuilder.setWhen(conversation.getLatestMessage().getTimeSent());
+        notificationBuilder.setWhen(conversation.getLatestVisibleMessage().getTimeSent());
         notificationBuilder.setSmallIcon(R.drawable.ic_app_icon_notification);
         notificationBuilder.setDeleteIntent(createDeleteIntent(conversation));
         notificationBuilder.setContentIntent(createContentIntent(conversation));

@@ -315,7 +315,7 @@ public class ConversationAdapter
         if (contact != null && contact.getJid() != null) {
             searchable.append(contact.getJid()).append(' ');
         }
-        final Message latest = conversation.getLatestMessage();
+        final Message latest = conversation.getLatestVisibleMessage();
         if (latest != null) {
             final String residentVerifiedBody = latest.getVerifiedProtectedBodyOrNull();
             final String latestBody =
@@ -656,7 +656,7 @@ public class ConversationAdapter
             viewHolder.binding.frame.setBackgroundColor(Color.TRANSPARENT);
         }
 
-        final Message message = conversation.getLatestMessage();
+        final Message message = conversation.getLatestVisibleMessage();
         final int status = message.getStatus();
         final int unreadCount = conversation.unreadCount();
         final boolean isRead = conversation.isRead();
@@ -904,7 +904,7 @@ public class ConversationAdapter
         if (draft != null) {
             timestamp = draft.getTimestamp();
         } else {
-            timestamp = conversation.getLatestMessage().getTimeSent();
+            timestamp = conversation.getLatestVisibleMessage().getTimeSent();
         }
         viewHolder.binding.pinnedOnTop.setVisibility(
                 conversation.getBooleanAttribute(Conversation.ATTRIBUTE_PINNED_ON_TOP, false)
@@ -1070,7 +1070,7 @@ public class ConversationAdapter
 
         static ConversationRowState capture(
                 final XmppActivity activity, final Conversation conversation) {
-            final Message latest = conversation.getLatestMessage();
+            final Message latest = conversation.getLatestVisibleMessage();
             final boolean read = conversation.isRead();
             final Conversation.Draft draft = read ? conversation.getDraft() : null;
             final Contact contact = conversation.getContact();
