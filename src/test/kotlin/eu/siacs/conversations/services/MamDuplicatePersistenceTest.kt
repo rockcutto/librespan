@@ -184,13 +184,19 @@ class MamDuplicatePersistenceTest {
         val room = Conversation("test", Account(Jid.of("test@example.test"), ""),
             Jid.of("room@conference.example"), Conversation.MODE_MULTI, null)
         val message = Message(room, "", Message.ENCRYPTION_NONE)
-        // A live preview arrives first without an archive timestamp.
-        assertTrue(message.recordIncomingCorrection("edit-1", null, 0L, "room/edit-1"))
-        // A trusted archive correction is accepted by timestamp, not rejected as STORED_ORDER_UNKNOWN.
-        assertEquals(IncomingMucEditResult.ACCEPTED,
-            message.prepareIncomingCorrection("edit-2", "archive-2", 100L, "room/edit-2", true))
-        // An older trusted correction is still rejected as superseded.
+        // A verified correction establishes a trusted archive timestamp.
+        assertTrue(message.recordIncomingCorrection("edit-1", "archive-1", 100L, "room/edit-1"))
+        // A live preview arrives afterwards without an archive timestamp (untrusted tail).
+        assertTrue(message.recordIncomingCorrection("edit-2", null, 0L, "room/edit-2"))
+        // A trusted correction is ordered around the untrusted tail by the verified head.
         assertEquals(IncomingMucEditResult.SUPERSEDED,
             message.prepareIncomingCorrection("edit-3", "archive-3", 50L, "room/edit-3", true))
+        assertEquals(IncomingMucEditResult.ACCEPTED,
+            message.prepareIncomingCorrection("edit-4", "archive-4", 200L, "room/edit-4", true))
+        // Without any trusted timestamp the replay cannot be ordered and must be deferred.
+        val untrusted = Message(room, "", Message.ENCRYPTION_NONE)
+        assertTrue(untrusted.recordIncomingCorrection("edit-1", null, 0L, "room/edit-1"))
+        assertEquals(IncomingMucEditResult.STORED_ORDER_UNKNOWN,
+            untrusted.prepareIncomingCorrection("edit-2", "archive-2", 100L, "room/edit-2", true))
     }
 }

@@ -1632,6 +1632,45 @@ class SecureMessagePayloadDatabaseInstrumentationTest {
     }
 
     @Test
+    fun olderMamEditDoesNotOverwriteNewerLiveEditWithoutArchiveTime() {
+        val (room, original, journal) = mamOriginal(
+            SecureMessagePayloadPublicationPhase.STORE_COMMITTED, SecureMessagePayloadMode.PENDING,
+        )
+        val account = room.account.uuid
+        val store = RuntimeSecureContentStore(context, registeredRegistry(account))
+        fun repository() = SecureMessageTextRepository(
+            DatabaseSecureMessagePayloadCoordinator(store, databaseBackend), databaseBackend,
+        )
+        fun head() = databaseBackend.getMessagesByLocalUuids(room, listOf(original.uuid)).single().apply {
+            secureMessagePayloadMode = SecureMessagePayloadMode.PROTECTED
+        }
+        publishStoreObject(store, account, original.uuid, journal.contentId, "historical".toByteArray())
+        val repo = repository()
+        databaseBackend.writableDatabase.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(original.uuid))
+        assertNull(repo.retryInitialFromMam(mamReplay(room).also { it.remoteMsgId = "client" }, original.uuid))
+        val originalReference = requireNotNull(databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+
+        // A newer live edit arrives first, without a trusted archive timestamp.
+        val live = head()
+        live.body = "live edit"
+        assertEquals(IncomingMucEditResult.ACCEPTED,
+            live.prepareIncomingCorrection("edit-client", null, 0, "room/edit-one", false))
+        val liveReference = repo.replaceIncomingMuc(live, originalReference, "client", null) { true }
+
+        // An older MAM edit arrives while the live edit still has no trusted archive time. It must
+        // be deferred (not accepted) so it cannot overwrite the newer local revision out of order.
+        val older = head()
+        assertEquals(IncomingMucEditResult.STORED_ORDER_UNKNOWN,
+            older.prepareIncomingCorrection("older-client", "older-archive", 5, "room/older", true))
+
+        // The newer live edit's content and SCS reference survive the out-of-order replay.
+        assertEquals(liveReference, databaseBackend.findSecureMessagePayloadReference(account, original.uuid))
+        val verified = head()
+        assertTrue(repo.hydrate(verified))
+        assertEquals("live edit", verified.body)
+    }
+
+    @Test
     fun liveInsertRechecksUnresolvedPeersAndGenerationInTheRowTransaction() {
         val (room, old, _) = mamOriginal(SecureMessagePayloadPublicationPhase.PREPARED, SecureMessagePayloadMode.PENDING)
         databaseBackend.writableDatabase.execSQL("UPDATE messages SET remoteMsgId='client' WHERE uuid=?", arrayOf(old.uuid))

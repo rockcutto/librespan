@@ -1013,6 +1013,11 @@ public class Message extends AbstractEntity implements AvatarService.Avatarable 
             if (latestTrusted > 0) {
                 if (latestTrusted == archiveTime) return IncomingMucEditResult.ARCHIVE_TIME_TIED;
                 if (latestTrusted > archiveTime) return IncomingMucEditResult.SUPERSEDED;
+            } else {
+                // No trusted archive timestamp anywhere: the stored (live) edits cannot be ordered
+                // against this archived replay, so defer to the correction-dependency path instead
+                // of accepting an out-of-order overwrite of a newer local revision.
+                return IncomingMucEditResult.STORED_ORDER_UNKNOWN;
             }
         }
         recordIncomingCorrection(clientId, archiveId, archiveTime, roomProof);
