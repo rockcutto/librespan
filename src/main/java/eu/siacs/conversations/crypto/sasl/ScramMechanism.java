@@ -43,6 +43,17 @@ public abstract class ScramMechanism extends SaslMechanism {
 
     private static final byte[] CLIENT_KEY_BYTES = "Client Key".getBytes();
     private static final byte[] SERVER_KEY_BYTES = "Server Key".getBytes();
+    /*
+     * RFC 5802 does not impose an upper bound on the iteration count, so a malicious or
+     * misconfigured server could request an arbitrarily large number of PBKDF2 rounds and keep the
+     * authenticating thread busy (CPU exhaustion DoS). Real-world deployments (ejabberd, Prosody,
+     * MongoDB, PostgreSQL) use counts in the 4096-10000 range and OWASP's current guidance for
+     * PBKDF2-HMAC-SHA256 is 600000 rounds, so 1000000 preserves compatibility with every realistic
+     * configuration while still bounding worst-case computation time. Zero and negative counts are
+     * not positive integers and are rejected by RFC 5802 as well.
+     */
+    private static final int MIN_ITERATION_COUNT = 1;
+    private static final int MAX_ITERATION_COUNT = 1_000_000;
     private static final Cache<CacheKey, KeyPair> CACHE =
             CacheBuilder.newBuilder().maximumSize(10).build();
     protected final ChannelBinding channelBinding;
@@ -94,7 +105,7 @@ public abstract class ScramMechanism extends SaslMechanism {
     }
 
     private KeyPair calculateKeyPair(final String password, final byte[] salt, final int iterations)
-            throws InvalidKeyException {
+            throws InvalidKeyException, InterruptedException {
         final byte[] saltedPassword, serverKey, clientKey;
         saltedPassword = hi(password.getBytes(), salt, iterations);
         serverKey = hmac(saltedPassword, SERVER_KEY_BYTES);
@@ -121,10 +132,13 @@ public abstract class ScramMechanism extends SaslMechanism {
      * HMAC() == output length of H().
      */
     private byte[] hi(final byte[] key, final byte[] salt, final int iterations)
-            throws InvalidKeyException {
+            throws InvalidKeyException, InterruptedException {
         byte[] u = hmac(key, CryptoHelper.concatenateByteArrays(salt, CryptoHelper.ONE));
         byte[] out = u.clone();
         for (int i = 1; i < iterations; i++) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException("SCRAM computation interrupted");
+            }
             u = hmac(key, u);
             for (int j = 0; j < u.length; j++) {
                 out[j] ^= u[j];
@@ -188,8 +202,10 @@ public abstract class ScramMechanism extends SaslMechanism {
         }
         final Integer iterationCount = Ints.tryParse(i);
 
-        if (iterationCount == null || iterationCount < 0) {
-            throw new AuthenticationException("Server did not send iteration count");
+        if (iterationCount == null
+                || iterationCount < MIN_ITERATION_COUNT
+                || iterationCount > MAX_ITERATION_COUNT) {
+            throw new AuthenticationException("Server sent an invalid iteration count");
         }
         if (!nonce.startsWith(clientNonce)) {
             throw new AuthenticationException(
@@ -235,10 +251,28 @@ public abstract class ScramMechanism extends SaslMechanism {
                                 clientFinalMessageWithoutProof);
 
         final KeyPair keys;
+        if (Thread.currentThread().isInterrupted()) {
+            // Fail closed on a cancelled thread before the (possibly cached) key derivation, so a
+            // cache hit cannot let an already-cancelled authentication continue.
+            throw new AuthenticationException("SCRAM computation interrupted");
+        }
         try {
             keys = getKeyPair(CryptoHelper.saslPrep(account.getPassword()), salt, iterationCount);
         } catch (final ExecutionException e) {
+            // Guava shares a failed computation's exception among all threads waiting on the same
+            // key, so the cause can be InterruptedException even on a thread that was never
+            // interrupted. Do not touch the current thread's interrupt flag here; the computing
+            // thread's flag is already preserved by hi().
+            if (e.getCause() instanceof InterruptedException) {
+                throw new AuthenticationException("SCRAM computation interrupted");
+            }
             throw new AuthenticationException("Invalid keys generated");
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            // The thread may have been interrupted while waiting for another thread's computation in
+            // CACHE.get(); Guava's getUninterruptibly preserves the flag, so fail closed here instead
+            // of completing a cancelled authentication.
+            throw new AuthenticationException("SCRAM computation interrupted");
         }
         final byte[] clientSignature;
         try {
