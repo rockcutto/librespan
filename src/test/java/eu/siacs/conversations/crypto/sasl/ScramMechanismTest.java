@@ -7,6 +7,7 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
+import com.google.common.hash.HashFunction;
 import com.google.common.io.BaseEncoding;
 import eu.siacs.conversations.crypto.sasl.SaslMechanism.AuthenticationException;
 import eu.siacs.conversations.entities.Account;
@@ -165,7 +166,10 @@ public class ScramMechanismTest {
     @Test
     public void waitingThreadDoesNotHaveInterruptFlagSet() throws Exception {
         final String salt = "c2FsdDI="; // unique salt so this test owns its cache key
-        final ScramMechanism computing = new ScramSha1(account());
+        final CountDownLatch computationStarted = new CountDownLatch(1);
+        final CountDownLatch allowCompletion = new CountDownLatch(1);
+        final ScramMechanism computing =
+                new ControllableScramSha1(account(), computationStarted, allowCompletion);
         final String challengeA =
                 serverFirst(extractClientNonce(computing.getClientFirstMessage(null)), 10_000, salt);
 
@@ -173,12 +177,10 @@ public class ScramMechanismTest {
         final String challengeB =
                 serverFirst(extractClientNonce(waiting.getClientFirstMessage(null)), 10_000, salt);
 
-        final CountDownLatch aStarted = new CountDownLatch(1);
         final AtomicReference<Throwable> aFailure = new AtomicReference<>();
         final Thread a =
                 new Thread(
                         () -> {
-                            aStarted.countDown();
                             try {
                                 computing.getResponse(challengeA, null);
                                 aFailure.set(new AssertionError("expected AuthenticationException"));
@@ -189,13 +191,11 @@ public class ScramMechanismTest {
                             }
                         });
 
-        final CountDownLatch bStarted = new CountDownLatch(1);
         final AtomicReference<Throwable> bFailure = new AtomicReference<>();
         final AtomicBoolean bInterrupted = new AtomicBoolean();
         final Thread b =
                 new Thread(
                         () -> {
-                            bStarted.countDown();
                             try {
                                 waiting.getResponse(challengeB, null);
                                 bFailure.set(new AssertionError("expected AuthenticationException"));
@@ -209,11 +209,17 @@ public class ScramMechanismTest {
                         });
 
         a.start();
-        assertTrue(aStarted.await(5, TimeUnit.SECONDS));
-        b.start();
-        assertTrue(bStarted.await(5, TimeUnit.SECONDS));
-        awaitThreadBlocked(b); // wait until B is actually blocked in CACHE.get
-        a.interrupt(); // A's hi() throws InterruptedException; B receives the shared failure
+        try {
+            // A has entered hi() and holds the cache entry in its loading state.
+            assertTrue(
+                    "computing thread should start deriving",
+                    computationStarted.await(5, TimeUnit.SECONDS));
+            b.start();
+            awaitThreadBlocked(b); // B is now blocked in CACHE.get waiting for A
+            a.interrupt(); // A's hi() throws InterruptedException; B receives the shared failure
+        } finally {
+            allowCompletion.countDown(); // release A even if the interrupt did not already do so
+        }
         a.join(10_000);
         b.join(10_000);
 
@@ -227,8 +233,11 @@ public class ScramMechanismTest {
     @Test
     public void threadInterruptedWhileWaitingForCacheFailsClosed() throws Exception {
         final String salt = "c2FsdDM="; // unique salt so this test owns its cache key
-        // A computes successfully and caches the key pair.
-        final ScramMechanism computing = new ScramSha1(account());
+        final CountDownLatch computationStarted = new CountDownLatch(1);
+        final CountDownLatch allowCompletion = new CountDownLatch(1);
+        // A computes successfully and caches the key pair; its derivation is gated on allowCompletion.
+        final ScramMechanism computing =
+                new ControllableScramSha1(account(), computationStarted, allowCompletion);
         final String challengeA =
                 serverFirst(extractClientNonce(computing.getClientFirstMessage(null)), 10_000, salt);
 
@@ -237,12 +246,10 @@ public class ScramMechanismTest {
         final String challengeB =
                 serverFirst(extractClientNonce(waiting.getClientFirstMessage(null)), 10_000, salt);
 
-        final CountDownLatch aStarted = new CountDownLatch(1);
         final AtomicReference<Throwable> aFailure = new AtomicReference<>();
         final Thread a =
                 new Thread(
                         () -> {
-                            aStarted.countDown();
                             try {
                                 computing.getResponse(challengeA, null);
                             } catch (final Throwable t) {
@@ -250,12 +257,10 @@ public class ScramMechanismTest {
                             }
                         });
 
-        final CountDownLatch bStarted = new CountDownLatch(1);
         final AtomicReference<Throwable> bFailure = new AtomicReference<>();
         final Thread b =
                 new Thread(
                         () -> {
-                            bStarted.countDown();
                             try {
                                 waiting.getResponse(challengeB, null);
                                 bFailure.set(new AssertionError("expected AuthenticationException"));
@@ -267,11 +272,17 @@ public class ScramMechanismTest {
                         });
 
         a.start();
-        assertTrue(aStarted.await(5, TimeUnit.SECONDS));
-        b.start();
-        assertTrue(bStarted.await(5, TimeUnit.SECONDS));
-        awaitThreadBlocked(b); // B is blocked waiting for A's computation
-        b.interrupt(); // interrupt B while it waits; the post-check must fail it closed
+        try {
+            // A has entered hi() and holds the cache entry in its loading state.
+            assertTrue(
+                    "computing thread should start deriving",
+                    computationStarted.await(5, TimeUnit.SECONDS));
+            b.start();
+            awaitThreadBlocked(b); // B is now blocked in CACHE.get waiting for A
+            b.interrupt(); // interrupt B while it waits; the post-check must fail it closed
+        } finally {
+            allowCompletion.countDown(); // let A finish so B's wait completes
+        }
         a.join(10_000);
         b.join(10_000);
 
@@ -411,5 +422,42 @@ public class ScramMechanismTest {
 
     private static String hex(final byte[] bytes) {
         return BaseEncoding.base16().lowerCase().encode(bytes);
+    }
+
+    /**
+     * Test-only SCRAM-SHA-1 that lets a test control exactly when the key derivation (hi()) begins
+     * and completes, instead of depending on how long the HMAC computation takes. The first call to
+     * {@link #getHMac} is the start of hi(); it signals {@code computationStarted} and then blocks
+     * until {@code allowCompletion} is released, keeping the cache entry in its loading state so a
+     * concurrent thread blocks in {@code CACHE.get}.
+     */
+    private static final class ControllableScramSha1 extends ScramSha1 {
+        private final CountDownLatch computationStarted;
+        private final CountDownLatch allowCompletion;
+        private boolean first = true;
+
+        private ControllableScramSha1(
+                final Account account,
+                final CountDownLatch computationStarted,
+                final CountDownLatch allowCompletion) {
+            super(account);
+            this.computationStarted = computationStarted;
+            this.allowCompletion = allowCompletion;
+        }
+
+        @Override
+        protected HashFunction getHMac(final byte[] key) {
+            if (first) {
+                first = false;
+                computationStarted.countDown();
+                try {
+                    allowCompletion.await();
+                } catch (final InterruptedException e) {
+                    // hi() checks the interrupt flag on its next loop iteration and fails closed.
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return super.getHMac(key);
+        }
     }
 }
