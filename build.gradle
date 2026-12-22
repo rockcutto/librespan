@@ -82,6 +82,11 @@ dependencies {
     implementation 'org.minidns:minidns-dnssec:1.0.4'
     implementation 'me.leolin:ShortcutBadger:1.1.22@aar'
     implementation 'org.whispersystems:signal-protocol-java:2.6.2'
+    // signal-protocol-java 2.6.2 pulls protobuf-java 2.5.0, affected by CVE-2021-22569,
+    // CVE-2022-3171 and CVE-2024-7254 (protobuf parsing DoS). 3.25.5 is the lowest 3.x release
+    // that fixes all three. The 3.x runtime is binary-compatible with 2.6.2's protoc-2.5.0
+    // generated code (round-trip and full unit suite verified with 3.22.3, same 3.x API line).
+    implementation 'com.google.protobuf:protobuf-java:3.25.5'
     implementation "com.wefika:flowlayout:0.4.1"
     //noinspection GradleDependency
     implementation 'io.deepmedia.community:transcoder-android:0.11.2'
@@ -97,7 +102,7 @@ dependencies {
 
     implementation "com.squareup.retrofit2:retrofit:2.11.0"
     implementation "com.squareup.retrofit2:converter-gson:2.11.0"
-    implementation "com.squareup.okhttp3:okhttp:4.12.0"
+    implementation "com.squareup.okhttp3:okhttp:4.12.1"
 
     implementation 'com.google.guava:guava:32.1.3-android'
     implementation 'io.michaelrocks:libphonenumber-android:8.13.17'
