@@ -4242,10 +4242,13 @@ public class MessageAdapter extends ArrayAdapter<Message> implements DraggableLi
 
     private static @ColorInt int readStatusTonalColor(
             final View view, final @ColorInt int baseColor) {
+        // Read stays on the high-contrast bubble on-surface tone and only shifts slightly toward
+        // the accent, so it stays legible on every bubble/theme while remaining distinct from the
+        // quiet delivered tone.
         final int primary =
                 MaterialColors.getColor(
                         view, androidx.appcompat.R.attr.colorPrimary);
-        return primary;
+        return ColorUtils.blendARGB(baseColor, primary, 0.25f);
     }
 
     private static @ColorInt int calmMediaOverlayMetadataColor() {
