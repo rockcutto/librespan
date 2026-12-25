@@ -329,3 +329,23 @@ tasks.whenTaskAdded { task ->
         task.enabled = false
     }
 }
+
+// Uncaught exceptions on background threads do not fail a JUnit test, so detect them from the
+// test process output and fail the build. Catches both the JVM default handler ("Exception in
+// thread ...") and the wrapper ("... thrown from the UncaughtExceptionHandler ...").
+tasks.withType(Test).configureEach { testTask ->
+    def uncaughtBackgroundExceptions = new java.util.concurrent.atomic.AtomicBoolean(false)
+    testTask.addTestOutputListener { descriptor, event ->
+        if (event.message != null
+                && (event.message.contains("UncaughtExceptionHandler")
+                || event.message.contains("Exception in thread"))) {
+            uncaughtBackgroundExceptions.set(true)
+        }
+    }
+    testTask.doLast {
+        if (uncaughtBackgroundExceptions.get()) {
+            throw new GradleException(
+                    "Unhandled background-thread exception detected in unit test output")
+        }
+    }
+}

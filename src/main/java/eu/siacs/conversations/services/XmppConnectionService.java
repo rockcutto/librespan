@@ -3771,6 +3771,7 @@ public class XmppConnectionService extends Service {
     @Override
     public void onCreate() {
         mPushManagementService = new PushManagementService(this);
+        mNotificationService.initialize();
         SecureContentCryptoSessionRuntimeV1.addPublicationAvailabilityListener(secureSearchRepairAvailabilityListener);
         final android.app.Application application = getApplication();
         if (application instanceof Conversations) {

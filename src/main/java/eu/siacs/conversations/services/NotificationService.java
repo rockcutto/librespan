@@ -160,6 +160,8 @@ public class NotificationService {
             new java.util.concurrent.atomic.AtomicReference<>(new MessagePresentation());
     private final ThreadLocal<MessagePresentation> scopedPresentation = new ThreadLocal<>();
     private volatile boolean disposed;
+    private boolean presentationListenerRegistered;
+    private final Object lifecycleLock = new Object();
     private final Runnable retireNotificationPresentation = this::retireNotificationPresentation;
 
     private MessagePresentation presentation() {
@@ -227,9 +229,19 @@ public class NotificationService {
     }
 
     void dispose() {
-        disposed = true;
-        eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
-                .removePresentationInvalidationListener(retireNotificationPresentation);
+        synchronized (lifecycleLock) {
+            if (disposed) {
+                // Already disposed: never retire twice and never allow a stale re-registration.
+                return;
+            }
+            disposed = true;
+            if (presentationListenerRegistered) {
+                presentationListenerRegistered = false;
+                eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
+                        .removePresentationInvalidationListener(retireNotificationPresentation);
+            }
+        }
+        // Retirement must not hold lifecycleLock: the listener also runs under the crypto monitor.
         retireNotificationPresentation();
     }
 
@@ -395,8 +407,23 @@ public class NotificationService {
 
     NotificationService(final XmppConnectionService service) {
         this.mXmppConnectionService = service;
-        eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
-                .addPresentationInvalidationListener(retireNotificationPresentation);
+    }
+
+    /**
+     * Arms the presentation invalidation listener. Called explicitly by
+     * {@link XmppConnectionService#onCreate()} once the Android context is attached, so the
+     * listener is never registered for a service whose context is unavailable (e.g. test doubles
+     * that are never attached). Idempotent: repeated calls register the listener only once.
+     */
+    void initialize() {
+        synchronized (lifecycleLock) {
+            if (disposed || presentationListenerRegistered) {
+                return;
+            }
+            presentationListenerRegistered = true;
+            eu.siacs.conversations.security.cryptolock.SecureContentCryptoSessionRuntimeV1
+                    .addPresentationInvalidationListener(retireNotificationPresentation);
+        }
     }
 
     private boolean allowLegacyNotificationMedia(final Message ignored) {
